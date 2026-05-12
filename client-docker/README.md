@@ -63,6 +63,17 @@ For Jetson with CUDA, add `--runtime nvidia` (NVIDIA Container Runtime is pre-in
 
 For multi-platform image distribution (`buildx`, registry pushes, offline export), see `DEPLOYMENT_GUIDE.md`.
 
+### Proxy environment behavior
+
+The container's `entrypoint.sh` **disables all HTTP(S) proxies** (`unset http_proxy HTTPS_PROXY...` + `export no_proxy="*"`) to prevent VPN/lab proxy intercept of gRPC traffic. This is necessary because proxies can misparse the binary gRPC protocol, resulting in "Failed parsing HTTP/2" errors.
+
+**Important for corporate networks:** If your network requires a proxy for outbound connections (e.g., HuggingFace model downloads), datasets may fail to download with timeout or connection errors, and logs may not clearly indicate the root cause. Workaround options:
+- Pre-download datasets before containerization and mount them via `-v /local/path:/data`.
+- Use an allowlisted proxy (whitelist HuggingFace IP ranges) and pass `--env http_proxy=...` before launching the container.
+- Consult your network team about gRPC-compatible proxy config (CONNECT tunneling).
+
+See `entrypoint.sh:16-17` for the proxy disable logic.
+
 ## How it connects to the rest of the system
 
 - The backend (`fl-platform-api`) spawns a Python FL server on a dynamic port in `50000-50010` when a project is started.
