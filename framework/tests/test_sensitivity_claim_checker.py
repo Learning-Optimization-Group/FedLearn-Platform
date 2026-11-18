@@ -17,6 +17,7 @@ import torch
 
 from fedlearn.privacy.sensitivity import (
     GLOBAL_SENSITIVITY_REGISTRY,
+    _calc_trimmed_mean_replace_one,
     clip_tensor_rows,
     find_sensitivity_witness,
 )
@@ -479,4 +480,26 @@ def test_iterations_run_counts_what_ran():
     assert call_count[0] == res.iterations_run * 2
 
 
+# =============================================================================================
+# Trim Ratio Validation Tests
+# =============================================================================================
 
+@pytest.mark.parametrize("invalid_trim", [-0.1, 0.5, 0.6, float("nan"), float("inf")])
+def test_trimmed_mean_sensitivity_calculator_rejects_invalid_trim_ratio(invalid_trim):
+    claim = GLOBAL_SENSITIVITY_REGISTRY.get_claim("trimmed_mean", "replace_one")
+    with pytest.raises(ValueError, match=r"trim_ratio must be finite and in \[0, 0\.5\)"):
+        claim.compute(num_clients=80, clip_norm=1.0, trim_ratio=invalid_trim)
+    with pytest.raises(ValueError, match=r"trim_ratio must be finite and in \[0, 0\.5\)"):
+        _calc_trimmed_mean_replace_one(num_clients=80, clip_norm=1.0, trim_ratio=invalid_trim)
+
+
+def test_trimmed_mean_sensitivity_calculator_accepts_valid_trim_ratios():
+    claim = GLOBAL_SENSITIVITY_REGISTRY.get_claim("trimmed_mean", "replace_one")
+    c = 1.0
+    # N=80, trim_ratio=0.0 -> k=0, kept=80 -> 2C / 80
+    assert math.isclose(claim.compute(num_clients=80, clip_norm=c, trim_ratio=0.0), 2.0 * c / 80.0)
+    assert math.isclose(_calc_trimmed_mean_replace_one(num_clients=80, clip_norm=c, trim_ratio=0.0), 2.0 * c / 80.0)
+
+    # N=80, trim_ratio=0.2 -> k=16, kept=48 -> 2C / 48
+    assert math.isclose(claim.compute(num_clients=80, clip_norm=c, trim_ratio=0.2), 2.0 * c / 48.0)
+    assert math.isclose(_calc_trimmed_mean_replace_one(num_clients=80, clip_norm=c, trim_ratio=0.2), 2.0 * c / 48.0)

@@ -346,3 +346,12 @@ def test_bulyan_with_no_byzantine_clients_stays_near_the_mean():
     updates = torch.randn(9, 20, generator=torch.Generator().manual_seed(1))
     out = bulyan_aggregate(updates, 0)
     assert (out - updates.mean(dim=0)).abs().max() < 1.0, "f=0 Bulyan drifted far from the mean"
+
+
+@pytest.mark.parametrize("invalid_trim", [-0.1, -0.5, 0.5, 0.6, float("nan"), float("inf")])
+def test_trimmed_mean_function_rejects_invalid_trim_ratio(invalid_trim):
+    # Odd client count n=3: 2*floor(0.5*3) = 2 < 3, so without trim_ratio validation
+    # a ratio of 0.5 or 0.6 would slip past 2k >= n.
+    stacked = torch.tensor([[1.0], [2.0], [3.0]])
+    with pytest.raises(ValueError, match=r"trim_ratio must be finite and in \[0, 0\.5\)"):
+        trimmed_mean(stacked, trim_ratio=invalid_trim)

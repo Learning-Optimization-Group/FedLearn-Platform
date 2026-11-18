@@ -170,6 +170,10 @@ class ComposedStrategy(Strategy):
             tau = self.rule_params.get("tau", 1.0)
             if tau is None or not math.isfinite(tau) or tau <= 0:
                 raise ValueError(f"tau (clipping radius) must be a positive finite float, got {tau}")
+        if self.rule == "trimmed_mean":
+            trim_ratio = self.rule_params.get("trim_ratio", 0.0)
+            if trim_ratio is None or not math.isfinite(trim_ratio) or not (0.0 <= trim_ratio < 0.5):
+                raise ValueError(f"trim_ratio must be finite and in [0, 0.5), got {trim_ratio}")
         self.subspace_dim = None if subspace_dim is None else int(subspace_dim)
         self.subspace_seed = int(subspace_seed)
         # Noise-aware filtering (Xiang et al., SIGMOD'23): an upload whose delta norm falls outside the band

@@ -562,4 +562,38 @@ def test_cohort_size_privacy_policy_under_add_remove_dp():
     assert s_replace.last_round_stats["aggregated"] == 5
 
 
+@pytest.mark.parametrize("invalid_trim", [-0.1, 0.5, 0.6, float("nan"), float("inf")])
+@pytest.mark.parametrize("central_noise", [0.0, 1.0])
+def test_composed_strategy_trimmed_mean_rejects_invalid_trim_ratio(invalid_trim, central_noise):
+    glob = _global()
+    with pytest.raises(ValueError, match=r"trim_ratio must be finite and in \[0, 0\.5\)"):
+        ComposedStrategy(
+            glob,
+            rule="trimmed_mean",
+            clip_norm=1.0,
+            rule_params={"trim_ratio": invalid_trim},
+            central_noise_multiplier=central_noise,
+        )
 
+
+def test_composed_strategy_trimmed_mean_accepts_valid_trim_ratios():
+    glob = _global()
+    for valid_trim in [0.0, 0.2]:
+        s_no_dp = ComposedStrategy(
+            glob,
+            rule="trimmed_mean",
+            clip_norm=1.0,
+            rule_params={"trim_ratio": valid_trim},
+            central_noise_multiplier=0.0,
+        )
+        assert s_no_dp.rule_params["trim_ratio"] == valid_trim
+
+        s_dp = ComposedStrategy(
+            glob,
+            rule="trimmed_mean",
+            clip_norm=1.0,
+            rule_params={"trim_ratio": valid_trim},
+            central_noise_multiplier=1.0,
+            public_cohort=80,
+        )
+        assert s_dp.rule_params["trim_ratio"] == valid_trim

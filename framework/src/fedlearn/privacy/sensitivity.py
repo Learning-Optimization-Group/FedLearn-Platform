@@ -57,6 +57,8 @@ def _calc_mean_add_remove(num_clients: int, clip_norm: float, **kwargs) -> float
 
 
 def _calc_trimmed_mean_replace_one(num_clients: int, clip_norm: float, trim_ratio: float = 0.0, **kwargs) -> float:
+    if trim_ratio is None or not math.isfinite(trim_ratio) or not (0.0 <= trim_ratio < 0.5):
+        raise ValueError(f"trim_ratio must be finite and in [0, 0.5), got {trim_ratio}")
     k = int(trim_ratio * num_clients)
     kept = num_clients - 2 * k
     if kept <= 0:

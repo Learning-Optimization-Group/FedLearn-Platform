@@ -78,8 +78,11 @@ def trimmed_mean(stacked: torch.Tensor, trim_ratio: float) -> torch.Tensor:
     and average the remaining ``n - 2k``. ``trim_ratio = 0`` is the plain mean.
 
     Raises:
-        ValueError: if trimming would remove every value (``2k >= n``).
+        ValueError: if ``trim_ratio`` is not finite and in ``[0, 0.5)``, or if trimming would
+            remove every value (``2k >= n``).
     """
+    if trim_ratio is None or not math.isfinite(trim_ratio) or not (0.0 <= trim_ratio < 0.5):
+        raise ValueError(f"trim_ratio must be finite and in [0, 0.5), got {trim_ratio}")
     n = stacked.shape[0]
     if n == 0:
         raise ValueError("trimmed_mean requires at least one client.")
