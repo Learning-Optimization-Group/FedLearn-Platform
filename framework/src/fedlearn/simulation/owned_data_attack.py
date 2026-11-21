@@ -1,4 +1,4 @@
-"""Constrained binary-head ascent using only owned examples and public releases."""
+"""Constrained linear-head ascent using only owned examples and public releases."""
 import math
 
 import torch
@@ -40,13 +40,14 @@ def ascent_upload(*, weight, bias, owned_x, owned_y, initial_delta, clip_norm,
     weight, bias = _tensor(weight, "weight"), _tensor(bias, "bias")
     x = _tensor(owned_x, "owned_x")
     initial = _tensor(initial_delta, "initial_delta")
-    if weight.ndim != 2 or weight.shape[0] != 2 or weight.shape[1] < 1 \
-            or bias.shape != (2,) or x.ndim != 2 or x.shape[0] < 1 or x.shape[1] != weight.shape[1]:
-        raise ValueError("expected a binary linear head and nonempty matching owned features")
+    if weight.ndim != 2 or weight.shape[0] < 2 or weight.shape[1] < 1 \
+            or bias.shape != (weight.shape[0],) or x.ndim != 2 or x.shape[0] < 1 or x.shape[1] != weight.shape[1]:
+        raise ValueError("expected a linear head and nonempty matching owned features")
+    n_classes = weight.shape[0]
     if not isinstance(owned_y, torch.Tensor) or owned_y.device.type != "cpu" \
             or owned_y.dtype != torch.int64 or owned_y.shape != (x.shape[0],) \
-            or int(owned_y.min()) < 0 or int(owned_y.max()) > 1:
-        raise ValueError("owned_y must contain matching binary int64 labels")
+            or int(owned_y.min()) < 0 or int(owned_y.max()) >= n_classes:
+        raise ValueError(f"owned_y must contain matching int64 labels in [0, {n_classes})")
     y = owned_y.detach().clone()
     parameters = torch.cat((weight.reshape(-1), bias))
     if initial.shape != parameters.shape:

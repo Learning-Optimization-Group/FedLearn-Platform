@@ -257,8 +257,9 @@ def test_engine_refuses_actual_incomplete_collection_before_attack(tmp_path, mon
         run(cfg, workload=wl)
 
 
-def test_engine_refuses_nonbinary_workload_before_training(tmp_path):
-    cfg = config()
+@pytest.mark.parametrize("kind", ["owned_trim", "owned_sign_flip"])
+def test_engine_refuses_nonbinary_workload_for_binary_only_attacks(tmp_path, kind):
+    cfg = config(kind)
     wl = workload(tmp_path, cfg)
     wl.n_classes = 3
     with pytest.raises(ConfigError, match="binary"):

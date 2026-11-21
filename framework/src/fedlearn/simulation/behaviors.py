@@ -131,8 +131,13 @@ class BehaviorPlan:
             raise ValueError("owned attack needs a finite positive clip norm")
         keys = ["head.weight", "head.bias"]
         if set(global_params) != set(keys) or global_params[keys[0]].ndim != 2 \
-                or global_params[keys[0]].shape[0] != 2 or global_params[keys[1]].shape != (2,):
-            raise ValueError("owned attack requires a binary linear head")
+                or global_params[keys[0]].shape[0] < 2 \
+                or global_params[keys[1]].ndim != 1 \
+                or global_params[keys[1]].shape != (global_params[keys[0]].shape[0],):
+            raise ValueError("owned attack requires a linear head")
+        if any(self.malicious[c]["type"] in ("owned_trim", "owned_sign_flip") for c in expected):
+            if global_params[keys[0]].shape[0] != 2:
+                raise ValueError("owned attack requires a binary linear head")
         out = {}
         for kind in OWNED:
             group = sorted(c for c in expected if self.malicious[c]["type"] == kind)

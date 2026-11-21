@@ -106,8 +106,13 @@ def _start_checks(resolved: Dict, workload) -> None:
         raise ConfigError("workload.dataset",
                           f"config says {resolved['workload']['dataset']!r} but the features file holds {have_dataset!r}")
     if any(b["type"] in OWNED for b in resolved["behaviors"]):
-        if workload.n_classes != 2 or workload.head["type"] != "linear":
-            raise ConfigError("workload.head", "owned attacks require a binary linear workload")
+        if workload.head["type"] != "linear":
+            raise ConfigError("workload.head", "owned attacks require a linear head")
+        if workload.n_classes < 2:
+            raise ConfigError("workload.head", "owned attacks require at least 2 classes")
+        if any(b["type"] in ("owned_trim", "owned_sign_flip") for b in resolved["behaviors"]):
+            if workload.n_classes != 2:
+                raise ConfigError("workload.head", "owned attacks require a binary linear workload")
     for i, b in enumerate(resolved["behaviors"]):
         if b["type"] != "backdoor":
             continue
