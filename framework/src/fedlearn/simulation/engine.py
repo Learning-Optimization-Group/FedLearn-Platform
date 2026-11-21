@@ -28,7 +28,7 @@ from fedlearn.security import lightsecagg_coded as coded
 from fedlearn.server.composed_strategy import ComposedStrategy
 from fedlearn.server.subset_federation import apply_trainable_subset
 from fedlearn.simulation import costs
-from fedlearn.simulation.behaviors import BehaviorPlan
+from fedlearn.simulation.behaviors import BehaviorPlan, OWNED
 from fedlearn.simulation.config import ConfigError, config_hash, resolve, tolerance_flags
 from fedlearn.simulation.federation import SimulatedFederation
 from fedlearn.simulation.metrics import (
@@ -105,7 +105,7 @@ def _start_checks(resolved: Dict, workload) -> None:
     if have_dataset is not None and have_dataset != resolved["workload"]["dataset"]:
         raise ConfigError("workload.dataset",
                           f"config says {resolved['workload']['dataset']!r} but the features file holds {have_dataset!r}")
-    if any(b["type"] in ("owned_pgd", "owned_sign_flip") for b in resolved["behaviors"]):
+    if any(b["type"] in OWNED for b in resolved["behaviors"]):
         if workload.n_classes != 2 or workload.head["type"] != "linear":
             raise ConfigError("workload.head", "owned attacks require a binary linear workload")
     for i, b in enumerate(resolved["behaviors"]):
@@ -214,7 +214,7 @@ def run(cfg: Dict, on_round: Optional[Callable[[Dict], None]] = None,
     local_gen = torch.Generator().manual_seed(int(seeds["noise"]) + 1)
     per_transfer = costs.transfer_bytes(init_params)
     attackers = plan.malicious_ids()
-    owned_enabled = any(b["type"] in ("owned_pgd", "owned_sign_flip") for b in r["behaviors"])
+    owned_enabled = any(b["type"] in OWNED for b in r["behaviors"])
     owned_ids = plan.owned_ids()
     if owned_enabled:
         released_history = {"delta": flat(init_params, list(init_params)).new_zeros(d), "round": 0,

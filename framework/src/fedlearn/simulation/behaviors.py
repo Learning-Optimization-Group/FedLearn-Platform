@@ -15,9 +15,9 @@ from typing import Dict, List, Optional, Set
 import numpy as np
 import torch
 
-from fedlearn.simulation.owned_data_attack import ascent_upload
+from fedlearn.simulation.owned_data_attack import ascent_upload, trim_ascent_upload
 
-OWNED = ("owned_pgd", "owned_sign_flip")
+OWNED = ("owned_pgd", "owned_sign_flip", "owned_trim")
 
 MALICIOUS = ("sign_flip_scale", "ipm", "alie", "label_flip", "backdoor", "free_rider", "min_max", "fang_trim", "canary", *OWNED)
 _OMNISCIENT = ("ipm", "alie", "min_max", "fang_trim")  # built from the honest clients' deltas
@@ -165,6 +165,25 @@ class BehaviorPlan:
                 delta = result["delta"]
                 diag.update({k: v for k, v in result.items() if k != "delta"})
                 diag.update(steps=b["steps"], restarts=b["restarts"], step_ratio=b["step_ratio"], search_seed=seed)
+            elif kind == "owned_trim":
+                x = torch.cat([owned_data[c][0] for c in group])
+                y = torch.cat([owned_data[c][1] for c in group])
+                seed = (self.attack_seed * 1_000_003 + round_num * 10_007) % (2 ** 63)
+                coalition_deltas = torch.stack([
+                    torch.cat([owned_records[c]["honest_delta"][k].detach().double().reshape(-1) for k in keys])
+                    for c in group
+                ])
+                result = trim_ascent_upload(
+                    weight=global_params[keys[0]], bias=global_params[keys[1]],
+                    owned_x=x, owned_y=y, coalition_deltas=coalition_deltas,
+                    clip_norm=clip_norm, total_submitted=total_submitted,
+                    seed=seed, beta=b.get("beta", 0.2), z=b.get("z", 0.84),
+                    initial_delta=initial, released_delta=released_delta,
+                    steps=b["steps"], restarts=b["restarts"], step_ratio=b["step_ratio"])
+                delta = result["delta"]
+                diag.update({k: v for k, v in result.items() if k != "delta"})
+                diag.update(steps=b["steps"], restarts=b["restarts"], step_ratio=b["step_ratio"],
+                            z=b.get("z", 0.84), beta=b.get("beta", 0.2), search_seed=seed)
             upload, at = OrderedDict(), 0
             for k in keys:
                 size = global_params[k].numel()
