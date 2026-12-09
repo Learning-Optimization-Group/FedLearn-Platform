@@ -138,12 +138,12 @@ const LandingPage: React.FC = () => {
                             </a>
                         ))}
                     </nav>
-                    <div className="flex items-center gap-2">
-                        <Link to="/login" className="hidden sm:block">
-                            <Button variant="ghost">Sign in</Button>
+                    <div className="flex items-center gap-1.5 sm:gap-2">
+                        <Link to="/login">
+                            <Button variant="ghost" size="sm" className="sm:h-10 sm:px-4">Sign in</Button>
                         </Link>
                         <Link to="/register">
-                            <Button variant="primary">Get started</Button>
+                            <Button variant="primary" size="sm" className="sm:h-10 sm:px-4">Get started</Button>
                         </Link>
                     </div>
                 </div>
