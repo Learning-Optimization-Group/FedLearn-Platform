@@ -254,48 +254,7 @@ class ComposedStrategy(Strategy):
         stats = {"aggregated": 0, "dropped": [], "failed": False, "filtered": [],
                  "message": None, "timings": {"clip": 0.0, "rule": 0.0, "noise": 0.0, "optimizer": 0.0}}
         if not results:
-            if apply_noise and self.z > 0.0:
-                if self.fixed_denominator is None:
-                    stats.update(failed=True, message=f"round {server_round}: empty cohort without fixed_denominator cannot size DP noise")
-                    if self.strict_dp_ledger:
-                        stats.update(aggregated=None, dropped=[], filtered=[], timings=None)
-                    return None, stats
-                sens = self._sensitivity(0)
-                std = self.z * sens if (sens is not None and self.z > 0) else 0.0
-                t = time.perf_counter()
-                reduced = OrderedDict()
-                for k in keys:
-                    noise = torch.empty_like(self._global[k])
-                    noise.normal_(mean=0.0, std=std, generator=self._generator)
-                    reduced[k] = noise
-                stats["timings"]["noise"] = time.perf_counter() - t
-                out = OrderedDict()
-                for k in keys:
-                    val = self._global[k] + reduced[k]
-                    if "running_var" in k or k.endswith(".var"):
-                        val = torch.clamp(val, min=1e-6)
-                    out[k] = val
-                noisy_norm = math.sqrt(sum(float((reduced[k] ** 2).sum()) for k in keys))
-                stats.update(
-                    aggregated=None if (self.strict_dp_ledger and self.adjacency == "add_remove") else 0,
-                    dropped=[] if self.strict_dp_ledger else stats["dropped"],
-                    filtered=[] if self.strict_dp_ledger else stats["filtered"],
-                    timings=None if self.strict_dp_ledger else stats["timings"],
-                    expected_cohort=self.public_cohort or self.fixed_denominator,
-                    aggregate_delta_norm=None if self.strict_dp_ledger else 0.0,
-                    noisy_aggregate_delta_norm=noisy_norm,
-                    orig_norms=None,
-                    clip_rate=None if self.strict_dp_ledger else 0.0,
-                    mean_shrink=None if self.strict_dp_ledger else 1.0,
-                    sensitivity=sens,
-                    noise_std=std,
-                    subspace_dim=self.subspace_dim,
-                    snr_amplification=1.0,
-                    noise_reduction_factor=1.0,
-                    kept_share=None,
-                )
-                return out, stats
-            else:
+            if not (apply_noise and self.z > 0.0):
                 out = OrderedDict((k, v.clone()) for k, v in self._global.items())
                 stats.update(
                     aggregate_delta_norm=0.0,
@@ -311,102 +270,110 @@ class ComposedStrategy(Strategy):
                     kept_share=None,
                 )
                 return out, stats
-
-        normalized = normalize_updates(results)
-        ok, dropped = [], []
-        for cid, params, n in normalized:
-            (ok if n > 0 and self._valid(params) else dropped).append((cid, params, n))
-        filtered = []
-        if self.norm_band is not None:
-            lo, hi = self.norm_band
-            keep = []
-            for cid, params, n in ok:
-                norm = math.sqrt(sum(float(((params[k].detach().float().cpu() - self._global[k]) ** 2).sum())
-                                     for k in self._global))
-                in_band = lo <= norm <= hi
-                if in_band and self.ks_reference_std is not None:
-                    delta = torch.cat([(params[k].detach().float().cpu() - self._global[k]).reshape(-1)
-                                       for k in self._global])
-                    in_band = ks_statistic(delta, self.ks_reference_std) <= ks_critical(delta.numel(), self.ks_alpha)
-                (keep if in_band else filtered).append((cid, params, n))
-            ok = keep
-        stats = {"aggregated": len(ok), "dropped": [str(c) for c, _, _ in dropped], "failed": False,
-                 "filtered": [str(c) for c, _, _ in filtered],
-                 "message": None, "timings": {"clip": 0.0, "rule": 0.0, "noise": 0.0, "optimizer": 0.0}}
-        if not ok:
-            stats.update(failed=True, message=f"round {server_round}: every client update was invalid or filtered")
-            if apply_noise and self.z > 0.0 and self.strict_dp_ledger:
-                stats.update(aggregated=None, dropped=[], filtered=[], timings=None)
-            return None, stats
-        if (apply_noise and self.z > 0.0 and self.public_cohort is not None
-                and self.fixed_denominator is None and len(ok) != self.public_cohort):
-            if self.strict_dp_ledger:
-                msg = (
-                    f"round {server_round}: reporting cohort does not match public_cohort={self.public_cohort}; noise "
-                    f"sized to the public cohort would not cover a {self.rule} over the clients that reported"
-                )
-                stats.update(failed=True, message=msg, aggregated=None, dropped=[], filtered=[], timings=None)
-            else:
-                msg = (
-                    f"round {server_round}: {len(ok)} clients reported but public_cohort={self.public_cohort}; noise "
-                    f"sized to the public cohort would not cover a {self.rule} over the clients that reported"
-                )
-                stats.update(failed=True, message=msg)
-            return None, stats
-        t = time.perf_counter()
-        raw = [OrderedDict((k, p[k].detach().float().cpu() - self._global[k]) for k in keys) for _, p, _ in ok]
-        norms = [math.sqrt(sum(float((d[k].double() * d[k].double()).sum()) for k in keys)) for d in raw]
-        effective_clip = self.clip_norm
-        if self.clip_norm is not None and self.rule == "centered_clip" and self.fixed_denominator is not None:
-            tau = float(self.rule_params.get("tau", self.clip_norm))
-            effective_clip = min(self.clip_norm, tau)
-
-        if effective_clip is not None:
-            _, deltas = clipped_deltas(ok, self._global, keys, effective_clip)
-            shrink = [min(1.0, effective_clip / (x + 1e-12)) for x in norms]
+            if self.fixed_denominator is None:
+                stats.update(failed=True, message=f"round {server_round}: empty cohort without fixed_denominator cannot size DP noise")
+                if self.strict_dp_ledger:
+                    stats.update(aggregated=None, dropped=[], filtered=[], timings=None)
+                return None, stats
+            ok, norms, shrink, kept = [], [], [], None
+            reduced = OrderedDict((k, torch.zeros_like(v)) for k, v in self._global.items())
+            raw_reduced_norm = 0.0
         else:
-            deltas, shrink = raw, [1.0] * len(raw)
-        stats["timings"]["clip"] = time.perf_counter() - t
-        t = time.perf_counter()
-        try:
-            if self.fixed_denominator is not None:
-                if self.rule in ("mean", "centered_clip"):
-                    reduced = OrderedDict()
-                    for key in keys:
-                        stacked = torch.stack([d[key] for d in deltas], dim=0)
-                        reduced[key] = stacked.sum(dim=0) / float(self.fixed_denominator)
-                    kept = None
-                elif self.rule == "trimmed_mean":
-                    beta = float(self.rule_params.get("trim_ratio", 0.0))
-                    D = float(self.fixed_denominator)
-                    k = int(beta * D)
-                    D_trim = max(1.0, D - 2 * k)
-                    n_curr = len(deltas)
-                    reduced = OrderedDict()
-                    for key in keys:
-                        if n_curr <= 2 * k:
-                            reduced[key] = torch.zeros_like(deltas[0][key])
-                        else:
+            normalized = normalize_updates(results)
+            ok, dropped = [], []
+            for cid, params, n in normalized:
+                (ok if n > 0 and self._valid(params) else dropped).append((cid, params, n))
+            filtered = []
+            if self.norm_band is not None:
+                lo, hi = self.norm_band
+                keep = []
+                for cid, params, n in ok:
+                    norm = math.sqrt(sum(float(((params[k].detach().float().cpu() - self._global[k]) ** 2).sum())
+                                         for k in self._global))
+                    in_band = lo <= norm <= hi
+                    if in_band and self.ks_reference_std is not None:
+                        delta = torch.cat([(params[k].detach().float().cpu() - self._global[k]).reshape(-1)
+                                           for k in self._global])
+                        in_band = ks_statistic(delta, self.ks_reference_std) <= ks_critical(delta.numel(), self.ks_alpha)
+                    (keep if in_band else filtered).append((cid, params, n))
+                ok = keep
+            stats = {"aggregated": len(ok), "dropped": [str(c) for c, _, _ in dropped], "failed": False,
+                     "filtered": [str(c) for c, _, _ in filtered],
+                     "message": None, "timings": {"clip": 0.0, "rule": 0.0, "noise": 0.0, "optimizer": 0.0}}
+            if not ok:
+                stats.update(failed=True, message=f"round {server_round}: every client update was invalid or filtered")
+                if apply_noise and self.z > 0.0 and self.strict_dp_ledger:
+                    stats.update(aggregated=None, dropped=[], filtered=[], timings=None)
+                return None, stats
+            if (apply_noise and self.z > 0.0 and self.public_cohort is not None
+                    and self.fixed_denominator is None and len(ok) != self.public_cohort):
+                if self.strict_dp_ledger:
+                    msg = (
+                        f"round {server_round}: reporting cohort does not match public_cohort={self.public_cohort}; noise "
+                        f"sized to the public cohort would not cover a {self.rule} over the clients that reported"
+                    )
+                    stats.update(failed=True, message=msg, aggregated=None, dropped=[], filtered=[], timings=None)
+                else:
+                    msg = (
+                        f"round {server_round}: {len(ok)} clients reported but public_cohort={self.public_cohort}; noise "
+                        f"sized to the public cohort would not cover a {self.rule} over the clients that reported"
+                    )
+                    stats.update(failed=True, message=msg)
+                return None, stats
+            t = time.perf_counter()
+            raw = [OrderedDict((k, p[k].detach().float().cpu() - self._global[k]) for k in keys) for _, p, _ in ok]
+            norms = [math.sqrt(sum(float((d[k].double() * d[k].double()).sum()) for k in keys)) for d in raw]
+            effective_clip = self.clip_norm
+            if self.rule == "centered_clip" and self.fixed_denominator is not None:
+                tau = float(self.rule_params.get("tau", _RULE_DEFAULTS["tau"]))
+                effective_clip = tau if self.clip_norm is None else min(self.clip_norm, tau)
+
+            if effective_clip is not None:
+                _, deltas = clipped_deltas(ok, self._global, keys, effective_clip)
+                shrink = [min(1.0, effective_clip / (x + 1e-12)) for x in norms]
+            else:
+                deltas, shrink = raw, [1.0] * len(raw)
+            stats["timings"]["clip"] = time.perf_counter() - t
+            t = time.perf_counter()
+            try:
+                if self.fixed_denominator is not None:
+                    if self.rule in ("mean", "centered_clip"):
+                        reduced = OrderedDict()
+                        for key in keys:
                             stacked = torch.stack([d[key] for d in deltas], dim=0)
-                            s_stacked, _ = torch.sort(stacked, dim=0)
-                            retained = s_stacked[k : n_curr - k]
-                            reduced[key] = retained.sum(dim=0) / float(D_trim)
-                    kept = None
+                            reduced[key] = stacked.sum(dim=0) / float(self.fixed_denominator)
+                        kept = None
+                    elif self.rule == "trimmed_mean":
+                        beta = float(self.rule_params.get("trim_ratio", 0.0))
+                        D = float(self.fixed_denominator)
+                        k = int(beta * D)
+                        D_trim = max(1.0, D - 2 * k)
+                        n_curr = len(deltas)
+                        reduced = OrderedDict()
+                        for key in keys:
+                            if n_curr <= 2 * k:
+                                reduced[key] = torch.zeros_like(deltas[0][key])
+                            else:
+                                stacked = torch.stack([d[key] for d in deltas], dim=0)
+                                s_stacked, _ = torch.sort(stacked, dim=0)
+                                retained = s_stacked[k : n_curr - k]
+                                reduced[key] = retained.sum(dim=0) / float(D_trim)
+                        kept = None
+                    else:
+                        reduced, kept = self._reduce_deltas(deltas, [n for _, _, n in ok], keys)
                 else:
                     reduced, kept = self._reduce_deltas(deltas, [n for _, _, n in ok], keys)
-            else:
-                reduced, kept = self._reduce_deltas(deltas, [n for _, _, n in ok], keys)
-            stats.update(self._reduction_diagnostics(deltas, keys))
-        except ValueError as exc:  # the rule's own precondition, e.g. Krum's n >= 2f + 3
-            if apply_noise and self.z > 0.0 and self.strict_dp_ledger:
-                # Rule preconditions interpolate the reporting count into their message; withhold it.
-                stats.update(failed=True, message=f"round {server_round}: rule {self.rule!r} refused: precondition not met",
-                             aggregated=None, dropped=[], filtered=[], timings=None)
-            else:
-                stats.update(failed=True, message=f"round {server_round}: rule {self.rule!r} refused: {exc}")
-            return None, stats
-        stats["timings"]["rule"] = time.perf_counter() - t
-        raw_reduced_norm = math.sqrt(sum(float((reduced[k] ** 2).sum()) for k in keys))
+                stats.update(self._reduction_diagnostics(deltas, keys))
+            except ValueError as exc:  # the rule's own precondition, e.g. Krum's n >= 2f + 3
+                if apply_noise and self.z > 0.0 and self.strict_dp_ledger:
+                    # Rule preconditions interpolate the reporting count into their message; withhold it.
+                    stats.update(failed=True, message=f"round {server_round}: rule {self.rule!r} refused: precondition not met",
+                                 aggregated=None, dropped=[], filtered=[], timings=None)
+                else:
+                    stats.update(failed=True, message=f"round {server_round}: rule {self.rule!r} refused: {exc}")
+                return None, stats
+            stats["timings"]["rule"] = time.perf_counter() - t
+            raw_reduced_norm = math.sqrt(sum(float((reduced[k] ** 2).sum()) for k in keys))
         sens = self._sensitivity(len(ok))
         std = self.z * sens if (sens is not None and self.z > 0) else 0.0
         if apply_noise and self.z > 0.0 and not std > 0.0:
@@ -475,9 +442,9 @@ class ComposedStrategy(Strategy):
             stats["timings"] = None
         else:
             agg_norm = raw_reduced_norm
-            c_rate = sum(1 for s in shrink if s < 1.0) / len(shrink)
-            m_shrink = sum(shrink) / len(shrink)
-            o_norms = ({str(c): x for (c, _, _), x in zip(ok, norms)} if self.z == 0.0 else None)
+            c_rate = (sum(1 for s in shrink if s < 1.0) / len(shrink)) if shrink else 0.0
+            m_shrink = (sum(shrink) / len(shrink)) if shrink else 1.0
+            o_norms = ({str(c): x for (c, _, _), x in zip(ok, norms)} if (self.z == 0.0 and ok) else None)
             k_share = ({str(c): s for (c, _, _), s in zip(ok, kept)} if kept is not None else None)
 
         stats.update(
@@ -510,7 +477,7 @@ class ComposedStrategy(Strategy):
             self.last_round_stats = stats
             log.error(stats["message"])
             return None
-        if results and self._fedopt is not None:
+        if (results or (self.z > 0.0 and self.fixed_denominator is not None)) and self._fedopt is not None:
             t = time.perf_counter()
             out = self._fedopt.aggregate_fit(server_round, [(OrderedDict((k, v.clone()) for k, v in out.items()), 1)])
             if stats.get("timings") is not None:

@@ -65,6 +65,20 @@ def test_tiny_mu_satisfies_any_delta_at_zero_epsilon():
     assert gdp_epsilon(1e6, 1, 1e-5) == 0.0
 
 
+@pytest.mark.parametrize("target, steps, delta", [
+    (1e-12, 8, 1e-12),
+    (1e-10, 1, 1e-10),
+    (1e-6, 20, 1e-8),
+    (1.0, 20, 1e-5),
+    (4.0, 20, 1e-5),
+])
+def test_required_noise_multiplier_feasible_across_tiny_and_ordinary_budgets(target, steps, delta):
+    z = gdp_required_noise_multiplier(target, steps, delta)
+    assert math.isfinite(z) and z > 0.0
+    assert gdp_delta(target, gdp_mu(z, steps)) <= delta
+    assert gdp_delta(target, gdp_mu(z * 0.999, steps)) > delta
+
+
 @pytest.mark.parametrize("call", [
     lambda: gdp_epsilon(0.0, 20, 1e-5),
     lambda: gdp_epsilon(1.0, 0, 1e-5),

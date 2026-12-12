@@ -647,3 +647,93 @@ def test_composed_strategy_trimmed_mean_accepts_valid_trim_ratios():
             public_cohort=80,
         )
         assert s_dp.rule_params["trim_ratio"] == valid_trim
+
+
+@pytest.mark.parametrize("subspace_dim", [None, 2])
+@pytest.mark.parametrize("optimizer", ["none", "adam"])
+def test_empty_cohort_matches_all_zero_singleton_under_dp(subspace_dim, optimizer):
+    """Empty cohort under fixed-denominator DP matches an all-zero singleton bit-for-bit across
+    subspace projection, server optimizer state, and release-ledger statistics."""
+    glob = _global()
+    d_ambient = sum(v.numel() for v in glob.values())
+    common = dict(
+        rule="mean",
+        clip_norm=1.0,
+        central_noise_multiplier=1.5,
+        adjacency="add_remove",
+        fixed_denominator=25.0,
+        subspace_dim=subspace_dim,
+        subspace_seed=19,
+        optimizer=optimizer,
+        optimizer_lr=0.1,
+        noise_seed=101,
+        strict_dp_ledger=True,
+    )
+    s_empty = ComposedStrategy(OrderedDict((k, v.clone()) for k, v in glob.items()), **common)
+    s_zero = ComposedStrategy(OrderedDict((k, v.clone()) for k, v in glob.items()), **common)
+
+    for rnd in (1, 2):
+        zero_singleton = [("c0", OrderedDict((k, v.clone()) for k, v in s_zero._global.items()), 1)]
+        out_empty = s_empty.aggregate_fit(rnd, [])
+        out_zero = s_zero.aggregate_fit(rnd, zero_singleton)
+        assert out_empty is not None and out_zero is not None
+        for k in glob:
+            assert torch.equal(out_empty[k], out_zero[k])
+            assert torch.equal(s_empty._global[k], s_zero._global[k])
+
+        st_e, st_z = s_empty.last_round_stats, s_zero.last_round_stats
+        expected_snr = math.sqrt(d_ambient / subspace_dim) if subspace_dim is not None else 1.0
+        expected_nrf = float(subspace_dim) / float(d_ambient) if subspace_dim is not None else 1.0
+        for st in (st_e, st_z):
+            assert st["aggregated"] is None
+            assert st["timings"] is None
+            for censored_key in ("aggregate_delta_norm", "orig_norms", "clip_rate", "mean_shrink", "kept_share"):
+                assert st[censored_key] is None
+            assert st["snr_amplification"] == pytest.approx(expected_snr)
+            assert st["noise_reduction_factor"] == pytest.approx(expected_nrf)
+        assert st_e["noisy_aggregate_delta_norm"] == pytest.approx(st_z["noisy_aggregate_delta_norm"])
+        assert st_e["sensitivity"] == pytest.approx(st_z["sensitivity"])
+        assert st_e["noise_std"] == pytest.approx(st_z["noise_std"])
+
+
+def test_empty_cohort_without_dp_skips_optimizer_and_leaves_model_unchanged():
+    """Non-DP empty round must leave model and optimizer state unchanged even when optimizer='adam'."""
+    glob = _global()
+    strat = ComposedStrategy(
+        OrderedDict((k, v.clone()) for k, v in glob.items()),
+        rule="mean",
+        clip_norm=1.0,
+        central_noise_multiplier=0.0,
+        optimizer="adam",
+        optimizer_lr=0.1,
+    )
+    out = strat.aggregate_fit(1, [])
+    assert out is not None
+    for k in glob:
+        assert torch.equal(out[k], glob[k])
+    assert strat._fedopt._m is None
+
+
+def test_fixed_denominator_centered_clip_clips_to_tau_when_clip_norm_is_none():
+    """Non-DP fixed-denominator centered_clip (clip_norm=None) must still clip updates to tau."""
+    glob = OrderedDict(w=torch.zeros(2))
+    tau = 0.5
+    denom = 4.0
+    # Client 0: delta = [3.0, 4.0], norm = 5.0 > tau=0.5 -> clipped to [0.3, 0.4]
+    # Client 1: delta = [0.2, 0.0], norm = 0.2 <= tau=0.5 -> unclipped [0.2, 0.0]
+    updates = [
+        ("c0", OrderedDict(w=torch.tensor([3.0, 4.0])), 1),
+        ("c1", OrderedDict(w=torch.tensor([0.2, 0.0])), 1),
+    ]
+    strat = ComposedStrategy(
+        glob,
+        rule="centered_clip",
+        clip_norm=None,
+        rule_params={"tau": tau, "iterations": 1},
+        fixed_denominator=denom,
+        central_noise_multiplier=0.0,
+    )
+    out = strat.aggregate_fit(1, updates)
+    expected = torch.tensor([(0.3 + 0.2) / denom, (0.4 + 0.0) / denom])
+    torch.testing.assert_close(out["w"], expected)
+    assert strat.last_round_stats["clip_rate"] == pytest.approx(0.5)
