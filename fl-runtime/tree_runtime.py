@@ -18,7 +18,7 @@ from fedlearn.security.interceptor import interceptor_from_env
 from fedlearn.security.tls import check_server_tls_policy
 from fedlearn.tree.contract import validate_contract
 from fedlearn.tree.coordinator import TreeCoordinator
-from fedlearn.tree.model import _xgb, canonical, initial_model, load_model, validate_model
+from fedlearn.tree.model import _xgb, initial_model, load_model, validate_model
 from fedlearn.tree.schema import MODEL_SCHEMAS, model_schema
 from fedlearn.tree.transport import add_tree_services
 
@@ -159,7 +159,8 @@ def server_main():
         final = bytes(model.save_raw(raw_format="ubj"))
         path = Path(args.model_path)
         temporary = path.with_suffix(path.suffix + ".part")
-        temporary.write_bytes(final); temporary.replace(path)
+        temporary.write_bytes(final)
+        temporary.replace(path)
         card = dict(recipe_key="XGBOOST", strategy="XgbBagging", rounds=contract.num_rounds,
                     xgboost_version="3.4.1", feature_names=list(contract.tree_training.feature_names),
                     objective="binary:logistic", cohort_size=contract.clients_per_round,

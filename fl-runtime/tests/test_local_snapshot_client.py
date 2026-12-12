@@ -69,7 +69,8 @@ def test_android_snapshot_reads_identical_tensors_and_verifies_its_content(tmp_p
                                  "f0,f1,f2,f3,label\n"])
 def test_bad_local_csv_is_refused(tmp_path, text):
     from local_snapshot import load_vector_snapshot
-    p = tmp_path / "bad.csv"; p.write_text(text)
+    p = tmp_path / "bad.csv"
+    p.write_text(text)
     with pytest.raises(ValueError):
         load_vector_snapshot(p, plan().data, ["c0", "c1", "c2"])
 
@@ -93,7 +94,8 @@ def local_contract(tmp_path):
     c = parse_contract_binary((root / "framework/tests/fixtures/execution_contract_v1/golden_tinynet_fedavg.binpb").read_bytes())
     c.model_training.data.CopyFrom(plan().data)
     c.model_training.local_training.CopyFrom(plan().local_training)
-    p = tmp_path / "contract.json"; p.write_text(json_format.MessageToJson(c))
+    p = tmp_path / "contract.json"
+    p.write_text(json_format.MessageToJson(c))
     return c, p
 
 
@@ -185,10 +187,12 @@ def test_rehashed_but_incompatible_snapshot_is_refused(tmp_path, case):
     elif case == "shape":
         meta["inputShape"] = [2, 2]
     elif case == "labels":
-        y[0] = 999; (path / "targets.i64").write_bytes(y.tobytes())
+        y[0] = 999
+        (path / "targets.i64").write_bytes(y.tobytes())
         meta["targetsSha256"] = hashlib.sha256(y.tobytes()).hexdigest()
     else:
-        x[0, 0] = np.nan; (path / "inputs.f32").write_bytes(x.tobytes())
+        x[0, 0] = np.nan
+        (path / "inputs.f32").write_bytes(x.tobytes())
         meta["inputsSha256"] = hashlib.sha256(x.tobytes()).hexdigest()
     content = {k: v for k, v in meta.items() if k != "snapshotId"}
     meta["snapshotId"] = hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -248,8 +252,10 @@ def test_cli_refuses_incompatible_local_data_intent(tmp_path, monkeypatch, case)
         c.model_training.data.CopyFrom(execution_plan.resolve_model_training("TINYNET_GOLDEN", "FedAvg", "FULL").data)
         c.model_training.local_training.CopyFrom(plan().local_training)
     elif case == "zeroth_order":
-        strategy = "DeComFL"; c.strategy = pb.STRATEGY_DECOMFL
-        previous = pb.ModelTraining(); previous.CopyFrom(c.model_training)
+        strategy = "DeComFL"
+        c.strategy = pb.STRATEGY_DECOMFL
+        previous = pb.ModelTraining()
+        previous.CopyFrom(c.model_training)
         c.model_training.CopyFrom(execution_plan.resolve_model_training("TINYNET_GOLDEN", strategy, "FULL", data_source="LOCAL_SNAPSHOT"))
         c.model_training.model_revision = previous.model_revision
         c.model_training.initial_state_sha256 = previous.initial_state_sha256

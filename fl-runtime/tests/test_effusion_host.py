@@ -1,6 +1,5 @@
 """Host scheduling and instrumentation use independent logical-client state."""
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -69,7 +68,8 @@ def _acquire(limiter, stop):
 
 
 def test_journal_requires_each_declared_round_for_each_identity(tmp_path):
-    d = tmp_path/'data';d.mkdir()
+    d = tmp_path/'data'
+    d.mkdir()
     path, _, _, _ = pack(d)
     data = load(path)
     journal = module().HostJournal(tmp_path/'out', data)
@@ -87,7 +87,8 @@ def test_journal_requires_each_declared_round_for_each_identity(tmp_path):
 
 
 def test_complete_fits_require_acknowledged_uploads(tmp_path):
-    d=tmp_path/'data';d.mkdir()
+    d=tmp_path/'data'
+    d.mkdir()
     path,_,_,_=pack(d)
     journal=module().HostJournal(tmp_path/'out',load(path))
     for cid in journal.data.clients:
@@ -103,7 +104,8 @@ def test_complete_fits_require_acknowledged_uploads(tmp_path):
 
 def test_journal_records_owned_process_for_bounded_supervision(tmp_path):
     import os
-    d=tmp_path/'data';d.mkdir()
+    d=tmp_path/'data'
+    d.mkdir()
     path,_,_,_=pack(d)
     journal=module().HostJournal(tmp_path/'out',load(path))
     process=json.loads((journal.output/'process.json').read_text())
@@ -136,7 +138,9 @@ def test_rpc_measurement_counts_actual_protobuf_messages():
 def test_canonical_entry_dispatches_before_legacy_dependencies(monkeypatch):
     captured={}
     stub=types.ModuleType('effusion_host')
-    def cli_main(factory):captured['factory']=factory;return 0
+    def cli_main(factory):
+        captured['factory']=factory
+        return 0
     stub.cli_main=cli_main
     monkeypatch.setitem(sys.modules,'effusion_host',stub)
     monkeypatch.setattr(sys,'argv',['client.py','--effusion-host-plan','generated'])

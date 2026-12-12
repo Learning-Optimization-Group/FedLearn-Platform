@@ -109,7 +109,8 @@ def test_cnn_decomfl_fit_repeats_scalars_and_counts_every_local_image(tmp_path, 
 
 
 def android_snapshot(tmp_path):
-    path = tmp_path / "snapshot"; path.mkdir()
+    path = tmp_path / "snapshot"
+    path.mkdir()
     # Literal normalization fingerprint matches Kotlin Float bits for 0.5.
     x = np.linspace(-1, 1, 3 * 3 * 32 * 32, dtype="<f4").reshape(3, 3, 32, 32)
     y = np.array([0, 1, 2], dtype="<i8")
@@ -185,21 +186,31 @@ def test_malformed_image_package_is_refused_before_training(tmp_path, damage):
     with zipfile.ZipFile(path) as z:
         meta = json.loads(z.read("dataset.json"))
         records = [json.loads(s) for s in z.read("records.jsonl").decode().splitlines()]
-    if damage == "count": meta["recordCount"] += 1
-    elif damage == "large_count": meta["recordCount"] = 1_000_000
-    elif damage == "shape": meta["width"] = 31
-    elif damage == "label": records[0]["label"] = "unknown"
-    elif damage == "pixel_length": records[0]["pixels"] = "AAAA"
-    elif damage == "base64": records[0]["pixels"] = "***"
-    elif damage == "classes": meta["classNames"].reverse()
+    if damage == "count":
+        meta["recordCount"] += 1
+    elif damage == "large_count":
+        meta["recordCount"] = 1_000_000
+    elif damage == "shape":
+        meta["width"] = 31
+    elif damage == "label":
+        records[0]["label"] = "unknown"
+    elif damage == "pixel_length":
+        records[0]["pixels"] = "AAAA"
+    elif damage == "base64":
+        records[0]["pixels"] = "***"
+    elif damage == "classes":
+        meta["classNames"].reverse()
     text = json.dumps(meta)
-    if damage == "duplicate_json_field": text = text[:-1] + ',"recordCount":3}'
+    if damage == "duplicate_json_field":
+        text = text[:-1] + ',"recordCount":3}'
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("dataset.json", text)
         z.writestr("records.jsonl", "\n".join(json.dumps(r) for r in records))
-        if damage == "extra_entry": z.writestr("../inputs.f32", "unsafe")
+        if damage == "extra_entry":
+            z.writestr("../inputs.f32", "unsafe")
         if damage == "duplicate_entry":
-            with pytest.warns(UserWarning): z.writestr("dataset.json", text)
+            with pytest.warns(UserWarning):
+                z.writestr("dataset.json", text)
     with pytest.raises(ValueError):
         load_local_snapshot(path, training().data, recipes.get_recipe("CNN").classes)
 
@@ -254,7 +265,8 @@ def test_zip_metadata_budget_is_enforced_before_full_directory_parsing(tmp_path,
     path, _ = package(tmp_path)
     if damage in ("many_entries", "conflicting_zip64"):
         with zipfile.ZipFile(path, "w") as z:
-            for i in range(2000): z.writestr(f"empty-{i}", b"")
+            for i in range(2000):
+                z.writestr(f"empty-{i}", b"")
         if damage == "conflicting_zip64":
             raw = path.read_bytes()
             fields = struct.unpack("<4s4H2IH", raw[-22:])
@@ -287,7 +299,8 @@ def test_cli_accepts_local_image_package_and_cnn_adam_fit_matches_manual_steps(t
     c.recipe = pb.RECIPE_CNN
     c.num_rounds = 2
     c.seed = 77
-    contract = tmp_path / "contract.json"; contract.write_text(json_format.MessageToJson(c))
+    contract = tmp_path / "contract.json"
+    contract.write_text(json_format.MessageToJson(c))
     for key in ("USE_LLM", "USE_MLP", "USE_PNEUMONIA", "USE_LLM_LORA", "USE_DERIVED", "USE_WIRE_SUBSET"):
         monkeypatch.setattr(client, key, False)
     monkeypatch.setattr(client, "MODEL_TYPE", "CNN")

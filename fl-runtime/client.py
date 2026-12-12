@@ -39,19 +39,18 @@ if __name__ == "__main__":
     dispatch_tree_cli("client")
 
 
-import os
-import sys
+import os  # noqa: E402
+import sys  # noqa: E402
 try:
-    import sklearn  # Pre-load sklearn to fix ARM64 static TLS block memory allocation issues with libgomp
+    import sklearn  # noqa: F401 - Pre-load sklearn to fix ARM64 static TLS block memory allocation issues with libgomp
 except (ImportError, OSError):
     pass
 
-import argparse
-from pathlib import Path
-import signal
-import torch
-import time
-import threading
+import argparse  # noqa: E402
+from pathlib import Path  # noqa: E402
+import signal  # noqa: E402
+import torch  # noqa: E402
+import time  # noqa: E402
 
 def _sigterm_handler(signum, frame):
     raise KeyboardInterrupt("Received SIGTERM signal for graceful shutdown")
@@ -60,21 +59,17 @@ try:
     signal.signal(signal.SIGTERM, _sigterm_handler)
 except (ValueError, AttributeError):
     pass
-import numpy as np
-import pandas as pd
-from collections import OrderedDict
-from typing import List, Tuple
-from torch import nn
-import torch.nn.functional as F
-from torch.utils.data import DataLoader
-from torch.optim.lr_scheduler import CosineAnnealingLR
-import psutil
-import fedlearn as fl
-from fedlearn.client import DeComFLClient  # Import DeComFL client from framework
+import numpy as np  # noqa: E402
+from collections import OrderedDict  # noqa: E402
+from typing import Tuple  # noqa: E402
+from torch.utils.data import DataLoader  # noqa: E402
+import psutil  # noqa: E402
+import fedlearn as fl  # noqa: E402
+from fedlearn.client import DeComFLClient  # noqa: E402 - Import DeComFL client from framework
 
-from datasets import load_dataset
-from transformers import AutoTokenizer, get_linear_schedule_with_warmup
-from device import resolve_device
+from datasets import load_dataset  # noqa: E402
+from transformers import AutoTokenizer  # noqa: E402
+from device import resolve_device  # noqa: E402
 
 
 try:
@@ -439,7 +434,7 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
         learning_rate = learning_rate_override
 
     print(f"\n{'='*60}")
-    print(f"TRAINING DEBUG INFO")
+    print("TRAINING DEBUG INFO")
     print(f"{'='*60}")
     print(f"  Dataset: {dataset_name}")
     print(f"  Learning rate: {learning_rate}")
@@ -479,7 +474,7 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
             )
     else:
         optimizer = torch.optim.Adam(net.parameters(), lr=learning_rate)
-        print(f"  Optimizer: Adam")
+        print("  Optimizer: Adam")
     # The loss follows the ARM's objective, not a hardcoded default: OVA_LP trains the same
     # parameters as FROZEN_HEAD and differs only here, in C independent binary classifiers instead
     # of one softmax. Defaults to cross-entropy when no recipe is set (tests, legacy callers), so
@@ -536,7 +531,7 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
             batch_received_time = time.perf_counter()
             total_data_loading_s += (batch_received_time - last_batch_time)
             if i == 0:
-                print(f"\n   [DEBUG] First batch info:")
+                print("\n   [DEBUG] First batch info:")
                 if USE_LLM:
                     print(f"     Batch keys: {list(batch.keys())}")
                     print(f"     Input IDs shape: {batch['input_ids'].shape}")
@@ -566,7 +561,7 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
                     print(f"     Predictions: {torch.argmax(outputs.logits, dim=-1)[:5]}")
                     print(f"     True labels: {batch['labels'][:5]}")
 
-                    print(f"\n     [DETAILED DEBUG]")
+                    print("\n     [DETAILED DEBUG]")
                     print(f"     Optimizer type: {type(optimizer).__name__}")
                     print(f"     Optimizer LR: {optimizer.param_groups[0]['lr']:.2e}")
                     print(f"     Model device: {next(net.parameters()).device}")
@@ -609,7 +604,7 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
             if torch.isnan(loss) or torch.isinf(loss):
                 if EXECUTION_CONTRACT is not None:
                     raise RuntimeError("Contracted training produced a non-finite loss")
-                print(f"   [Training] WARNING: Invalid loss detected (NaN/Inf), skipping batch")
+                print("   [Training] WARNING: Invalid loss detected (NaN/Inf), skipping batch")
                 continue
 
             if EXECUTION_CONTRACT is None and loss.item() > 100.0:
@@ -638,7 +633,7 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
                 print(f"     Gradient norm: {total_norm:.4f}")
 
                 print(f"     Gradient clipping: {'YES (max_norm=1.0)' if False else 'NO'}")  # We removed clipping
-                print(f"\n     [WEIGHT UPDATE CHECK]")
+                print("\n     [WEIGHT UPDATE CHECK]")
                 # Get a reference weight before optimizer.step()
                 ref_weight_before = net.model.decoder.final_layer_norm.weight.clone()
 
@@ -949,7 +944,7 @@ class ZOSLClient(fl.Client):
     def set_grpc_client(self, grpc_client):
         """Set the gRPC client for heartbeat updates."""
         self.grpc_client = grpc_client
-        print(f"[Client] gRPC client configured for heartbeat updates.")
+        print("[Client] gRPC client configured for heartbeat updates.")
 
     def get_parameters(self) -> OrderedDict[str, torch.Tensor]:
         if USE_LLM_LORA:
@@ -999,7 +994,7 @@ class ZOSLClient(fl.Client):
 
         if server_round == 1:
             print(f"\n{'='*60}")
-            print(f"CLIENT RECEIVED PARAMETERS - ROUND 1")
+            print("CLIENT RECEIVED PARAMETERS - ROUND 1")
             print(f"{'='*60}")
             print(f"Total parameters: {len(parameters)}")
 
@@ -1009,22 +1004,22 @@ class ZOSLClient(fl.Client):
                     if parameters['score.weight'].shape[0] != 3:
                         print(f"❌ WRONG! Expected [3, 768], got {parameters['score.weight'].shape}")
                     else:
-                        print(f"✅ Correct shape [3, 768]")
+                        print("✅ Correct shape [3, 768]")
                 else:
-                    print(f"❌ score.weight MISSING!")
+                    print("❌ score.weight MISSING!")
 
                 # Bias might not exist
                 if 'score.bias' in parameters:
                     print(f"✅ score.bias: {parameters['score.bias'].shape}")
                 else:
-                    print(f"ℹ️  score.bias not present (expected for OPT)")
+                    print("ℹ️  score.bias not present (expected for OPT)")
 
             print(f"{'='*60}\n")
 
         parameters = OrderedDict({k: v.to(DEVICE) for k, v in parameters.items()})
 
         initial_params = {k: v.clone() for k, v in parameters.items()}
-        print(f"\n[FIT DEBUG] Initial parameter stats:")
+        print("\n[FIT DEBUG] Initial parameter stats:")
         for name, param in list(parameters.items())[:3]:  # First 3 layers
             print(f"  {name}: mean={param.mean().item():.6f}, std={param.std().item():.6f}")
 
@@ -1048,7 +1043,7 @@ class ZOSLClient(fl.Client):
             loaded_embed = self.net.model.decoder.embed_tokens.weight
             loaded_score = self.net.score.weight
 
-            print(f"\n[VERIFY LOAD] After load_state_dict:")
+            print("\n[VERIFY LOAD] After load_state_dict:")
             print(f"  embed_tokens mean: {loaded_embed.mean().item():.6f}")
             print(f"  embed_tokens std: {loaded_embed.std().item():.6f}")
             print(f"  score.weight mean: {loaded_score.mean().item():.6f}")
@@ -1057,14 +1052,14 @@ class ZOSLClient(fl.Client):
             # Compare with what was sent
             if 'model.decoder.embed_tokens.weight' in parameters:
                 sent_embed = parameters['model.decoder.embed_tokens.weight']
-                print(f"\n[VERIFY LOAD] What was sent by server:")
+                print("\n[VERIFY LOAD] What was sent by server:")
                 print(f"  embed_tokens mean: {sent_embed.mean().item():.6f}")
                 print(f"  embed_tokens std: {sent_embed.std().item():.6f}")
 
                 if torch.allclose(loaded_embed, sent_embed):
-                    print(f"  ✅ MATCH: Parameters loaded correctly")
+                    print("  ✅ MATCH: Parameters loaded correctly")
                 else:
-                    print(f"  ❌ MISMATCH: Parameters NOT loaded correctly!")
+                    print("  ❌ MISMATCH: Parameters NOT loaded correctly!")
 
         # Get local epochs from config or use dataset default
         if USE_LLM:
@@ -1114,11 +1109,11 @@ class ZOSLClient(fl.Client):
         # differ between the compacted peft upload form and net.state_dict(), causing KeyError)
         if not USE_LLM_LORA:
             final_params = self.net.state_dict()
-            print(f"\n[FIT DEBUG] Final parameter stats:")
+            print("\n[FIT DEBUG] Final parameter stats:")
             for name, param in list(final_params.items())[:3]:  # First 3 layers
                 print(f"  {name}: mean={param.mean().item():.6f}, std={param.std().item():.6f}")
 
-            print(f"\n[FIT DEBUG] Parameter changes:")
+            print("\n[FIT DEBUG] Parameter changes:")
             total_change = 0
             num_params = 0
             for name in list(initial_params.keys())[:3]:
@@ -1129,7 +1124,7 @@ class ZOSLClient(fl.Client):
             print(f"  Average parameter change: {total_change/num_params:.6e}")
 
             if total_change/num_params < 1e-8:
-                print(f"  WARNING: Parameters barely changed! Model may not be training!")
+                print("  WARNING: Parameters barely changed! Model may not be training!")
 
         # Logging after training
         log_processing_usage("after training finished")
@@ -1397,7 +1392,7 @@ def main():
     global USE_LLM, USE_MLP, USE_PNEUMONIA, USE_LLM_LORA, USE_DERIVED, USE_WIRE_SUBSET, TRAINING_ARM, MODEL_TYPE, LLM_LORA_AGGREGATION, LLM_LORA_MODEL_NAME, LLM_LORA_TASK_TYPE, DATASET_NAME, BATCH_SIZE, DEVICE
 
     print(f"\n{'='*60}")
-    print(f"DEVICE DETECTION")
+    print("DEVICE DETECTION")
     print(f"{'='*60}")
     print(f"torch.cuda.is_available(): {torch.cuda.is_available()}")
     if torch.cuda.is_available():
@@ -1464,7 +1459,7 @@ def main():
         dataset_path, num_clients = apply_ecg_run_settings(args)
 
         print(f"\n{'='*60}")
-        print(f"MLP MODEL DETECTED - Using Hardcoded ECG Configuration")
+        print("MLP MODEL DETECTED - Using Hardcoded ECG Configuration")
         print(f"{'='*60}")
         print(f"  Dataset: {args.dataset}")
         print(f"  Dataset path: {dataset_path}")
@@ -1509,9 +1504,9 @@ def main():
 
     # Print configuration
     print(f"\n{'='*60}")
-    print(f"Starting FedLearn Client")
+    print("Starting FedLearn Client")
     print(f"{'='*60}")
-    print(f"Configuration:")
+    print("Configuration:")
     print(f"  Project ID: {args.project_id}")
     print(f"  Partition ID: {args.partition_id}")
     if USE_LLM_LORA:

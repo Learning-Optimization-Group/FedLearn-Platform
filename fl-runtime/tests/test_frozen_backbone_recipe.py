@@ -9,7 +9,6 @@ but excluded from --describe / the project picker (superseded by the real deriva
 import os
 import sys
 
-import pytest
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -104,8 +103,10 @@ def test_recipe_derived_model_is_a_valid_subset_federation_participant():
     server = recipes.build_frozen_backbone_model(num_classes=3, backbone_bytes=blob)
 
     with torch.no_grad():
-        c0.head.weight.fill_(0.25); c0.head.bias.fill_(0.1)
-        c1.head.weight.fill_(0.75); c1.head.bias.fill_(0.3)
+        c0.head.weight.fill_(0.25)
+        c0.head.bias.fill_(0.1)
+        c1.head.weight.fill_(0.75)
+        c1.head.bias.fill_(0.3)
     u0, u1 = trainable_state(c0), trainable_state(c1)
     assert set(u0.keys()) == {"head.weight", "head.bias"}          # head-only wire
 

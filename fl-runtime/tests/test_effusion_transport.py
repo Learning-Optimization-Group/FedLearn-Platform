@@ -26,18 +26,21 @@ def sha(path):
 def test_generated_canonical_transport_matches_simulator_heads(tmp_path):
     torch.set_num_threads(1)
     data_dir, eval_dir = tmp_path/'data', tmp_path/'selection'
-    data_dir.mkdir();eval_dir.mkdir()
+    data_dir.mkdir()
+    eval_dir.mkdir()
     host_path, _, _, _ = host_pack(data_dir,width=128,counts=(259,263,267))
     server_path, plan = server_pack(eval_dir)
     with socket.socket() as listener:
-        listener.bind(('127.0.0.1',0));port=listener.getsockname()[1]
+        listener.bind(('127.0.0.1',0))
+        port=listener.getsockname()[1]
     plan['bind_address']=f'127.0.0.1:{port}'
     plan['client_hosts']={cid:'mac' for cid in plan['client_ids']}
     server_path.write_text(json.dumps(plan))
     root=Path(__file__).resolve().parents[2]
     env=dict(os.environ,PYTHONPATH=f'{root}/framework/src:{root}/fl-runtime',
              PYTHONDONTWRITEBYTECODE='1',OMP_NUM_THREADS='1',MKL_NUM_THREADS='1')
-    output=tmp_path/'server-output';host_output=tmp_path/'host-output'
+    output=tmp_path/'server-output'
+    host_output=tmp_path/'host-output'
     with (tmp_path/'server.log').open('w') as log:
         process=subprocess.Popen([sys.executable,str(root/'fl-runtime/effusion_server.py'),
             '--server-plan',str(server_path),'--server-plan-sha256',sha(server_path),
@@ -48,9 +51,12 @@ def test_generated_canonical_transport_matches_simulator_heads(tmp_path):
                 if process.poll() is not None:
                     raise AssertionError((tmp_path/'server.log').read_text())
                 try:
-                    with socket.create_connection(('127.0.0.1',port),timeout=.2):break
-                except OSError:time.sleep(.05)
-            else:raise AssertionError('canonical server did not bind')
+                    with socket.create_connection(('127.0.0.1',port),timeout=.2):
+                        break
+                except OSError:
+                    time.sleep(.05)
+            else:
+                raise AssertionError('canonical server did not bind')
             client=subprocess.run([sys.executable,str(root/'fl-runtime/client.py'),
                 '--effusion-host-plan',str(host_path),'--host-plan-sha256',sha(host_path),
                 '--server-address',plan['bind_address'],'--output',str(host_output)],
@@ -59,7 +65,8 @@ def test_generated_canonical_transport_matches_simulator_heads(tmp_path):
             assert process.wait(timeout=15)==0,(tmp_path/'server.log').read_text()
         finally:
             if process.poll() is None:
-                process.terminate();process.wait(timeout=10)
+                process.terminate()
+                process.wait(timeout=10)
     result=json.loads((output/'summary.json').read_text())
     assert result['status']=='complete' and result['completed_rounds']==5
     receipts=json.loads((output/'receipts.json').read_text())
@@ -70,7 +77,8 @@ def test_generated_canonical_transport_matches_simulator_heads(tmp_path):
     assert any(e['event']=='upload' and e['accepted'] for e in host['events'])
     from fedlearn.simulation.rng import ClientRng,torch_rng_scope
     from fedlearn.server.composed_strategy import ComposedStrategy
-    data=load(host_path);clients=reference(data)
+    data=load(host_path)
+    clients=reference(data)
     parameters=OrderedDict([('head.weight',torch.zeros((2,128))),('head.bias',torch.zeros(2))])
     strategy=ComposedStrategy(parameters,rule='mean',clip_norm=.05,min_fit_clients=3,clients_per_round=3)
     for current in range(1,6):
@@ -90,8 +98,10 @@ def test_real_transport_rejects_duplicate_stale_updates_and_missing_client_canno
     torch.set_num_threads(1)
     server_path,plan=server_pack(tmp_path)
     with socket.socket() as listener:
-        listener.bind(('127.0.0.1',0));port=listener.getsockname()[1]
-    plan['bind_address']=f'127.0.0.1:{port}';server_path.write_text(json.dumps(plan))
+        listener.bind(('127.0.0.1',0))
+        port=listener.getsockname()[1]
+    plan['bind_address']=f'127.0.0.1:{port}'
+    server_path.write_text(json.dumps(plan))
     @contextmanager
     def bounded_generated_deadline(n):
         with monkeypatch.context() as changes:
@@ -107,15 +117,18 @@ def test_real_transport_rejects_duplicate_stale_updates_and_missing_client_canno
             deadline=time.monotonic()+5
             while True:
                 try:
-                    with socket.create_connection(('127.0.0.1',port),timeout=.1):break
+                    with socket.create_connection(('127.0.0.1',port),timeout=.1):
+                        break
                 except OSError:
-                    if time.monotonic()>deadline:raise AssertionError('server readiness failed')
+                    if time.monotonic()>deadline:
+                        raise AssertionError('server readiness failed')
                     time.sleep(.05)
             assert all(client.register() for client in clients)
             outsider=GrpcClient('unknown-logical-client',plan['bind_address'])
             try:
                 assert not outsider.register()
-            finally:outsider.close()
+            finally:
+                outsider.close()
             parameters=OrderedDict([('head.weight',torch.zeros((2,128))),('head.bias',torch.zeros(2))])
             assert not clients[0].submit_update(parameters,5,0)
             assert not clients[0].submit_update(parameters,5,2)
@@ -126,7 +139,8 @@ def test_real_transport_rejects_duplicate_stale_updates_and_missing_client_canno
             with pytest.raises(RuntimeError,match='failed'):
                 future.result(timeout=15)
         finally:
-            for client in clients:client.close()
+            for client in clients:
+                client.close()
     summary=json.loads((out/'summary.json').read_text())
     assert summary['status']=='failed' and summary['completed_rounds']==0
     assert not (out/'head.npz').exists() and not (out/'receipts.json').exists()

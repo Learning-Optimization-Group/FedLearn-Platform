@@ -11,7 +11,6 @@ from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import CIFAR10
 import torchvision.transforms as transforms
 import os
-from collections import OrderedDict
 
 # ECG/MLP dims now live in the recipe registry (recipes.get_recipe('MLP').build_model); the ECG
 # CSV path lives in recipes._ecg_default_csv_path — this script no longer hardcodes them.
@@ -115,23 +114,23 @@ def main():
     net = get_model(args.model_type, args.model_name, DEVICE, aggregation=args.aggregation,
                     task_type=args.task_type)
     print(f"\n{'='*60}")
-    print(f"MODEL ARCHITECTURE CHECK")
+    print("MODEL ARCHITECTURE CHECK")
     print(f"{'='*60}")
     print(f"Model type: {args.model_type}")
     print(f"Model name: {args.model_name}")
 
     if args.model_type.upper() == "TRANSFORMER":
-        print(f"\nClassification head parameters:")
+        print("\nClassification head parameters:")
         print(f"  score.weight shape: {net.score.weight.shape}")
         if hasattr(net.score, 'bias') and net.score.bias is not None:
             print(f"  score.bias shape: {net.score.bias.shape}")
         else:
-            print(f"  score.bias: None (no bias)")
-        print(f"  Expected for CB: [3, 768] and [3]")
+            print("  score.bias: None (no bias)")
+        print("  Expected for CB: [3, 768] and [3]")
         if net.score.weight.shape[0] != 3:
             print(f"  ❌ WARNING: Expected 3 classes, got {net.score.weight.shape[0]}")
         else:
-            print(f"  ✅ Correct number of classes (3)")
+            print("  ✅ Correct number of classes (3)")
         if args.pretrain_epochs > 0:
             print("--- WARNING: Server-side pre-training is not applicable for pre-trained LLMs. --pretrain-epochs ignored. ---")
         print("--- Initializing Transformer from public Hugging Face checkpoint. ---")
@@ -157,8 +156,8 @@ def main():
         if args.pretrain_epochs > 0:
             print("--- WARNING: Server-side pre-training is not applicable for LoRA (base is frozen). --pretrain-epochs ignored. ---")
 
-    print(f"Saving initial model weights...")
-    print(f"\nTotal parameters in model:")
+    print("Saving initial model weights...")
+    print("\nTotal parameters in model:")
     if args.model_type.upper() == "LLM_LORA":
         from peft import get_peft_model_state_dict
         state_dict = get_peft_model_state_dict(net, save_embedding_layers=False)
@@ -175,10 +174,10 @@ def main():
         state_dict = net.state_dict()
 
     print(f"  Number of tensors: {len(state_dict)}")
-    print(f"  First 10 keys:")
+    print("  First 10 keys:")
     for i, key in enumerate(list(state_dict.keys())[:10]):
         print(f"    {i+1}. {key}: {state_dict[key].shape}")
-    print(f"  Last 5 keys:")
+    print("  Last 5 keys:")
     for i, key in enumerate(list(state_dict.keys())[-5:]):
         print(f"    {i+1}. {key}: {state_dict[key].shape}")
     print(f"{'='*60}\n")

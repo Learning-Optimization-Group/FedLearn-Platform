@@ -1,8 +1,6 @@
 """Tests for fine-grained per-round timing breakdown profiling across clients and server."""
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import pytest
 import torch
 
 import benchmarks
