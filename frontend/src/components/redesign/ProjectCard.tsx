@@ -71,8 +71,10 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
 
   return (
     <button
+      type="button"
       onClick={handleCopy}
-      className="inline-flex items-center gap-1.5 text-fg-muted hover:text-fg transition-colors group/copy"
+      aria-label={`Copy ${label || text}`}
+      className="inline-flex items-center gap-1.5 text-fg-muted hover:text-fg transition-colors group/copy rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface-1"
       title={`Copy ${label || text}`}
     >
       {label && <span className="text-caption font-medium">{label}:</span>}
@@ -82,7 +84,7 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
       {copied ? (
         <Check className="w-3.5 h-3.5 text-success" strokeWidth={1.5} />
       ) : (
-        <Copy className="w-3.5 h-3.5 opacity-0 group-hover/copy:opacity-100 transition-opacity" strokeWidth={1.5} />
+        <Copy className="w-3.5 h-3.5 opacity-60 group-hover/copy:opacity-100 group-focus-visible/copy:opacity-100 transition-opacity" strokeWidth={1.5} />
       )}
     </button>
   );

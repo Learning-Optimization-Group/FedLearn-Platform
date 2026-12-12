@@ -45,16 +45,18 @@ export function dequantize(val: bigint, scale: bigint = DEFAULT_SCALE, p: bigint
   return Number(signed) / Number(scale);
 }
 
-function getCrypto(): { getRandomValues: (arr: Uint32Array) => void } | undefined {
-  if (typeof globalThis !== 'undefined' && (globalThis as any).crypto?.getRandomValues) {
-    return (globalThis as any).crypto;
+interface CryptoProvider {
+  getRandomValues: (arr: Uint32Array) => void;
+}
+
+function getCrypto(): CryptoProvider | undefined {
+  if (typeof globalThis === 'undefined') {
+    return undefined;
   }
-  try {
-    const nodeCrypto = require('crypto');
-    if (nodeCrypto.webcrypto?.getRandomValues) {
-      return nodeCrypto.webcrypto;
-    }
-  } catch {}
+  const candidate = (globalThis as { crypto?: Partial<CryptoProvider> }).crypto;
+  if (candidate && typeof candidate.getRandomValues === 'function') {
+    return candidate as CryptoProvider;
+  }
   return undefined;
 }
 

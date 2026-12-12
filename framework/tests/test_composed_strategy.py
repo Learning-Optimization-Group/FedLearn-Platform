@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from fedlearn.privacy.dp_mechanism import dp_robust_aggregate
+from fedlearn.privacy.gdp_accountant import gdp_required_noise_multiplier
 from fedlearn.server.composed_strategy import CENTRAL_DP_RULES, RULES, ComposedStrategy
 from fedlearn.server.robust_aggregation import RobustAggregator
 from fedlearn.server.strategy import FedAvg, FedOpt
@@ -140,6 +141,55 @@ def test_release_ledger_explicit_opt_out():
     assert st["clip_rate"] == 1.0
     assert 0.0 < st["mean_shrink"] < 1.0
     assert st["aggregate_delta_norm"] is not None
+
+
+@pytest.mark.parametrize("canary", [-1.0, 1.0])
+def test_trimmed_mean_calibration_and_ledger_over_eight_rounds(canary):
+    clients, trim_count, rounds = 10, 2, 8
+    clip = 1.0
+    sensitivity = 2 * clip / (clients - 2 * trim_count)
+    multiplier = gdp_required_noise_multiplier(4.0, rounds, 1e-5)
+    sigma = multiplier * sensitivity
+    current = torch.zeros(1024)
+    strategy = ComposedStrategy(
+        OrderedDict(w=current),
+        rule="trimmed_mean",
+        clip_norm=clip,
+        rule_params={"trim_ratio": trim_count / clients},
+        adjacency="replace_one",
+        public_cohort=clients,
+        central_noise_multiplier=multiplier,
+        strict_dp_ledger=True,
+        noise_seed=21,
+    )
+    first_axis = torch.zeros_like(current)
+    first_axis[0] = 1.0
+    fixed = [-clip] * trim_count + [0.0] * (clients - 2 * trim_count - 1) + [clip] * trim_count
+    expected_shift = canary * clip / (clients - 2 * trim_count) * first_axis
+    noise_residuals = []
+
+    for round_number in range(1, rounds + 1):
+        uploads = [
+            (str(client), OrderedDict(w=current + coordinate * first_axis), 1)
+            for client, coordinate in enumerate([*fixed, canary * clip])
+        ]
+        noiseless = strategy.preview(uploads, server_round=round_number)["w"]
+        torch.testing.assert_close(noiseless - current, expected_shift)
+        released = strategy.aggregate_fit(round_number, uploads)["w"]
+        noise_residuals.append(released - noiseless)
+        current = released
+
+        stats = strategy.last_round_stats
+        assert stats["sensitivity"] == pytest.approx(sensitivity)
+        assert stats["noise_std"] == pytest.approx(sigma)
+        assert stats["aggregated"] == clients
+        assert stats["dropped"] == stats["filtered"] == []
+        for key in ("aggregate_delta_norm", "orig_norms", "clip_rate", "mean_shrink", "kept_share", "timings"):
+            assert stats[key] is None
+
+    residuals = torch.cat(noise_residuals)
+    assert abs(float(residuals.mean())) < 0.05 * sigma
+    assert float(residuals.std()) == pytest.approx(sigma, rel=0.05)
 
 
 def test_a_non_finite_client_is_dropped_and_recorded():
