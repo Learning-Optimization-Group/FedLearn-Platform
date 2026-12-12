@@ -96,6 +96,13 @@ def gdp_required_noise_multiplier(target_epsilon: float, steps: int, delta: floa
         raise ValueError(f"target_epsilon must be > 0, got {target_epsilon!r}")
     _check_steps_delta(steps, delta)
     lo, hi = 1e-8, 1.0  # bracket μ: δ(target; lo) <= delta < δ(target; hi)
+    while gdp_delta(target_epsilon, lo) > delta:
+        hi = lo
+        lo /= 2.0
+        if lo == 0.0:
+            raise ValueError(
+                f"target_epsilon={target_epsilon} cannot be satisfied within float range at steps={steps}, delta={delta}"
+            )
     while gdp_delta(target_epsilon, hi) <= delta:
         lo, hi = hi, hi * 2.0
         if hi > 1e6:
