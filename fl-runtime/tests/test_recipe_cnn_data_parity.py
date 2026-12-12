@@ -15,7 +15,6 @@ end-to-end byte check is a separate @pytest.mark.slow test.
 import os
 import sys
 
-import pytest
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))

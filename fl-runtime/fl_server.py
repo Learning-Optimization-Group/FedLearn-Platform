@@ -26,29 +26,22 @@ import logging
 import random
 import secrets
 import time
-import psutil
-import gc
 import argparse
 import numpy as np
-import pandas as pd
-from typing import Dict, Optional, Tuple
 from collections import OrderedDict
-from torch.utils.data import DataLoader
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-import fedlearn as fl
-from fedlearn.server import DeComFL, DPFedAvg, FedLoRA, FedProx, FedOpt, RobustAggregator  # Import strategies from framework
-import strategy_client_settings
-import sys
+import fedlearn as fl  # noqa: E402
+from fedlearn.server import DeComFL, DPFedAvg, FedLoRA, FedProx, FedOpt, RobustAggregator  # noqa: E402 - Import strategies from framework
+import strategy_client_settings  # noqa: E402
+import sys  # noqa: E402
 sys.path.insert(0, os.path.dirname(__file__))
-from init_model import get_model
-from datasets import load_dataset
-import torchvision.transforms as transforms
-import os
-import requests
-from config import DATASET_CONFIGS, get_dataset_config, get_decomfl_config
-from data import load_server_test_data
+from init_model import get_model  # noqa: E402
+import os  # noqa: E402
+import requests  # noqa: E402
+from config import get_dataset_config, get_decomfl_config  # noqa: E402
+from data import load_server_test_data  # noqa: E402
 
 target_ip = os.environ.get('SERVER_HOST') or os.environ.get('AWS_HOST') or 'localhost'
 base_url = target_ip  # Preserved to ensure downstream REST logs don't break
@@ -872,7 +865,7 @@ def run_training(args, recovery=None):
 
     if is_mlp:
         print(f"\n{'='*60}")
-        print(f"MLP MODEL DETECTED - Using Hardcoded ECG Configuration")
+        print("MLP MODEL DETECTED - Using Hardcoded ECG Configuration")
         print(f"{'='*60}")
         print(f"  Dataset: {args.dataset}")
         print(f"  Dataset path: {dataset_path}")
@@ -895,7 +888,7 @@ def run_training(args, recovery=None):
         print(f"\n{'='*60}")
         print(f"Federated Learning Server - {args.dataset.upper()} Dataset")
         print(f"{'='*60}")
-        print(f"Configuration:")
+        print("Configuration:")
         print(f"  Dataset: {args.dataset}")
         print(f"  Strategy: {args.strategy}")
         print(f"  Num rounds: {args.num_rounds}")
@@ -1007,7 +1000,7 @@ def run_training(args, recovery=None):
             sys.exit(1)
 
         logging.info(f"\n{'='*60}")
-        logging.info(f"LOADED PARAMETERS FROM .NPZ FILE")
+        logging.info("LOADED PARAMETERS FROM .NPZ FILE")
         logging.info(f"{'='*60}")
         logging.info(f"Total parameters loaded: {len(initial_parameters)}")
 
@@ -1017,24 +1010,24 @@ def run_training(args, recovery=None):
         if args.model_type.upper() != "LLM_LORA":
             if 'score.weight' in initial_parameters:
                 logging.info(f"✅ score.weight found: shape {initial_parameters['score.weight'].shape}")
-                logging.info(f"   Expected: torch.Size([3, 768]) for CB")
+                logging.info("   Expected: torch.Size([3, 768]) for CB")
                 if initial_parameters['score.weight'].shape[0] != 3:
                     logging.error(f"   ❌ WRONG NUMBER OF CLASSES: {initial_parameters['score.weight'].shape[0]} instead of 3!")
                 else:
-                    logging.info(f"   ✅ Correct: 3 classes")
+                    logging.info("   ✅ Correct: 3 classes")
             else:
-                logging.error(f"❌ score.weight NOT FOUND!")
+                logging.error("❌ score.weight NOT FOUND!")
 
             if 'score.bias' in initial_parameters:
                 logging.info(f"✅ score.bias found: shape {initial_parameters['score.bias'].shape}")
             else:
-                logging.error(f"❌ score.bias NOT FOUND!")
+                logging.error("❌ score.bias NOT FOUND!")
 
-        logging.info(f"\nFirst 10 parameter keys:")
+        logging.info("\nFirst 10 parameter keys:")
         for i, key in enumerate(list(initial_parameters.keys())[:10]):
             logging.info(f"  {i+1}. {key}: {initial_parameters[key].shape}")
 
-        logging.info(f"\nLast 5 parameter keys:")
+        logging.info("\nLast 5 parameter keys:")
         for i, key in enumerate(list(initial_parameters.keys())[-5:]):
             logging.info(f"  {i+1}. {key}: {initial_parameters[key].shape}")
 
@@ -1045,7 +1038,6 @@ def run_training(args, recovery=None):
         exit(1)
 
     # Load test data for server-side evaluation
-    is_pneumonia = args.model_type in ('PNEUMONIA_CNN', 'NIH_PNEUMONIA_CNN')
     is_llm_lora = args.model_type == 'LLM_LORA'
     is_causal = is_llm_lora and args.task_type.upper() == "CAUSAL_LM"
     test_loader = load_evaluation_data(args, is_llm=is_llm,
@@ -1130,7 +1122,7 @@ def run_training(args, recovery=None):
             for batch_idx, batch in enumerate(test_loader):
 
                 if batch_idx == 0:
-                    logging.info(f"[EVAL DEBUG] First test batch:")
+                    logging.info("[EVAL DEBUG] First test batch:")
                     logging.info(f"[Debug] Batch type: {type(batch)}")
                     logging.info(f"  Batch keys: {list(batch.keys()) if hasattr(batch, 'keys') else 'N/A'}")
 
@@ -1243,7 +1235,7 @@ def run_training(args, recovery=None):
         avg_loss = total_loss / num_batches if num_batches > 0 else 0.0
         if is_causal:
             ppl = perplexity_from_loss(avg_loss)
-            print(f"Results:")
+            print("Results:")
             print(f"  Loss: {avg_loss:.4f}")
             print(f"  Perplexity: {ppl:.2f}")
             logging.info(f"CAUSAL_LM eval round={server_round} loss={avg_loss:.4f} ppl={ppl:.2f}")
@@ -1270,7 +1262,7 @@ def run_training(args, recovery=None):
             return avg_loss, {"perplexity": ppl}
         accuracy = 100.0 * correct / total if total > 0 else 0.0
 
-        print(f"Results:")
+        print("Results:")
         print(f"  Loss: {avg_loss:.4f}")
         print(f"  Accuracy: {accuracy:.2f}% ({correct}/{total})")
 
@@ -1545,6 +1537,6 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         print("\n[Server] Shutdown requested by user.")
-    except Exception as e:
+    except Exception:
         logging.critical("An unhandled exception occurred in the main function.", exc_info=True)
         exit(1)

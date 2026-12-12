@@ -1,6 +1,5 @@
 from dataclasses import dataclass
-from typing import Literal
-from typing import Literal, Optional, Tuple, Union
+from typing import Optional, Tuple, Union
 
 @dataclass
 class DatasetConfig:

@@ -1,8 +1,7 @@
-import torch
 from torch.utils.data import DataLoader
-from transformers import AutoTokenizer, DataCollatorWithPadding
+from transformers import AutoTokenizer
 from datasets import load_dataset
-from config import DATASET_CONFIGS, get_dataset_config
+from config import get_dataset_config
 
 def load_server_test_data(is_llm: bool, dataset_name: str = None):
     """Load test data for server-side evaluation."""

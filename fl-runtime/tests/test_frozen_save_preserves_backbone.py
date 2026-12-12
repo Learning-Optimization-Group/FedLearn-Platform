@@ -29,7 +29,6 @@ import os
 import sys
 from collections import OrderedDict
 
-import pytest
 import torch
 
 HERE = os.path.dirname(__file__)

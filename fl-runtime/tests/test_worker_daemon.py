@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from worker_daemon import (
-    DaemonState,
     WorkerDaemonClient,
     WorkerDaemonServer,
     deserialize_state_dict,

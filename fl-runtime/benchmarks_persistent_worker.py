@@ -24,8 +24,8 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import recipes
-from worker_daemon import WorkerDaemonClient, WorkerDaemonServer
+import recipes  # noqa: E402
+from worker_daemon import WorkerDaemonClient, WorkerDaemonServer  # noqa: E402
 
 
 def run_benchmark(
@@ -36,7 +36,7 @@ def run_benchmark(
     output_path: Path = Path(_SCRIPT_DIR) / "results" / "worker_persistence_benchmark.json",
 ) -> Dict[str, Any]:
     print(f"\n{'='*70}")
-    print(f"Running Persistent Worker vs One-Shot Process Benchmark")
+    print("Running Persistent Worker vs One-Shot Process Benchmark")
     print(f"{'='*70}")
     print(f"Model: {model_type} | Rounds: {num_rounds} | Device: {device} | Batch Size: {batch_size}")
 
@@ -156,7 +156,7 @@ def run_benchmark(
     latency_reduction_pct = (1.0 - (avg_persistent_round_ms / avg_oneshot_round_ms)) * 100.0
 
     print(f"\n{'='*70}")
-    print(f"BENCHMARK RESULTS SUMMARY")
+    print("BENCHMARK RESULTS SUMMARY")
     print(f"{'='*70}")
     print(f"  One-Shot Average Round Latency:    {avg_oneshot_round_ms:.2f} ms")
     print(f"  Persistent Average Round Latency:  {avg_persistent_round_ms:.2f} ms")

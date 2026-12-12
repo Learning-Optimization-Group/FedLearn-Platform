@@ -37,7 +37,8 @@ def test_nih_local_plan_states_exact_preparation_classes_dropout_and_adam(strate
     plan.model_revision = c.model_training.model_revision
     plan.initial_state_sha256 = c.model_training.initial_state_sha256
     plan.artifacts.extend(c.model_training.artifacts)
-    c.model_training.CopyFrom(plan);c.recipe = pb.RECIPE_NIH_PNEUMONIA_CNN
+    c.model_training.CopyFrom(plan)
+    c.recipe = pb.RECIPE_NIH_PNEUMONIA_CNN
     c.strategy = pb.STRATEGY_FEDAVG if strategy == "FedAvg" else pb.STRATEGY_ROBUST
     assert validate_contract(c, reader_protocol_version=2) == []
     assert execution_plan.check_contract(c, "NIH_PNEUMONIA_CNN", strategy, "FULL", data_source="LOCAL_SNAPSHOT") == []

@@ -17,8 +17,7 @@ from collections import OrderedDict
 
 import pytest
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FL_RUNTIME = os.path.join(HERE, "..")

@@ -16,7 +16,9 @@ from nih_dataset import CLASSES, prepare_dataset
 
 @pytest.fixture
 def prepared(tmp_path):
-    source = tmp_path / "source";images = source / "images_001/images";images.mkdir(parents=True)
+    source = tmp_path / "source"
+    images = source / "images_001/images"
+    images.mkdir(parents=True)
     rows, train, test = [], [], []
     for patient in range(1, 21):
         for followup in (0, 1):
@@ -27,7 +29,8 @@ def prepared(tmp_path):
             Image.fromarray(pixels).save(images / name)
             (train if patient <= 16 else test).append(name)
     with (source / "Data_Entry_2017.csv").open("w", newline="") as file:
-        writer = csv.writer(file);writer.writerow(["Image Index", "Finding Labels", "Follow-up #", "Patient ID"])
+        writer = csv.writer(file)
+        writer.writerow(["Image Index", "Finding Labels", "Follow-up #", "Patient ID"])
         writer.writerows(rows)
     (source / "train_val_list.txt").write_text("\n".join(train) + "\n")
     (source / "test_list.txt").write_text("\n".join(test) + "\n")
@@ -56,24 +59,35 @@ def test_changed_manifest_cannot_be_legitimized_by_updating_its_report(prepared,
     source, out = prepared
     path = out / "client-0.csv"
     with path.open() as file:
-        reader = csv.DictReader(file);fields = reader.fieldnames;rows = list(reader)
-    if damage == "label": rows[0]["label"] = CLASSES[1] if rows[0]["label"] == CLASSES[0] else CLASSES[0]
-    elif damage == "path": rows[0]["image_path"] = "../escape.png"
-    elif damage == "patient": rows[0]["patient_id"] = "999"
+        reader = csv.DictReader(file)
+        fields = reader.fieldnames
+        rows = list(reader)
+    if damage == "label":
+        rows[0]["label"] = CLASSES[1] if rows[0]["label"] == CLASSES[0] else CLASSES[0]
+    elif damage == "path":
+        rows[0]["image_path"] = "../escape.png"
+    elif damage == "patient":
+        rows[0]["patient_id"] = "999"
     elif damage in ("test_leak", "wrong_client"):
         with (out / ("test.csv" if damage == "test_leak" else "client-1.csv")).open() as file:
             rows[0] = next(csv.DictReader(file))
     elif damage == "source":
-        p = source / "Data_Entry_2017.csv";p.write_text(p.read_text().replace("Pneumonia|Effusion", "Effusion"))
-    elif damage == "hash": rows[0]["label"] = "changed-without-updating-hash"
+        p = source / "Data_Entry_2017.csv"
+        p.write_text(p.read_text().replace("Pneumonia|Effusion", "Effusion"))
+    elif damage == "hash":
+        rows[0]["label"] = "changed-without-updating-hash"
     if damage != "source":
         with path.open("w", newline="") as file:
-            writer = csv.DictWriter(file, fields, lineterminator="\n");writer.writeheader();writer.writerows(rows)
+            writer = csv.DictWriter(file, fields, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
         if damage != "hash":
-            p = out / "report.json";report = json.loads(p.read_text())
+            p = out / "report.json"
+            report = json.loads(p.read_text())
             report["manifest_hashes"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
             p.write_text(json.dumps(report))
-    with pytest.raises(ValueError): load_manifest(source, out, "client-0.csv")
+    with pytest.raises(ValueError):
+        load_manifest(source, out, "client-0.csv")
 
 
 def test_lazy_dataset_matches_existing_grayscale_transform_and_detects_changed_images(prepared):
@@ -102,7 +116,8 @@ def test_explicit_balanced_sampling_is_reproducible_patient_unique_and_records_c
     assert sum(r["label"] == CLASSES[1] for r in selected) == 2
     assert provenance["record_count"] == 4 and provenance["positive_images"] == 2
     assert select_rows(rows, count=4, seed=7, balanced=True, patient_unique=True)[0] == selected
-    with pytest.raises(ValueError): select_rows(rows, count=100, seed=7, balanced=True)
+    with pytest.raises(ValueError):
+        select_rows(rows, count=100, seed=7, balanced=True)
 
 
 def test_unique_sampling_preserves_negative_capacity_when_positive_patients_have_both_labels():
@@ -143,10 +158,12 @@ def test_seeded_lazy_loader_keeps_all_rows_in_exact_round_order(prepared):
     from nih_runtime import NihDataset, load_manifest
     from local_snapshot import SeededSnapshotLoader
     from fedlearn.contract.batch_order import seeded_permutation
-    source, out = prepared;rows, provenance = load_manifest(source, out, "client-0.csv")
+    source, out = prepared
+    rows, provenance = load_manifest(source, out, "client-0.csv")
     dataset = NihDataset(source, rows, provenance)
     loader = SeededSnapshotLoader(dataset, batch_size=5, seed=42, drop_last=False)
-    loader.set_round(2);actual = list(loader)
+    loader.set_round(2)
+    actual = list(loader)
     order = seeded_permutation(len(dataset), 42, 2, 0)
     expected = torch.stack([dataset[i][0] for i in order])
     assert torch.equal(torch.cat([x for x, _ in actual]), expected)

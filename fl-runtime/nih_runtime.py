@@ -132,9 +132,11 @@ class NihDataset(Dataset):
     def __getitem__(self, index):
         row = self.rows[index]
         path = (self.source / row["image_path"]).resolve()
-        if not path.is_relative_to(self.source): raise ValueError("NIH image path changed")
+        if not path.is_relative_to(self.source):
+            raise ValueError("NIH image path changed")
         data = _read(path, 32 * 1024 * 1024)
-        if digest(data) != self.image_hashes[index]: raise ValueError("NIH image content changed after binding")
+        if digest(data) != self.image_hashes[index]:
+            raise ValueError("NIH image content changed after binding")
         with Image.open(io.BytesIO(data)) as image:
             if image.format != "PNG" or not all(1 <= side <= 4096 for side in image.size):
                 raise ValueError("invalid NIH PNG or image dimensions")
