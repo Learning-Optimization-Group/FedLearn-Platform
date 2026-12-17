@@ -1,11 +1,16 @@
 package com.federated.fl_platform_api;
 
 import com.federated.fl_platform_api.exception.UserAlreadyExistsException;
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
+import com.federated.fl_platform_api.service.ProjectService;
 import com.federated.fl_platform_api.service.UserService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -25,6 +30,9 @@ class UserServiceTest {
     @Mock
     private PasswordEncoder passwordEncoder;
 
+    @Mock
+    private OrganizationMembershipRepository orgMembershipRepository;
+
     @InjectMocks
     private UserService userService;
 
@@ -41,7 +49,11 @@ class UserServiceTest {
         when(userRepository.existsByUsername("alice")).thenReturn(false);
         when(userRepository.existsByEmail("alice@example.com")).thenReturn(false);
         when(passwordEncoder.encode("plaintext")).thenReturn("$hashed$");
-        when(userRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(userRepository.save(any())).thenAnswer(inv -> {
+            User u = inv.getArgument(0);
+            u.setId(42L);
+            return u;
+        });
 
         User result = userService.registerUser(buildRequest("alice", "alice@example.com"));
 
@@ -49,6 +61,12 @@ class UserServiceTest {
         assertEquals("alice", result.getUsername());
         assertEquals("$hashed$", result.getPassword());
         verify(userRepository).save(any());
+        ArgumentCaptor<OrganizationMembership> membershipCaptor =
+                ArgumentCaptor.forClass(OrganizationMembership.class);
+        verify(orgMembershipRepository).save(membershipCaptor.capture());
+        assertEquals(ProjectService.DEFAULT_ORG_ID, membershipCaptor.getValue().getOrgId());
+        assertEquals(42L, membershipCaptor.getValue().getUserId());
+        assertEquals(OrgRole.MEMBER, membershipCaptor.getValue().getRole());
     }
 
     @Test
@@ -59,6 +77,7 @@ class UserServiceTest {
                 () -> userService.registerUser(buildRequest("alice", "other@example.com")));
 
         verify(userRepository, never()).save(any());
+        verify(orgMembershipRepository, never()).save(any());
     }
 
     @Test
@@ -70,5 +89,6 @@ class UserServiceTest {
                 () -> userService.registerUser(buildRequest("newuser", "alice@example.com")));
 
         verify(userRepository, never()).save(any());
+        verify(orgMembershipRepository, never()).save(any());
     }
 }
