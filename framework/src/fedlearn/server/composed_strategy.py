@@ -14,14 +14,15 @@ import logging
 import math
 import time
 from collections import OrderedDict
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
 from fedlearn.privacy.dp_mechanism import clipped_deltas
 from fedlearn.server._update_normalize import normalize_updates
 from fedlearn.server.robust_aggregation import (
-    bulyan_aggregate, centered_clip, coordinate_wise_median, krum_select, multi_krum_select, trimmed_mean,
+    WindowedMomentumAnchor, bulyan_aggregate, centered_clip, coordinate_wise_median,
+    krum_select, multi_krum_select, trimmed_mean,
 )
 from fedlearn.server.strategy import FedOpt, Strategy
 
@@ -115,7 +116,24 @@ class ComposedStrategy(Strategy):
                  adjacency: str = "replace_one",
                  public_cohort: Optional[int] = None,
                  fixed_denominator: Optional[float] = None,
-                 strict_dp_ledger: bool = True):
+                 strict_dp_ledger: bool = True,
+                 use_dp_arc: bool = False,
+                 dp_arc_config: Optional[Any] = None,
+                 use_dp_brem: bool = False,
+                 brem_momentum: float = 0.0,
+                 brem_anchor_reset_window: Optional[int] = None,
+                 brem_anchor_max_norm: Optional[float] = None,
+                 noise_correlator: Optional[Any] = None,
+                 use_bandmf: bool = False,
+                 bandmf_bandwidth: int = 4,
+                 bandmf_steps: Optional[int] = None,
+                 bandmf_mode: str = "banded",
+                 bandmf_participations: int = 1,
+                 bandmf_min_separation: Optional[int] = None,
+                 privacy_filter: Optional[Any] = None,
+                 privacy_filter_config: Optional[Any] = None,
+                 sample_rate: float = 1.0,
+                 dropout_rate: float = 0.0):
         if rule not in RULES:
             raise ValueError(f"rule must be one of {RULES}, got {rule!r}")
         if clip_norm is not None and (not math.isfinite(clip_norm) or clip_norm <= 0):
@@ -133,6 +151,18 @@ class ComposedStrategy(Strategy):
                 f"fixed_denominator is only implemented for rules in ('mean', 'centered_clip', 'trimmed_mean'), got {rule!r}: every other rule divides "
                 f"by the clients that reported, so noise sized to the fixed denominator would not cover it"
             )
+        if not (0.0 < sample_rate <= 1.0):
+            raise ValueError(f"sample_rate must be in (0, 1], got {sample_rate!r}")
+        if not (0.0 <= dropout_rate < 1.0):
+            raise ValueError(f"dropout_rate must be in [0, 1), got {dropout_rate!r}")
+        if not (math.isfinite(brem_momentum) and 0.0 <= brem_momentum < 1.0):
+            raise ValueError(f"brem_momentum must be in [0, 1), got {brem_momentum!r}")
+        if brem_anchor_reset_window is not None and (isinstance(brem_anchor_reset_window, bool) or brem_anchor_reset_window < 1):
+            raise ValueError(f"brem_anchor_reset_window must be >= 1 or None, got {brem_anchor_reset_window!r}")
+        if brem_anchor_max_norm is not None and (not math.isfinite(brem_anchor_max_norm) or brem_anchor_max_norm <= 0.0):
+            raise ValueError(f"brem_anchor_max_norm must be positive and finite or None, got {brem_anchor_max_norm!r}")
+
+        dp_arc_enabled = bool(use_dp_arc or dp_arc_config is not None)
         if central_noise_multiplier > 0:
             from fedlearn.privacy.sensitivity import GLOBAL_SENSITIVITY_REGISTRY
             if not GLOBAL_SENSITIVITY_REGISTRY.is_registered(rule, adjacency) or rule not in CENTRAL_DP_RULES:
@@ -140,7 +170,7 @@ class ComposedStrategy(Strategy):
                     f"central DP needs a registered sensitivity claim: ({rule!r}, {adjacency!r}) "
                     f"is not in GLOBAL_SENSITIVITY_REGISTRY (admitted: {CENTRAL_DP_RULES})"
                 )
-            if clip_norm is None:
+            if clip_norm is None and not dp_arc_enabled:
                 raise ValueError("central DP needs a clip_norm")
             if adjacency == "add_remove" and fixed_denominator is None:
                 raise ValueError(
@@ -148,7 +178,8 @@ class ComposedStrategy(Strategy):
                     "that reported moves by 2C/(n+1) when one client is added, twice the C/n the claim assumes"
                 )
             if rule == "centered_clip" and int((rule_params or {}).get("iterations", 1)) != 1:
-                raise ValueError("central DP with centered_clip requires iterations=1 for valid sensitivity bound")
+                if not (use_dp_brem and adjacency == "replace_one"):
+                    raise ValueError("central DP with centered_clip requires iterations=1 for valid sensitivity bound")
             if fixed_denominator is not None and rule == "trimmed_mean":
                 raise ValueError(
                     "central DP does not support fixed_denominator with rule='trimmed_mean': "
@@ -210,6 +241,82 @@ class ComposedStrategy(Strategy):
         self._global = OrderedDict((k, v.detach().float().cpu().clone()) for k, v in initial_parameters.items())
         self._fedopt = (FedOpt(initial_parameters, server_learning_rate=optimizer_lr, variant=optimizer)
                         if optimizer != "none" else None)
+
+        # Opt-in DP-ARC (Allouah et al., ICLR 2025)
+        self.use_dp_arc = dp_arc_enabled
+        if dp_arc_enabled:
+            from fedlearn.privacy.dp_arc import DPARCConfig, DPAdaptiveRobustClipper
+
+            if dp_arc_config is None:
+                dp_arc_config = DPARCConfig(
+                    initial_clip_norm=(float(clip_norm) if clip_norm is not None else 1.0),
+                    byzantine_fraction=float(self.rule_params.get("byzantine_fraction", 0.0) or 0.0),
+                )
+            if self.z > 0.0:
+                if dp_arc_config.mode == "indicator" and dp_arc_config.indicator_noise_multiplier <= 0.0:
+                    raise ValueError("DP-ARC indicator mode requires indicator_noise_multiplier > 0 under DP.")
+                if dp_arc_config.mode == "trimmed_quantile" and dp_arc_config.quantile_epsilon <= 0.0:
+                    raise ValueError("DP-ARC trimmed_quantile mode requires quantile_epsilon > 0 under DP.")
+            self._dp_arc = DPAdaptiveRobustClipper(dp_arc_config)
+            if self.clip_norm is None:
+                self.clip_norm = self._dp_arc.clip_norm
+        else:
+            self._dp_arc = None
+
+        # Opt-in DP-BREM bounded/window-reset momentum anchor (Gu et al., USENIX Sec 2025)
+        self.use_dp_brem = bool(use_dp_brem)
+        self.brem_momentum = float(brem_momentum)
+        self.brem_anchor_reset_window = None if brem_anchor_reset_window is None else int(brem_anchor_reset_window)
+        self.brem_anchor_max_norm = None if brem_anchor_max_norm is None else float(brem_anchor_max_norm)
+        if self.use_dp_brem:
+            d_ambient = sum(v.numel() for v in self._global.values())
+            self._brem_anchor: Optional[WindowedMomentumAnchor] = WindowedMomentumAnchor(
+                d_ambient,
+                momentum_beta=self.brem_momentum,
+                reset_window=self.brem_anchor_reset_window,
+                max_norm=self.brem_anchor_max_norm,
+            )
+        else:
+            self._brem_anchor = None
+
+        # Opt-in BandMF / BLT correlated noise (Choquette-Choo et al., NeurIPS 2023; McKenna, ICLR 2025)
+        if noise_correlator is not None:
+            self._noise_correlator = noise_correlator
+        elif use_bandmf:
+            from fedlearn.privacy.bandmf import BandMFNoiseCorrelator, BLTMechanism, calibrate_blt_parameters
+
+            steps_hint = int(bandmf_steps) if bandmf_steps is not None else 64
+            if bandmf_mode == "banded":
+                self._noise_correlator = BandMFNoiseCorrelator.create(
+                    steps=steps_hint,
+                    bandwidth=int(bandmf_bandwidth),
+                    participations=int(bandmf_participations),
+                    min_separation=bandmf_min_separation,
+                )
+            elif bandmf_mode == "blt":
+                poles, weights = calibrate_blt_parameters(
+                    num_buffers=int(bandmf_bandwidth), steps=steps_hint
+                )
+                self._noise_correlator = BLTMechanism(
+                    poles=poles, weights=weights, participations=int(bandmf_participations)
+                )
+            else:
+                raise ValueError(f"bandmf_mode must be 'banded' or 'blt', got {bandmf_mode!r}")
+        else:
+            self._noise_correlator = None
+
+        # Opt-in Martingale Fully Adaptive Privacy Filter (Whitehouse et al., ICML 2023)
+        self.sample_rate = float(sample_rate)
+        self.dropout_rate = float(dropout_rate)
+        if privacy_filter is not None:
+            self._privacy_filter = privacy_filter
+        elif privacy_filter_config is not None:
+            from fedlearn.privacy.adaptive_filter import MartingalePrivacyFilter
+
+            self._privacy_filter = MartingalePrivacyFilter(privacy_filter_config)
+        else:
+            self._privacy_filter = None
+
         self.last_round_stats: Dict = {}
 
     def initialize_parameters(self):
@@ -218,13 +325,35 @@ class ComposedStrategy(Strategy):
     def _reduce_deltas(self, deltas, weights, keys):
         return reduce_deltas(deltas, weights, keys, self.rule, self.rule_params)
 
-    def _sensitivity(self, n):
-        if self.rule not in CENTRAL_DP_RULES or self.clip_norm is None:
+    def _sensitivity(self, n, *, clip_override: Optional[float] = None, anchor_norm: float = 0.0):
+        clip_val = self.clip_norm if clip_override is None else float(clip_override)
+        if self.rule not in CENTRAL_DP_RULES or clip_val is None:
             return None
-        centered_tau = self.rule_params.get("tau", self.clip_norm) if self.rule == "centered_clip" else None
+        centered_tau = self.rule_params.get("tau", clip_val) if self.rule == "centered_clip" else None
         eff_n = float(self.fixed_denominator) if self.fixed_denominator is not None else (
             self.public_cohort if self.public_cohort is not None else n
         )
+
+        if self._brem_anchor is not None and self.rule == "centered_clip":
+            from fedlearn.privacy.sensitivity import dp_brem_add_remove_sensitivity, dp_brem_replace_one_sensitivity
+
+            iters = int(self.rule_params.get("iterations", 1))
+            if self.adjacency == "replace_one":
+                return dp_brem_replace_one_sensitivity(
+                    num_clients=eff_n,
+                    clip_norm=clip_val,
+                    tau=centered_tau,
+                    iterations=iters,
+                    momentum_beta=self.brem_momentum,
+                )
+            return dp_brem_add_remove_sensitivity(
+                num_clients=eff_n,
+                clip_norm=clip_val,
+                tau=centered_tau,
+                anchor_norm=anchor_norm,
+                iterations=iters,
+                momentum_beta=self.brem_momentum,
+            )
 
         from fedlearn.privacy.sensitivity import GLOBAL_SENSITIVITY_REGISTRY
         if not GLOBAL_SENSITIVITY_REGISTRY.is_registered(self.rule, self.adjacency):
@@ -232,7 +361,7 @@ class ComposedStrategy(Strategy):
         claim = GLOBAL_SENSITIVITY_REGISTRY.get_claim(self.rule, self.adjacency)
         return claim.compute(
             num_clients=eff_n,
-            clip_norm=self.clip_norm,
+            clip_norm=clip_val,
             trim_ratio=self.rule_params.get("trim_ratio", 0.0),
             tau=centered_tau,
         )
@@ -249,10 +378,24 @@ class ComposedStrategy(Strategy):
                 return False
         return True
 
+    def _unflatten_to_dict(self, flat: torch.Tensor, keys: List[str]) -> "OrderedDict[str, torch.Tensor]":
+        out: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+        offset = 0
+        for key in keys:
+            numel = self._global[key].numel()
+            out[key] = flat[offset : offset + numel].reshape(self._global[key].shape).clone()
+            offset += numel
+        return out
+
     def _pipeline(self, server_round, results, *, apply_noise: bool):
         keys = list(self._global.keys())
         stats = {"aggregated": 0, "dropped": [], "failed": False, "filtered": [],
                  "message": None, "timings": {"clip": 0.0, "rule": 0.0, "noise": 0.0, "optimizer": 0.0}}
+        active_clip = self._dp_arc.clip_norm if self._dp_arc is not None else self.clip_norm
+        saved_dp_arc_clip = active_clip
+        anchor_vec = self._brem_anchor.current_anchor() if self._brem_anchor is not None else None
+        anchor_norm = self._brem_anchor.anchor_norm() if self._brem_anchor is not None else 0.0
+
         if not results:
             if not (apply_noise and self.z > 0.0):
                 out = OrderedDict((k, v.clone()) for k, v in self._global.items())
@@ -276,8 +419,16 @@ class ComposedStrategy(Strategy):
                     stats.update(aggregated=None, dropped=[], filtered=[], timings=None)
                 return None, stats
             ok, norms, shrink, kept = [], [], [], None
-            reduced = OrderedDict((k, torch.zeros_like(v)) for k, v in self._global.items())
-            raw_reduced_norm = 0.0
+            if self._dp_arc is not None and self._dp_arc.config.mode == "trimmed_quantile":
+                active_clip = self._dp_arc.prepare_round_clip_norm(
+                    [], cohort_size=int(round(self.fixed_denominator)), dp_active=True
+                )
+            if self._brem_anchor is not None and self.rule == "centered_clip" and anchor_vec is not None:
+                reduced = self._unflatten_to_dict(anchor_vec, keys)
+                raw_reduced_norm = anchor_norm
+            else:
+                reduced = OrderedDict((k, torch.zeros_like(v)) for k, v in self._global.items())
+                raw_reduced_norm = 0.0
         else:
             normalized = normalize_updates(results)
             ok, dropped = [], []
@@ -323,10 +474,27 @@ class ComposedStrategy(Strategy):
             t = time.perf_counter()
             raw = [OrderedDict((k, p[k].detach().float().cpu() - self._global[k]) for k in keys) for _, p, _ in ok]
             norms = [math.sqrt(sum(float((d[k].double() * d[k].double()).sum()) for k in keys)) for d in raw]
-            effective_clip = self.clip_norm
-            if self.rule == "centered_clip" and self.fixed_denominator is not None:
+            if self._dp_arc is not None:
+                eff_cohort_arc = (
+                    int(round(self.fixed_denominator))
+                    if self.fixed_denominator is not None
+                    else (self.public_cohort or len(ok))
+                )
+                if apply_noise:
+                    active_clip = self._dp_arc.prepare_round_clip_norm(
+                        norms, cohort_size=eff_cohort_arc, dp_active=(self.z > 0.0)
+                    )
+                else:
+                    active_clip = self._dp_arc.clip_norm
+
+            effective_clip = active_clip
+            if (
+                self.rule == "centered_clip"
+                and self.fixed_denominator is not None
+                and self._brem_anchor is None
+            ):
                 tau = float(self.rule_params.get("tau", _RULE_DEFAULTS["tau"]))
-                effective_clip = tau if self.clip_norm is None else min(self.clip_norm, tau)
+                effective_clip = tau if active_clip is None else min(active_clip, tau)
 
             if effective_clip is not None:
                 _, deltas = clipped_deltas(ok, self._global, keys, effective_clip)
@@ -337,11 +505,20 @@ class ComposedStrategy(Strategy):
             t = time.perf_counter()
             try:
                 if self.fixed_denominator is not None:
-                    if self.rule in ("mean", "centered_clip"):
+                    if self.rule == "mean" or (self.rule == "centered_clip" and self._brem_anchor is None):
                         reduced = OrderedDict()
                         for key in keys:
                             stacked = torch.stack([d[key] for d in deltas], dim=0)
                             reduced[key] = stacked.sum(dim=0) / float(self.fixed_denominator)
+                        kept = None
+                    elif self.rule == "centered_clip" and self._brem_anchor is not None and anchor_vec is not None:
+                        tau = float(self.rule_params.get("tau", _RULE_DEFAULTS["tau"]))
+                        flat = torch.stack([torch.cat([d[k].reshape(-1) for k in keys]) for d in deltas], dim=0)
+                        res = flat - anchor_vec
+                        res_norms = torch.linalg.vector_norm(res, dim=1, keepdim=True)
+                        res_scale = torch.clamp(tau / (res_norms + 1e-12), max=1.0)
+                        reduced_flat = anchor_vec + (res * res_scale).sum(dim=0) / float(self.fixed_denominator)
+                        reduced = self._unflatten_to_dict(reduced_flat, keys)
                         kept = None
                     elif self.rule == "trimmed_mean":
                         beta = float(self.rule_params.get("trim_ratio", 0.0))
@@ -361,6 +538,16 @@ class ComposedStrategy(Strategy):
                         kept = None
                     else:
                         reduced, kept = self._reduce_deltas(deltas, [n for _, _, n in ok], keys)
+                elif self.rule == "centered_clip" and self._brem_anchor is not None and anchor_vec is not None:
+                    flat = torch.stack([torch.cat([d[k].reshape(-1) for k in keys]) for d in deltas], dim=0)
+                    reduced_flat = centered_clip(
+                        flat,
+                        anchor_vec,
+                        tau=float(self.rule_params["tau"]),
+                        iterations=int(self.rule_params["iterations"]),
+                    )
+                    reduced = self._unflatten_to_dict(reduced_flat, keys)
+                    kept = None
                 else:
                     reduced, kept = self._reduce_deltas(deltas, [n for _, _, n in ok], keys)
                 stats.update(self._reduction_diagnostics(deltas, keys))
@@ -374,7 +561,8 @@ class ComposedStrategy(Strategy):
                 return None, stats
             stats["timings"]["rule"] = time.perf_counter() - t
             raw_reduced_norm = math.sqrt(sum(float((reduced[k] ** 2).sum()) for k in keys))
-        sens = self._sensitivity(len(ok))
+
+        sens = self._sensitivity(len(ok), clip_override=active_clip, anchor_norm=anchor_norm)
         std = self.z * sens if (sens is not None and self.z > 0) else 0.0
         if apply_noise and self.z > 0.0 and not std > 0.0:
             # DP was requested but no positive noise scale could be sized: fail closed rather than
@@ -383,6 +571,52 @@ class ComposedStrategy(Strategy):
             if self.strict_dp_ledger:
                 stats.update(aggregated=None, dropped=[], filtered=[], timings=None)
             return None, stats
+
+        # Pre-flight Martingale Privacy Filter check (before drawing noise or mutating state)
+        pending_filter_charge = None
+        if apply_noise and self.z > 0.0 and self._privacy_filter is not None:
+            from fedlearn.privacy.adaptive_filter import RoundPrivacyCharge
+
+            ind_z = (
+                self._dp_arc.config.indicator_noise_multiplier
+                if (self._dp_arc is not None and self._dp_arc.config.mode == "indicator")
+                else None
+            )
+            q_eps = (
+                self._dp_arc.config.quantile_epsilon
+                if (self._dp_arc is not None and self._dp_arc.config.mode == "trimmed_quantile")
+                else None
+            )
+            pending_filter_charge = RoundPrivacyCharge(
+                round_idx=int(server_round),
+                noise_multiplier=self.z,
+                sample_rate=self.sample_rate,
+                clip_norm=active_clip,
+                sensitivity=sens,
+                dropout_rate=self.dropout_rate,
+                expected_cohort=self.public_cohort or (
+                    int(round(self.fixed_denominator)) if self.fixed_denominator is not None else len(ok)
+                ),
+                realized_cohort=len(ok),
+                fixed_denominator=self.fixed_denominator,
+                indicator_noise_multiplier=ind_z,
+                quantile_epsilon=q_eps,
+            )
+            approved, info = self._privacy_filter.can_spend(pending_filter_charge)
+            if not approved:
+                if self._dp_arc is not None and saved_dp_arc_clip is not None:
+                    self._dp_arc._clip_norm = float(saved_dp_arc_clip)
+                    self._dp_arc._indicator_clipper.clip_norm = float(saved_dp_arc_clip)
+                self._privacy_filter.step(pending_filter_charge, raise_on_refusal=False)
+                stats.update(
+                    failed=True,
+                    message=f"round {server_round}: privacy filter refused ({info['reason']})",
+                    privacy_filter=self._privacy_filter.ledger_summary(),
+                )
+                if self.strict_dp_ledger:
+                    stats.update(aggregated=None, dropped=[], filtered=[], timings=None)
+                return None, stats
+
         t = time.perf_counter()
         d_ambient = sum(reduced[k].numel() for k in keys)
         if self.subspace_dim is not None and self.subspace_dim < d_ambient:
@@ -395,18 +629,64 @@ class ComposedStrategy(Strategy):
             )
             z = projector.project_dict(reduced, canonical_keys, server_round=server_round)
             if apply_noise and std > 0.0:
-                noise_k = torch.empty_like(z)
-                noise_k.normal_(mean=0.0, std=std, generator=self._generator)
+                if self._noise_correlator is not None:
+                    noise_k = self._noise_correlator.step_tensor(z.shape, std, generator=self._generator)
+                else:
+                    noise_k = torch.empty_like(z)
+                    noise_k.normal_(mean=0.0, std=std, generator=self._generator)
                 noisy_z = z + noise_k
             else:
                 noisy_z = z
             reduced = projector.reconstruct_dict(noisy_z, reduced, canonical_keys, server_round=server_round)
         elif apply_noise and std > 0.0:
-            for k in keys:
-                noise = torch.empty_like(reduced[k])
-                noise.normal_(mean=0.0, std=std, generator=self._generator)
-                reduced[k] = reduced[k] + noise
+            if self._noise_correlator is not None:
+                noise_dict = self._noise_correlator.step_dict(reduced, keys, std, generator=self._generator)
+                for k in keys:
+                    reduced[k] = reduced[k] + noise_dict[k]
+            else:
+                for k in keys:
+                    noise = torch.empty_like(reduced[k])
+                    noise.normal_(mean=0.0, std=std, generator=self._generator)
+                    reduced[k] = reduced[k] + noise
         stats["timings"]["noise"] = time.perf_counter() - t
+
+        # Commit post-release stateful trackers (apply_noise=True only)
+        if apply_noise and self._dp_arc is not None:
+            eff_denom = (
+                int(round(self.fixed_denominator))
+                if self.fixed_denominator is not None
+                else (self.public_cohort or len(ok))
+            )
+            next_clip, arc_stats = self._dp_arc.step_from_norms(
+                norms, cohort_size=eff_denom, dp_active=(self.z > 0.0)
+            )
+            self.clip_norm = next_clip
+            stats["dp_arc"] = arc_stats
+
+        if apply_noise and self._brem_anchor is not None:
+            flat_release = torch.cat([reduced[k].reshape(-1) for k in keys])
+            updated_anchor = self._brem_anchor.update(flat_release)
+            if self.rule != "centered_clip":
+                reduced = self._unflatten_to_dict(updated_anchor, keys)
+            stats["dp_brem"] = {
+                "anchor_norm": float(torch.linalg.vector_norm(updated_anchor.double()).item()),
+                "momentum_beta": self.brem_momentum,
+                "reset_window": self.brem_anchor_reset_window,
+                "step_count": self._brem_anchor.step_count,
+            }
+
+        if pending_filter_charge is not None and self._privacy_filter is not None:
+            entry = self._privacy_filter.step(pending_filter_charge, raise_on_refusal=False)
+            stats["privacy_filter"] = {
+                "mode": self._privacy_filter.config.mode,
+                "epsilon_spent": entry.cumulative_epsilon,
+                "remaining_epsilon": entry.remaining_epsilon,
+                "approx_gdp_epsilon": entry.approx_gdp_epsilon,
+                "rounds_completed": self._privacy_filter.rounds_completed,
+                "effective_noise_multiplier": entry.effective_noise_multiplier,
+                "effective_sample_rate": entry.effective_sample_rate,
+            }
+
         out = OrderedDict()
         for k in keys:
             val = self._global[k] + reduced[k]

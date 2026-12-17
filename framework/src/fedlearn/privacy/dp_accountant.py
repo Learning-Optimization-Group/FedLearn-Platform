@@ -36,6 +36,7 @@ __all__ = [
     "DEFAULT_ORDERS",
     "RDPAccountant",
     "compute_rdp",
+    "cross_validate_rdp_vs_pld",
     "get_epsilon",
     "required_noise_multiplier",
 ]
@@ -355,3 +356,29 @@ class RDPAccountant:
     def reset(self) -> None:
         """Clear all accumulated privacy loss."""
         self._rdp = np.zeros(len(self.orders), dtype=float)
+
+
+def cross_validate_rdp_vs_pld(
+    q: float,
+    noise_multiplier: float,
+    steps: int,
+    delta: float,
+    *,
+    orders: Sequence[float] = DEFAULT_ORDERS,
+    discretization_interval: float = 1e-3,
+) -> dict:
+    """Cross-validate the RDP accountant against the FFT-PLD accountant (and GDP when q == 1)."""
+    from fedlearn.privacy.pld_accountant import cross_validate_accountants
+
+    rdp_eps, best_order = get_epsilon(compute_rdp(q, noise_multiplier, steps, orders), delta, orders)
+    summary = cross_validate_accountants(
+        q=q,
+        noise_multiplier=noise_multiplier,
+        steps=steps,
+        delta=delta,
+        discretization_interval=discretization_interval,
+    )
+    summary["rdp_epsilon"] = float(rdp_eps)
+    summary["rdp_best_order"] = float(best_order)
+    summary["rdp_conservatism_over_pld"] = float(rdp_eps - float(summary["pld_epsilon_upper"]))
+    return summary
