@@ -8,6 +8,7 @@ by the server's round loop. Torch-free; reuses the FoT core (validator + distill
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 import threading
@@ -45,7 +46,7 @@ class FotServicer(fot_pb2_grpc.FoTServiceServicer):
     def SubmitReasoningTrace(self, request, context):  # noqa: N802 (gRPC naming)
         try:
             trace = ReasoningTrace.from_json(request.trace_json)
-        except Exception as exc:  # malformed upload
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:  # malformed upload
             # Log the detail server-side; do NOT echo the raw exception text to the client (it leaks
             # Python/impl internals — "list indices must be integers", "'int' object is not
             # subscriptable", etc. — with no value to a legitimate caller).
