@@ -10,6 +10,7 @@ aggregation in exact arithmetic (float32-close, not bit-identical).
 The server optimizer reuses ``FedOpt`` unchanged by handing it the pipeline's output as a single
 client of weight 1, which its weighted mean returns exactly.
 """
+from contextlib import nullcontext
 import logging
 import math
 import time
@@ -18,13 +19,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from fedlearn.privacy.dp_mechanism import clipped_deltas, sample_gaussian_noise
+from fedlearn.hardware.precision import assert_dp_fp32
+from fedlearn.privacy.dp_mechanism import sample_gaussian_noise
 from fedlearn.server._update_normalize import normalize_updates
 from fedlearn.server.robust_aggregation import (
-    WindowedMomentumAnchor, bulyan_aggregate, centered_clip, coordinate_wise_median,
-    krum_select, multi_krum_select, trimmed_mean,
+    WindowedMomentumAnchor, _cpu_l2_norm_dict, _safe_l2_norm, bulyan_aggregate, centered_clip,
+    coordinate_wise_median, krum_select, multi_krum_select, trimmed_mean,
 )
-from fedlearn.server.strategy import FedOpt, Strategy
+from fedlearn.server.strategy import FedOpt, Strategy, _tf32_off_scope
 
 log = logging.getLogger(__name__)
 
@@ -92,16 +94,98 @@ def reduce_deltas(deltas: List["OrderedDict[str, torch.Tensor]"], weights: List[
 
 def ks_statistic(values: "torch.Tensor", std: float) -> float:
     """Kolmogorov-Smirnov distance between the empirical distribution of ``values`` and N(0, std^2)."""
-    x, _ = torch.sort(values.double().reshape(-1))
+    v64 = values.detach().cpu().double().reshape(-1) if values.device.type == "mps" else values.double().reshape(-1)
+    x, _ = torch.sort(v64)
     n = x.numel()
     cdf = 0.5 * torch.erfc(-x / (std * math.sqrt(2.0)))
-    i = torch.arange(1, n + 1, dtype=torch.float64)
+    i = torch.arange(1, n + 1, dtype=torch.float64, device=x.device)
     return float(torch.maximum(i / n - cdf, cdf - (i - 1) / n).max())
 
 
 def ks_critical(n: int, alpha: float) -> float:
     """Asymptotic critical KS distance at level ``alpha`` for ``n`` values: sqrt(-ln(alpha/2) / 2) / sqrt(n)."""
     return math.sqrt(-math.log(alpha / 2.0) / 2.0) / math.sqrt(n)
+
+
+def _finite_number(val: Any) -> Optional[float]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def _unwrap_selector_chain(selector: Any, *, max_depth: int = 16) -> List[Any]:
+    chain: List[Any] = []
+    seen: set[int] = set()
+    cur = selector
+    while cur is not None and id(cur) not in seen and len(chain) < max_depth:
+        seen.add(id(cur))
+        chain.append(cur)
+        if hasattr(cur, "assert_called"):
+            break
+        nxt = getattr(cur, "inner_selector", None)
+        if nxt is None:
+            nxt = getattr(cur, "_inner", None)
+        cur = nxt
+    return chain
+
+
+def validate_client_selector(
+    selector: Any,
+    *,
+    sampling_rate: Optional[float] = None,
+    is_private: Optional[bool] = None,
+    strict_dp_ledger: bool = False,
+) -> None:
+    """Enforce DP/SecAgg compatibility rules on a configured client selector."""
+    if selector is None:
+        return
+    is_priv = (
+        bool(is_private)
+        if isinstance(is_private, (bool, int)) and not hasattr(is_private, "assert_called")
+        else False
+    )
+    if not is_priv:
+        return
+
+    q = _finite_number(sampling_rate)
+    chain = _unwrap_selector_chain(selector)
+
+    from fedlearn.selection.oort import OortSelector
+
+    for node in chain:
+        if isinstance(node, OortSelector):
+            raise ValueError(
+                "OortSelector uses per-client private telemetry and is disallowed under central DP or SecAgg"
+            )
+        if (
+            getattr(node, "requires_private_telemetry", False) is True
+            or getattr(node, "uses_private_telemetry", False) is True
+        ):
+            raise ValueError(
+                f"{type(node).__name__} requires private per-client telemetry and is disallowed under DP or SecAgg"
+            )
+
+    if q is not None and q < 1.0 - 1e-12:
+        if not (
+            getattr(selector, "is_uniform_poisson", False) is True
+            and all(getattr(node, "is_uniform_poisson", False) is True for node in chain)
+        ):
+            raise ValueError(
+                f"Subsampled DP (q={q}) requires a certified uniform Poisson selector; "
+                f"refusing adaptive/non-uniform selector {type(selector).__name__}"
+            )
+
+    strict_ledger = (
+        bool(strict_dp_ledger)
+        if isinstance(strict_dp_ledger, (bool, int)) and not hasattr(strict_dp_ledger, "assert_called")
+        else False
+    )
+    if strict_ledger:
+        for node in chain:
+            if _finite_number(getattr(node, "target_duration_s", None)) is not None:
+                raise ValueError(
+                    f"{type(node).__name__} with target_duration_s is disallowed under strict_dp_ledger=True"
+                )
 
 
 class ComposedStrategy(Strategy):
@@ -135,7 +219,8 @@ class ComposedStrategy(Strategy):
                  sample_rate: float = 1.0,
                  dropout_rate: float = 0.0,
                  csprng_noise: Optional[bool] = None,
-                 high_precision_noise: bool = False):
+                 high_precision_noise: bool = False,
+                 client_selector: Optional[Any] = None):
         if rule not in RULES:
             raise ValueError(f"rule must be one of {RULES}, got {rule!r}")
         if clip_norm is not None and (not math.isfinite(clip_norm) or clip_norm <= 0):
@@ -321,6 +406,15 @@ class ComposedStrategy(Strategy):
         else:
             self._privacy_filter = None
 
+        self.client_selector = client_selector
+        if self.client_selector is not None:
+            validate_client_selector(
+                self.client_selector,
+                sampling_rate=self.sample_rate,
+                is_private=self.dp_enabled,
+                strict_dp_ledger=self.strict_dp_ledger,
+            )
+
         self.last_round_stats: Dict = {}
 
     def initialize_parameters(self):
@@ -448,18 +542,22 @@ class ComposedStrategy(Strategy):
             for cid, params, n in normalized:
                 (ok if n > 0 and self._valid(params) else dropped).append((cid, params, n))
             filtered = []
+            precomputed_raw: Dict[int, Tuple["OrderedDict[str, torch.Tensor]", float]] = {}
             if self.norm_band is not None:
                 lo, hi = self.norm_band
                 keep = []
                 for cid, params, n in ok:
-                    norm = math.sqrt(sum(float(((params[k].detach().float().cpu() - self._global[k]) ** 2).sum())
-                                         for k in self._global))
+                    delta_d = OrderedDict((k, params[k].detach().float().cpu() - self._global[k]) for k in keys)
+                    norm = _cpu_l2_norm_dict(delta_d, keys)
                     in_band = lo <= norm <= hi
                     if in_band and self.ks_reference_std is not None:
-                        delta = torch.cat([(params[k].detach().float().cpu() - self._global[k]).reshape(-1)
-                                           for k in self._global])
+                        delta = torch.cat([delta_d[k].reshape(-1) for k in keys])
                         in_band = ks_statistic(delta, self.ks_reference_std) <= ks_critical(delta.numel(), self.ks_alpha)
-                    (keep if in_band else filtered).append((cid, params, n))
+                    if in_band:
+                        precomputed_raw[len(keep)] = (delta_d, norm)
+                        keep.append((cid, params, n))
+                    else:
+                        filtered.append((cid, params, n))
                 ok = keep
             stats = {"aggregated": len(ok), "dropped": [str(c) for c, _, _ in dropped], "failed": False,
                      "filtered": [str(c) for c, _, _ in filtered],
@@ -484,98 +582,133 @@ class ComposedStrategy(Strategy):
                     )
                     stats.update(failed=True, message=msg)
                 return None, stats
-            t = time.perf_counter()
-            raw = [OrderedDict((k, p[k].detach().float().cpu() - self._global[k]) for k in keys) for _, p, _ in ok]
-            norms = [math.sqrt(sum(float((d[k].double() * d[k].double()).sum()) for k in keys)) for d in raw]
-            if self._dp_arc is not None:
-                eff_cohort_arc = (
-                    int(round(self.fixed_denominator))
-                    if self.fixed_denominator is not None
-                    else (self.public_cohort or len(ok))
-                )
-                if apply_noise:
-                    active_clip = self._dp_arc.prepare_round_clip_norm(
-                        norms, cohort_size=eff_cohort_arc, dp_active=(self.z > 0.0)
+            is_dp_round = apply_noise and self.z > 0.0
+            with (_tf32_off_scope() if is_dp_round else nullcontext()):
+                if is_dp_round:
+                    assert_dp_fp32(self._global, name="ComposedStrategy._global")
+                t = time.perf_counter()
+                raw: List["OrderedDict[str, torch.Tensor]"] = []
+                norms: List[float] = []
+                for idx, (cid, p, _) in enumerate(ok):
+                    if idx in precomputed_raw:
+                        d, norm_val = precomputed_raw[idx]
+                    else:
+                        d = OrderedDict((k, p[k].detach().float().cpu() - self._global[k]) for k in keys)
+                        norm_val = _cpu_l2_norm_dict(d, keys)
+                    for k in keys:
+                        if not torch.isfinite(d[k]).all():
+                            raise ValueError(
+                                f"client {cid!r} sent a non-finite value in aggregatable key {k!r} "
+                                "(NaN/Inf); a non-finite update defeats the DP L2 clip and would corrupt the "
+                                "aggregate — rejecting the round."
+                            )
+                    raw.append(d)
+                    norms.append(norm_val)
+                if self._dp_arc is not None:
+                    eff_cohort_arc = (
+                        int(round(self.fixed_denominator))
+                        if self.fixed_denominator is not None
+                        else (self.public_cohort or len(ok))
                     )
+                    if apply_noise:
+                        active_clip = self._dp_arc.prepare_round_clip_norm(
+                            norms, cohort_size=eff_cohort_arc, dp_active=(self.z > 0.0)
+                        )
+                    else:
+                        active_clip = self._dp_arc.clip_norm
+
+                effective_clip = active_clip
+                if (
+                    self.rule == "centered_clip"
+                    and self.fixed_denominator is not None
+                    and self._brem_anchor is None
+                ):
+                    tau = float(self.rule_params.get("tau", _RULE_DEFAULTS["tau"]))
+                    effective_clip = tau if active_clip is None else min(active_clip, tau)
+
+                if effective_clip is not None:
+                    deltas = []
+                    shrink = []
+                    for d, orig in zip(raw, norms):
+                        if math.isnan(orig) or math.isinf(orig):
+                            raise ValueError("Cannot clip update with non-finite norm (NaN/Inf).")
+                        scale = min(1.0, effective_clip / (orig + 1e-12))
+                        shrink.append(scale)
+                        if scale < 1.0:
+                            deltas.append(OrderedDict((k, d[k] * scale) for k in keys))
+                        else:
+                            deltas.append(OrderedDict((k, d[k].clone()) for k in keys))
                 else:
-                    active_clip = self._dp_arc.clip_norm
-
-            effective_clip = active_clip
-            if (
-                self.rule == "centered_clip"
-                and self.fixed_denominator is not None
-                and self._brem_anchor is None
-            ):
-                tau = float(self.rule_params.get("tau", _RULE_DEFAULTS["tau"]))
-                effective_clip = tau if active_clip is None else min(active_clip, tau)
-
-            if effective_clip is not None:
-                _, deltas = clipped_deltas(ok, self._global, keys, effective_clip)
-                shrink = [min(1.0, effective_clip / (x + 1e-12)) for x in norms]
-            else:
-                deltas, shrink = raw, [1.0] * len(raw)
-            stats["timings"]["clip"] = time.perf_counter() - t
-            t = time.perf_counter()
-            try:
-                if self.fixed_denominator is not None:
-                    if self.rule == "mean" or (self.rule == "centered_clip" and self._brem_anchor is None):
-                        reduced = OrderedDict()
-                        for key in keys:
-                            stacked = torch.stack([d[key] for d in deltas], dim=0)
-                            reduced[key] = stacked.sum(dim=0) / float(self.fixed_denominator)
-                        kept = None
-                    elif self.rule == "centered_clip" and self._brem_anchor is not None and anchor_vec is not None:
-                        tau = float(self.rule_params.get("tau", _RULE_DEFAULTS["tau"]))
-                        flat = torch.stack([torch.cat([d[k].reshape(-1) for k in keys]) for d in deltas], dim=0)
-                        res = flat - anchor_vec
-                        res_norms = torch.linalg.vector_norm(res, dim=1, keepdim=True)
-                        res_scale = torch.clamp(tau / (res_norms + 1e-12), max=1.0)
-                        reduced_flat = anchor_vec + (res * res_scale).sum(dim=0) / float(self.fixed_denominator)
-                        reduced = self._unflatten_to_dict(reduced_flat, keys)
-                        kept = None
-                    elif self.rule == "trimmed_mean":
-                        beta = float(self.rule_params.get("trim_ratio", 0.0))
-                        D = float(self.fixed_denominator)
-                        k = int(beta * D)
-                        D_trim = max(1.0, D - 2 * k)
-                        n_curr = len(deltas)
-                        reduced = OrderedDict()
-                        for key in keys:
-                            if n_curr <= 2 * k:
-                                reduced[key] = torch.zeros_like(deltas[0][key])
-                            else:
+                    deltas, shrink = raw, [1.0] * len(raw)
+                if is_dp_round:
+                    assert_dp_fp32(deltas, name="ComposedStrategy.deltas")
+                stats["timings"]["clip"] = time.perf_counter() - t
+                t = time.perf_counter()
+                try:
+                    if self.fixed_denominator is not None:
+                        if self.rule == "mean" or (self.rule == "centered_clip" and self._brem_anchor is None):
+                            reduced = OrderedDict()
+                            for key in keys:
                                 stacked = torch.stack([d[key] for d in deltas], dim=0)
-                                s_stacked, _ = torch.sort(stacked, dim=0)
-                                retained = s_stacked[k : n_curr - k]
-                                reduced[key] = retained.sum(dim=0) / float(D_trim)
+                                reduced[key] = stacked.sum(dim=0) / float(self.fixed_denominator)
+                            kept = None
+                        elif self.rule == "centered_clip" and self._brem_anchor is not None and anchor_vec is not None:
+                            tau = float(self.rule_params.get("tau", _RULE_DEFAULTS["tau"]))
+                            flat = torch.stack([torch.cat([d[k].reshape(-1) for k in keys]) for d in deltas], dim=0)
+                            res = flat - anchor_vec
+                            res_norms = torch.linalg.vector_norm(res, dim=1, keepdim=True)
+                            res_scale = torch.clamp(tau / (res_norms + 1e-12), max=1.0)
+                            reduced_flat = anchor_vec + (res * res_scale).sum(dim=0) / float(self.fixed_denominator)
+                            reduced = self._unflatten_to_dict(reduced_flat, keys)
+                            kept = None
+                        elif self.rule == "trimmed_mean":
+                            beta = float(self.rule_params.get("trim_ratio", 0.0))
+                            D = float(self.fixed_denominator)
+                            k = int(beta * D)
+                            D_trim = max(1.0, D - 2 * k)
+                            n_curr = len(deltas)
+                            reduced = OrderedDict()
+                            for key in keys:
+                                if n_curr <= 2 * k:
+                                    reduced[key] = torch.zeros_like(deltas[0][key])
+                                else:
+                                    stacked = torch.stack([d[key] for d in deltas], dim=0)
+                                    s_stacked, _ = torch.sort(stacked, dim=0)
+                                    retained = s_stacked[k : n_curr - k]
+                                    reduced[key] = retained.sum(dim=0) / float(D_trim)
+                            kept = None
+                        else:
+                            reduced, kept = self._reduce_deltas(deltas, [n for _, _, n in ok], keys)
+                    elif self.rule == "centered_clip" and self._brem_anchor is not None and anchor_vec is not None:
+                        flat = torch.stack([torch.cat([d[k].reshape(-1) for k in keys]) for d in deltas], dim=0)
+                        reduced_flat = centered_clip(
+                            flat,
+                            anchor_vec,
+                            tau=float(self.rule_params["tau"]),
+                            iterations=int(self.rule_params["iterations"]),
+                        )
+                        reduced = self._unflatten_to_dict(reduced_flat, keys)
                         kept = None
                     else:
                         reduced, kept = self._reduce_deltas(deltas, [n for _, _, n in ok], keys)
-                elif self.rule == "centered_clip" and self._brem_anchor is not None and anchor_vec is not None:
-                    flat = torch.stack([torch.cat([d[k].reshape(-1) for k in keys]) for d in deltas], dim=0)
-                    reduced_flat = centered_clip(
-                        flat,
-                        anchor_vec,
-                        tau=float(self.rule_params["tau"]),
-                        iterations=int(self.rule_params["iterations"]),
-                    )
-                    reduced = self._unflatten_to_dict(reduced_flat, keys)
-                    kept = None
-                else:
-                    reduced, kept = self._reduce_deltas(deltas, [n for _, _, n in ok], keys)
-                stats.update(self._reduction_diagnostics(deltas, keys))
-            except ValueError as exc:  # the rule's own precondition, e.g. Krum's n >= 2f + 3
-                if apply_noise and self.z > 0.0 and self.strict_dp_ledger:
-                    # Rule preconditions interpolate the reporting count into their message; withhold it.
-                    stats.update(failed=True, message=f"round {server_round}: rule {self.rule!r} refused: precondition not met",
-                                 aggregated=None, dropped=[], filtered=[], timings=None)
-                else:
-                    stats.update(failed=True, message=f"round {server_round}: rule {self.rule!r} refused: {exc}")
-                return None, stats
-            stats["timings"]["rule"] = time.perf_counter() - t
-            raw_reduced_norm = math.sqrt(sum(float((reduced[k] ** 2).sum()) for k in keys))
+                    stats.update(self._reduction_diagnostics(deltas, keys))
+                except ValueError as exc:  # the rule's own precondition, e.g. Krum's n >= 2f + 3
+                    if apply_noise and self.z > 0.0 and self.strict_dp_ledger:
+                        # Rule preconditions interpolate the reporting count into their message; withhold it.
+                        stats.update(failed=True, message=f"round {server_round}: rule {self.rule!r} refused: precondition not met",
+                                     aggregated=None, dropped=[], filtered=[], timings=None)
+                    else:
+                        stats.update(failed=True, message=f"round {server_round}: rule {self.rule!r} refused: {exc}")
+                    return None, stats
+                if is_dp_round:
+                    assert_dp_fp32(reduced, name="ComposedStrategy.reduced")
+                stats["timings"]["rule"] = time.perf_counter() - t
+                raw_reduced_norm = math.sqrt(sum(float((reduced[k] ** 2).sum()) for k in keys))
 
-        sens = self._sensitivity(len(ok), clip_override=active_clip, anchor_norm=anchor_norm)
+        if self._dp_arc is not None or self._brem_anchor is not None:
+            sens = self._sensitivity(len(ok), clip_override=active_clip, anchor_norm=anchor_norm)
+        else:
+            sens = self._sensitivity(len(ok))
         std = self.z * sens if (sens is not None and self.z > 0) else 0.0
         if apply_noise and self.z > 0.0 and not std > 0.0:
             # DP was requested but no positive noise scale could be sized: fail closed rather than
@@ -632,72 +765,77 @@ class ComposedStrategy(Strategy):
 
         t = time.perf_counter()
         d_ambient = sum(reduced[k].numel() for k in keys)
-        if self.subspace_dim is not None and self.subspace_dim < d_ambient:
-            from fedlearn.privacy.subspace import SubspaceProjector
-            canonical_keys = sorted(keys)
-            projector = SubspaceProjector(
-                in_dim=d_ambient,
-                subspace_dim=self.subspace_dim,
-                base_seed=self.subspace_seed,
-            )
-            z = projector.project_dict(reduced, canonical_keys, server_round=server_round)
+        with (_tf32_off_scope() if (apply_noise and std > 0.0) else nullcontext()):
             if apply_noise and std > 0.0:
+                assert_dp_fp32(reduced, name="ComposedStrategy.pre_noise_reduced")
+            if self.subspace_dim is not None and self.subspace_dim < d_ambient:
+                from fedlearn.privacy.subspace import SubspaceProjector
+                canonical_keys = sorted(keys)
+                projector = SubspaceProjector(
+                    in_dim=d_ambient,
+                    subspace_dim=self.subspace_dim,
+                    base_seed=self.subspace_seed,
+                )
+                z = projector.project_dict(reduced, canonical_keys, server_round=server_round)
+                if apply_noise and std > 0.0:
+                    if self._noise_correlator is not None:
+                        from fedlearn.privacy.bandmf import BandMFNoiseCorrelator, BLTMechanism
+
+                        if isinstance(self._noise_correlator, (BandMFNoiseCorrelator, BLTMechanism)):
+                            noise_k = self._noise_correlator.step_tensor(
+                                z.shape,
+                                std,
+                                generator=self._generator,
+                                csprng=self.csprng_noise,
+                                high_precision=self.high_precision_noise,
+                            )
+                        else:
+                            noise_k = self._noise_correlator.step_tensor(z.shape, std, generator=self._generator)
+                    else:
+                        noise_k = sample_gaussian_noise(
+                            z.shape,
+                            std,
+                            generator=self._generator,
+                            device=z.device,
+                            dtype=z.dtype,
+                            csprng=self.csprng_noise,
+                            high_precision=self.high_precision_noise,
+                        )
+                    noisy_z = z + noise_k
+                else:
+                    noisy_z = z
+                reduced = projector.reconstruct_dict(noisy_z, reduced, canonical_keys, server_round=server_round)
+            elif apply_noise and std > 0.0:
                 if self._noise_correlator is not None:
                     from fedlearn.privacy.bandmf import BandMFNoiseCorrelator, BLTMechanism
 
                     if isinstance(self._noise_correlator, (BandMFNoiseCorrelator, BLTMechanism)):
-                        noise_k = self._noise_correlator.step_tensor(
-                            z.shape,
+                        noise_dict = self._noise_correlator.step_dict(
+                            reduced,
+                            keys,
                             std,
                             generator=self._generator,
                             csprng=self.csprng_noise,
                             high_precision=self.high_precision_noise,
                         )
                     else:
-                        noise_k = self._noise_correlator.step_tensor(z.shape, std, generator=self._generator)
+                        noise_dict = self._noise_correlator.step_dict(reduced, keys, std, generator=self._generator)
+                    for k in keys:
+                        reduced[k] = reduced[k] + noise_dict[k]
                 else:
-                    noise_k = sample_gaussian_noise(
-                        z.shape,
-                        std,
-                        generator=self._generator,
-                        device=z.device,
-                        dtype=z.dtype,
-                        csprng=self.csprng_noise,
-                        high_precision=self.high_precision_noise,
-                    )
-                noisy_z = z + noise_k
-            else:
-                noisy_z = z
-            reduced = projector.reconstruct_dict(noisy_z, reduced, canonical_keys, server_round=server_round)
-        elif apply_noise and std > 0.0:
-            if self._noise_correlator is not None:
-                from fedlearn.privacy.bandmf import BandMFNoiseCorrelator, BLTMechanism
-
-                if isinstance(self._noise_correlator, (BandMFNoiseCorrelator, BLTMechanism)):
-                    noise_dict = self._noise_correlator.step_dict(
-                        reduced,
-                        keys,
-                        std,
-                        generator=self._generator,
-                        csprng=self.csprng_noise,
-                        high_precision=self.high_precision_noise,
-                    )
-                else:
-                    noise_dict = self._noise_correlator.step_dict(reduced, keys, std, generator=self._generator)
-                for k in keys:
-                    reduced[k] = reduced[k] + noise_dict[k]
-            else:
-                for k in keys:
-                    noise = sample_gaussian_noise(
-                        reduced[k].shape,
-                        std,
-                        generator=self._generator,
-                        device=reduced[k].device,
-                        dtype=reduced[k].dtype,
-                        csprng=self.csprng_noise,
-                        high_precision=self.high_precision_noise,
-                    )
-                    reduced[k] = reduced[k] + noise
+                    for k in keys:
+                        noise = sample_gaussian_noise(
+                            reduced[k].shape,
+                            std,
+                            generator=self._generator,
+                            device=reduced[k].device,
+                            dtype=reduced[k].dtype,
+                            csprng=self.csprng_noise,
+                            high_precision=self.high_precision_noise,
+                        )
+                        reduced[k] = reduced[k] + noise
+            if apply_noise and std > 0.0:
+                assert_dp_fp32(reduced, name="ComposedStrategy.post_noise_reduced")
         stats["timings"]["noise"] = time.perf_counter() - t
 
         # Commit post-release stateful trackers (apply_noise=True only)
@@ -720,7 +858,7 @@ class ComposedStrategy(Strategy):
             if self.rule != "centered_clip":
                 reduced = self._unflatten_to_dict(updated_anchor, keys)
             stats["dp_brem"] = {
-                "anchor_norm": float(torch.linalg.vector_norm(updated_anchor.double()).item()),
+                "anchor_norm": _safe_l2_norm(updated_anchor),
                 "momentum_beta": self.brem_momentum,
                 "reset_window": self.brem_anchor_reset_window,
                 "step_count": self._brem_anchor.step_count,

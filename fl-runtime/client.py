@@ -733,9 +733,20 @@ def _apply_proximal_gradient(net, global_params, mu: float) -> None:
     framework's proven ``LocalTrainer.fit`` reference exactly — the two must stay in agreement."""
     if mu <= 0.0 or global_params is None:
         return
+    grads, p_det, w0s = [], [], []
     for p, w0 in zip(net.parameters(), global_params):
         if p.grad is not None:
-            p.grad.add_(p.detach() - w0, alpha=mu)
+            grads.append(p.grad)
+            p_det.append(p.detach())
+            w0s.append(w0)
+    if not grads:
+        return
+    if len({t.device for t in grads}) == 1 and len({t.device for t in w0s}) == 1 and grads[0].device == w0s[0].device:
+        diffs = torch._foreach_sub(p_det, w0s)
+        torch._foreach_add_(grads, diffs, alpha=mu)
+    else:
+        for g, pd, w0 in zip(grads, p_det, w0s):
+            g.add_(pd - w0, alpha=mu)
 
 
 # ==============================================================================

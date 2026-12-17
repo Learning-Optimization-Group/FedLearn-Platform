@@ -66,8 +66,12 @@ class TTAClientAdapter:
         self.e_logit: Optional[nn.Parameter] = None
         if mode == "fedthe":
             if self.global_head is None:
-                src = self._head_module if self._head_module is not None else self.model
-                self.global_head = copy.deepcopy(src)
+                if self._head_module is None:
+                    raise ValueError(
+                        "TTAClientAdapter(mode='fedthe') requires an explicit global_head or resolved head module; "
+                        "full-model fallback copy is disabled"
+                    )
+                self.global_head = copy.deepcopy(self._head_module)
             for p in self.global_head.parameters():
                 p.requires_grad_(False)
             self.global_head.eval()

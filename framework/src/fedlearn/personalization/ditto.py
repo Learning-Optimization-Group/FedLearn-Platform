@@ -178,6 +178,11 @@ class DittoClient(LocalTrainer):
         )
 
         self.model.load_state_dict(self.personalized_state)
+        aligned_anchor = {
+            name: w_anchor[name].to(device=param.device, dtype=param.dtype)
+            for name, param in self.model.named_parameters()
+            if name in w_anchor
+        }
         optimizer = torch.optim.SGD(self.model.parameters(), lr=lr)
         self.model.train()
         for _ in range(p_epochs):
@@ -189,10 +194,23 @@ class DittoClient(LocalTrainer):
                 loss = self.criterion(logits, targets.to(self.device))
                 loss.backward()
                 if lam > 0.0:
+                    grads, p_det, w0s = [], [], []
                     for name, param in self.model.named_parameters():
-                        if param.grad is not None and name in w_anchor:
-                            anchor_t = w_anchor[name].to(device=param.device, dtype=param.dtype)
-                            param.grad.add_(param.detach() - anchor_t, alpha=lam)
+                        if param.grad is not None and name in aligned_anchor:
+                            anchor_t = aligned_anchor[name]
+                            if anchor_t.device != param.device or anchor_t.dtype != param.dtype:
+                                anchor_t = anchor_t.to(device=param.device, dtype=param.dtype)
+                                aligned_anchor[name] = anchor_t
+                            grads.append(param.grad)
+                            p_det.append(param.detach())
+                            w0s.append(anchor_t)
+                    if grads:
+                        if len({t.device for t in grads}) == 1:
+                            diffs = torch._foreach_sub(p_det, w0s)
+                            torch._foreach_add_(grads, diffs, alpha=lam)
+                        else:
+                            for g, pd, w0 in zip(grads, p_det, w0s):
+                                g.add_(pd - w0, alpha=lam)
                 optimizer.step()
 
         self.personalized_state = OrderedDict(

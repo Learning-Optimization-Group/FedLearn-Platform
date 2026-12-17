@@ -233,28 +233,50 @@ class QSGDCompressor:
     ) -> CompressedPayload:
         flat, shapes, single = _flatten_delta(delta)
         d = flat.numel()
-        norm = (
-            torch.linalg.vector_norm(flat.double())
-            if d > 0
-            else torch.tensor(0.0, dtype=torch.float64, device=flat.device)
-        )
-        if d == 0 or float(norm.item()) == 0.0:
+        if d == 0:
             levels = torch.zeros(d, dtype=torch.uint8, device=flat.device)
             signs = _pack_bits(torch.ones(d, dtype=torch.bool, device=flat.device))
             norm_t = torch.zeros(1, dtype=torch.float32, device=flat.device)
+        elif flat.device.type == "mps":
+            flat64 = flat.detach().cpu().double()
+            norm = torch.linalg.vector_norm(flat64)
+            if float(norm.item()) == 0.0:
+                levels = torch.zeros(d, dtype=torch.uint8, device=flat.device)
+                signs = _pack_bits(torch.ones(d, dtype=torch.bool, device=flat.device))
+                norm_t = torch.zeros(1, dtype=torch.float32, device=flat.device)
+            else:
+                gen = _make_generator(seed)
+                scaled = (float(self.num_levels) / norm) * flat64.abs()
+                lower = torch.floor(scaled)
+                prob = scaled - lower
+                rand = torch.rand(d, generator=gen, dtype=torch.float64)
+                levels = (
+                    (lower + (rand < prob).to(torch.float64))
+                    .clamp(0, self.num_levels)
+                    .to(torch.uint8)
+                    .to(flat.device)
+                )
+                signs = _pack_bits(flat >= 0)
+                norm_t = norm.reshape(1).to(device=flat.device, dtype=torch.float32)
         else:
-            gen = _make_generator(seed)
-            scaled = (float(self.num_levels) / norm) * flat.double().abs()
-            lower = torch.floor(scaled)
-            prob = scaled - lower
-            rand = torch.rand(d, generator=gen, dtype=torch.float64).to(flat.device)
-            levels = (
-                (lower + (rand < prob).to(torch.float64))
-                .clamp(0, self.num_levels)
-                .to(torch.uint8)
-            )
-            signs = _pack_bits(flat >= 0)
-            norm_t = norm.reshape(1).to(torch.float32)
+            norm = torch.linalg.vector_norm(flat.double())
+            if float(norm.item()) == 0.0:
+                levels = torch.zeros(d, dtype=torch.uint8, device=flat.device)
+                signs = _pack_bits(torch.ones(d, dtype=torch.bool, device=flat.device))
+                norm_t = torch.zeros(1, dtype=torch.float32, device=flat.device)
+            else:
+                gen = _make_generator(seed)
+                scaled = (float(self.num_levels) / norm) * flat.double().abs()
+                lower = torch.floor(scaled)
+                prob = scaled - lower
+                rand = torch.rand(d, generator=gen, dtype=torch.float64).to(flat.device)
+                levels = (
+                    (lower + (rand < prob).to(torch.float64))
+                    .clamp(0, self.num_levels)
+                    .to(torch.uint8)
+                )
+                signs = _pack_bits(flat >= 0)
+                norm_t = norm.reshape(1).to(torch.float32)
         return CompressedPayload(
             codec="qsgd",
             shapes=shapes,
@@ -286,11 +308,15 @@ class Sign1BitCompressor:
         del seed
         flat, shapes, single = _flatten_delta(delta)
         d = flat.numel()
-        scale = (
-            flat.double().abs().mean().reshape(1).to(torch.float32)
-            if d > 0
-            else torch.zeros(1, dtype=torch.float32, device=flat.device)
-        )
+        if d > 0:
+            scale64 = (
+                flat.detach().cpu().double().abs().mean()
+                if flat.device.type == "mps"
+                else flat.double().abs().mean()
+            )
+            scale = scale64.reshape(1).to(device=flat.device, dtype=torch.float32)
+        else:
+            scale = torch.zeros(1, dtype=torch.float32, device=flat.device)
         return CompressedPayload(
             codec="sign1bit",
             shapes=shapes,

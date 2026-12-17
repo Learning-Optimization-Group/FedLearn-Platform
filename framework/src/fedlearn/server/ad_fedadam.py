@@ -56,6 +56,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from fedlearn.server._update_normalize import normalize_updates
+from fedlearn.server.robust_aggregation import _safe_l2_norm
 from fedlearn.server.strategy import Strategy
 
 log = logging.getLogger(__name__)
@@ -130,17 +131,36 @@ def ad_fedadam_step(
 
     # 1. Compute instantaneous clipped residual innovation
     orig_dtype = stacked_deltas.dtype
-    comp_dtype = torch.float64 if stacked_deltas.device.type not in ("mps",) else torch.float32
-    residuals_comp = stacked_deltas.to(comp_dtype) - effective_centre.to(comp_dtype)
-    res_norms = torch.linalg.vector_norm(residuals_comp, dim=1, keepdim=True)
-    factors = torch.clamp(tau / torch.clamp(res_norms, min=_NORM_EPS), max=1.0)
-    # After clipping, each row has norm <= tau, safe to downcast
-    residual_mean = (residuals_comp * factors).mean(dim=0).to(orig_dtype)
+    if stacked_deltas.device.type == "mps":
+        residuals_comp = stacked_deltas.to(torch.float32) - effective_centre.to(torch.float32)
+        res_norms = torch.linalg.vector_norm(residuals_comp, dim=1, keepdim=True)
+        if not (torch.isfinite(residuals_comp).all() and torch.isfinite(res_norms).all()):
+            residuals_f64 = (
+                stacked_deltas.detach().cpu().to(torch.float64)
+                - effective_centre.detach().cpu().to(torch.float64)
+            )
+            res_norms_f64 = torch.linalg.vector_norm(residuals_f64, dim=1, keepdim=True)
+            factors_f64 = torch.clamp(tau / torch.clamp(res_norms_f64, min=_NORM_EPS), max=1.0)
+            residual_mean = (
+                (residuals_f64 * factors_f64)
+                .mean(dim=0)
+                .to(device=stacked_deltas.device, dtype=orig_dtype)
+            )
+        else:
+            factors = torch.clamp(tau / torch.clamp(res_norms, min=_NORM_EPS), max=1.0)
+            # After clipping, each row has norm <= tau, safe to downcast
+            residual_mean = (residuals_comp * factors).mean(dim=0).to(orig_dtype)
+    else:
+        residuals_comp = stacked_deltas.to(torch.float64) - effective_centre.to(torch.float64)
+        res_norms = torch.linalg.vector_norm(residuals_comp, dim=1, keepdim=True)
+        factors = torch.clamp(tau / torch.clamp(res_norms, min=_NORM_EPS), max=1.0)
+        # After clipping, each row has norm <= tau, safe to downcast
+        residual_mean = (residuals_comp * factors).mean(dim=0).to(orig_dtype)
 
     # 2. Update anchor center (optionally bounded to defeat history exploitation)
     next_centre = effective_centre + residual_mean
     if anchor_max_norm is not None:
-        c_norm = float(torch.linalg.vector_norm(next_centre.double()).item())
+        c_norm = _safe_l2_norm(next_centre)
         if c_norm > anchor_max_norm:
             next_centre = next_centre * (float(anchor_max_norm) / (c_norm + _NORM_EPS))
 

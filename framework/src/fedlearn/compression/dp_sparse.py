@@ -30,10 +30,19 @@ def smoothed_normalize(delta: TensorOrStateDict, alpha: float = 1.0) -> TensorOr
         if not torch.isfinite(delta).all():
             raise ValueError("delta tensor contains non-finite values (NaN/Inf)")
         t = delta.detach().to(dtype=torch.float32)
+        if t.device.type == "mps":
+            t64 = t.cpu().double()
+            denom = float(alpha) + float(torch.linalg.vector_norm(t64).item())
+            return (t64 / denom).to(device=t.device, dtype=torch.float32)
         denom = float(alpha) + float(torch.linalg.vector_norm(t.double()).item())
         return t / denom
     if isinstance(delta, Mapping):
         flat, shapes, single = _flatten_delta(delta)
+        if flat.device.type == "mps":
+            flat64 = flat.detach().cpu().double()
+            denom = float(alpha) + float(torch.linalg.vector_norm(flat64).item())
+            normed = (flat64 / denom).to(device=flat.device, dtype=torch.float32)
+            return _unflatten_delta(normed, shapes, single)
         denom = float(alpha) + float(torch.linalg.vector_norm(flat.double()).item())
         return _unflatten_delta(flat / denom, shapes, single)
     raise TypeError(f"Expected torch.Tensor or Mapping, got {type(delta).__name__}")
@@ -42,6 +51,12 @@ def smoothed_normalize(delta: TensorOrStateDict, alpha: float = 1.0) -> TensorOr
 def _clip_flat_l2(vec: torch.Tensor, max_norm: float) -> torch.Tensor:
     if vec.numel() == 0:
         return vec
+    if vec.device.type == "mps":
+        vec64 = vec.detach().cpu().double()
+        norm = float(torch.linalg.vector_norm(vec64).item())
+        if norm <= max_norm:
+            return vec
+        return (vec64 * (max_norm / (norm + 1e-12))).to(device=vec.device, dtype=torch.float32)
     norm = float(torch.linalg.vector_norm(vec.double()).item())
     return vec if norm <= max_norm else vec * (max_norm / (norm + 1e-12))
 

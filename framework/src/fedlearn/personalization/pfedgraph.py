@@ -23,14 +23,15 @@ def project_simplex(v: torch.Tensor) -> torch.Tensor:
         raise ValueError("Cannot project an empty vector onto the simplex.")
     if not torch.isfinite(v).all():
         raise ValueError("Simplex projection input contains NaN or Inf.")
-    v64 = v.to(torch.float64)
+    orig_device, orig_dtype = v.device, v.dtype
+    v64 = v.detach().cpu().to(torch.float64) if orig_device.type == "mps" else v.to(torch.float64)
     u, _ = torch.sort(v64, descending=True)
     cssv = torch.cumsum(u, dim=0) - 1.0
     ind = torch.arange(1, v64.numel() + 1, device=v64.device, dtype=v64.dtype)
     nz = torch.nonzero((u - cssv / ind) > 0.0, as_tuple=False)
     rho = int(nz[-1].item()) if nz.numel() > 0 else 0
     theta = cssv[rho] / float(rho + 1)
-    return torch.clamp(v64 - theta, min=0.0).to(dtype=v.dtype)
+    return torch.clamp(v64 - theta, min=0.0).to(device=orig_device, dtype=orig_dtype)
 
 
 class PFedGraphStrategy(PersonalizedStrategy):

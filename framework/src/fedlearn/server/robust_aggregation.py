@@ -38,7 +38,7 @@ is exactly why the estimator is opt-in per project rather than the default.
 import logging
 import math
 from collections import OrderedDict
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -50,6 +50,40 @@ log = logging.getLogger(__name__)
 
 # Numerical floor so a zero-norm update never divides by zero during clipping.
 _NORM_EPS = 1e-12
+_MPS_FTZ_FALLBACK_NORM = 1e-14
+
+
+def _safe_l2_norm(tensor: torch.Tensor) -> float:
+    """Compute exact L2 norm, using float32 on MPS with CPU float64 fallback on overflow or FTZ."""
+    if tensor.numel() == 0:
+        return 0.0
+    if tensor.device.type == "mps":
+        t_f = tensor.detach() if tensor.dtype == torch.float32 else tensor.detach().float()
+        val = float(torch.linalg.vector_norm(t_f).item())
+        if math.isfinite(val) and val >= _MPS_FTZ_FALLBACK_NORM:
+            return val
+        return float(torch.linalg.vector_norm(tensor.detach().cpu().double(), dtype=torch.float64).item())
+    t_f64 = tensor.detach() if tensor.is_floating_point() else tensor.detach().double()
+    return float(torch.linalg.vector_norm(t_f64, dtype=torch.float64).item())
+
+
+def _cpu_l2_norm_dict(
+    update: "OrderedDict[str, torch.Tensor]",
+    keys: Optional[Sequence[str]] = None,
+) -> float:
+    """Exact CPU float64 global L2 norm across tensors in ``update`` (shared by clip & DP paths)."""
+    tensors = [update[k] for k in keys] if keys is not None else list(update.values())
+    non_empty = [t for t in tensors if t.numel() > 0]
+    if not non_empty:
+        return 0.0
+    per_norms = [
+        torch.linalg.vector_norm(
+            t.detach() if t.is_floating_point() else t.detach().double(),
+            dtype=torch.float64,
+        )
+        for t in non_empty
+    ]
+    return float(torch.linalg.vector_norm(torch.stack(per_norms), dtype=torch.float64).item())
 
 
 # --------------------------------------------------------------------------------------------------
@@ -368,7 +402,7 @@ class WindowedMomentumAnchor:
         return self._anchor.clone()
 
     def anchor_norm(self) -> float:
-        return float(torch.linalg.vector_norm(self.current_anchor().double()).item()) if self.dim > 0 else 0.0
+        return _safe_l2_norm(self.current_anchor()) if self.dim > 0 else 0.0
 
     def update(self, release_delta: torch.Tensor) -> torch.Tensor:
         """Advance anchor using a released delta (must be DP-released when DP is active)."""
@@ -382,7 +416,7 @@ class WindowedMomentumAnchor:
         beta = self.momentum_beta
         next_a = vec if beta == 0.0 else (beta * self._anchor + (1.0 - beta) * vec)
         if self.max_norm is not None:
-            norm = float(torch.linalg.vector_norm(next_a.double()).item())
+            norm = _safe_l2_norm(next_a)
             if norm > self.max_norm:
                 next_a = next_a * (self.max_norm / (norm + _NORM_EPS))
         self._anchor = next_a.clone()
@@ -457,19 +491,65 @@ def clip_l2_norm(
     is bounded jointly rather than per tensor. An update already within budget passes through
     unchanged (the scale is exactly 1.0).
     """
-    total_norm = torch.sqrt(
-        sum(
-            (t.detach().cpu().double() * t.detach().cpu().double()).sum()
-            if t.device.type == "mps"
-            else (t.double() * t.double()).sum()
-            for t in update.values()
-        )
-    )
-    orig = float(total_norm.item())
+    if not update:
+        return OrderedDict(), 0.0
+
+    keys = list(update.keys())
+    tensors = [update[k] for k in keys]
+    devices = {t.device for t in tensors}
+
+    if len(devices) == 1 and next(iter(devices)).type == "mps":
+        float_tensors = [t.detach().float() for t in tensors]
+        non_empty = [t for t in float_tensors if t.numel() > 0]
+        if not non_empty:
+            orig = 0.0
+        else:
+            per_norms = torch._foreach_norm(non_empty)
+            norm_vec = torch.stack(list(per_norms)).cpu()
+            orig = float(torch.linalg.vector_norm(norm_vec, dtype=torch.float64).item())
+            if not math.isfinite(orig) or orig < _MPS_FTZ_FALLBACK_NORM:
+                cpu_norms = [
+                    torch.linalg.vector_norm(t.detach().cpu().double(), dtype=torch.float64)
+                    for t in tensors
+                    if t.numel() > 0
+                ]
+                orig = float(torch.linalg.vector_norm(torch.stack(cpu_norms), dtype=torch.float64).item())
+        if math.isnan(orig) or math.isinf(orig):
+            raise ValueError("Cannot clip update with non-finite norm (NaN/Inf).")
+        scale = min(1.0, max_norm / (orig + _NORM_EPS))
+        if scale < 1.0:
+            if scale < 1e-35:
+                clipped = OrderedDict(
+                    (k, (t.detach().cpu().double() * scale).to(device=t.device, dtype=torch.float32))
+                    for k, t in zip(keys, tensors)
+                )
+            else:
+                scaled_tensors = torch._foreach_mul(float_tensors, scale)
+                clipped = OrderedDict(zip(keys, scaled_tensors))
+        else:
+            clipped = OrderedDict((k, t.clone()) for k, t in zip(keys, float_tensors))
+        return clipped, orig
+
+    if len(devices) == 1 and next(iter(devices)).type != "mps":
+        orig = _cpu_l2_norm_dict(update, keys)
+    else:
+        non_empty_src = [t for t in tensors if t.numel() > 0]
+        if not non_empty_src:
+            orig = 0.0
+        else:
+            per_norms_cpu = [
+                torch.linalg.vector_norm(t.detach().cpu().double(), dtype=torch.float64)
+                for t in non_empty_src
+            ]
+            orig = float(torch.linalg.vector_norm(torch.stack(per_norms_cpu), dtype=torch.float64).item())
+
     if math.isnan(orig) or math.isinf(orig):
         raise ValueError("Cannot clip update with non-finite norm (NaN/Inf).")
     scale = min(1.0, max_norm / (orig + _NORM_EPS))
-    clipped = OrderedDict((k, v.float() * scale) for k, v in update.items())
+    if scale < 1.0:
+        clipped = OrderedDict((k, v.float() * scale) for k, v in update.items())
+    else:
+        clipped = OrderedDict((k, v.float().clone()) for k, v in update.items())
     return clipped, orig
 
 

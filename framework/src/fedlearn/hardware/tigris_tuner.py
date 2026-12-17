@@ -11,7 +11,9 @@ import time
 from typing import Any, Callable, Dict, Optional, Sequence
 
 from fedlearn.hardware.accelerator import SMALL_HEAD_CPU_THRESHOLD
-from fedlearn.hardware.device_profiler import HardwareProfile, avail_ram_mb, detect_hardware
+from fedlearn.hardware.device_profiler import HardwareProfile, _usable_cores, avail_ram_mb, detect_hardware
+
+HOPPER_MPS_MAX_CLIENTS = 48
 
 _CPU_ONLY_TASKS = frozenset({"frozen_head", "linear_head", "small_head", "tree", "xgboost", "decomfl_head"})
 _GPU_E2E_TASKS = frozenset({"full_finetune", "e2e", "end_to_end", "llm_lora", "causal_lm", "vision_e2e"})
@@ -80,7 +82,9 @@ def probe_concurrency_knee(
     if prof.shm_free_mb is not None:
         shm_budget = max(1, int(prof.shm_free_mb // 128.0))
 
-    cap = min(cores, ram_budget)
+    cap = min(cores, ram_budget) if shm_budget is None else min(cores, ram_budget, shm_budget)
+    if prof.is_gh200 and prof.cuda_mps_active:
+        cap = min(cap, HOPPER_MPS_MAX_CLIENTS)
     if max_workers is not None:
         cap = min(cap, max(1, int(max_workers)))
     cap = max(1, cap)
@@ -120,9 +124,15 @@ def build_gh200_mps_env(
     *,
     active_thread_pct: Optional[int] = None,
     usable_cores: Optional[int] = None,
+    enable_mps: bool = True,
 ) -> Dict[str, str]:
     """Build per-job CUDA MPS, thread, and isolated Inductor/Triton scratch environment vars."""
     worker_count = max(1, int(workers))
+    if enable_mps and worker_count > HOPPER_MPS_MAX_CLIENTS:
+        raise ValueError(
+            f"Hopper CUDA MPS supports at most {HOPPER_MPS_MAX_CLIENTS} concurrent clients per GPU, "
+            f"got {worker_count}"
+        )
     if local_scratch:
         scratch = local_scratch
     elif os.environ.get("SLURM_TMPDIR"):
@@ -132,13 +142,10 @@ def build_gh200_mps_env(
     else:
         scratch = tempfile.gettempdir()
 
-    pct = active_thread_pct if active_thread_pct is not None else max(1, min(100, 100 // worker_count))
-    omp_threads = max(1, (usable_cores or (os.cpu_count() or 1)) // worker_count)
-    return {
+    core_budget = usable_cores if (usable_cores is not None and usable_cores > 0) else _usable_cores()
+    omp_threads = max(1, core_budget // worker_count)
+    env: Dict[str, str] = {
         "TMPDIR": scratch,
-        "CUDA_MPS_PIPE_DIRECTORY": os.path.join(scratch, "nvidia-mps"),
-        "CUDA_MPS_LOG_DIRECTORY": os.path.join(scratch, "nvidia-mps-log"),
-        "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": str(int(pct)),
         "OMP_NUM_THREADS": str(omp_threads),
         "MKL_NUM_THREADS": str(omp_threads),
         "OPENBLAS_NUM_THREADS": str(omp_threads),
@@ -146,6 +153,12 @@ def build_gh200_mps_env(
         "TRITON_CACHE_DIR": os.path.join(scratch, "triton"),
         "TORCHINDUCTOR_COMBO_KERNELS": "0",
     }
+    if enable_mps:
+        pct = active_thread_pct if active_thread_pct is not None else max(1, min(100, 100 // worker_count))
+        env["CUDA_MPS_PIPE_DIRECTORY"] = os.path.join(scratch, "nvidia-mps")
+        env["CUDA_MPS_LOG_DIRECTORY"] = os.path.join(scratch, "nvidia-mps-log")
+        env["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(int(pct))
+    return env
 
 
 def recommend_tigris_job(
@@ -178,7 +191,14 @@ def recommend_tigris_job(
         )
 
     use_mps = num_workers > 1
-    mps_env = build_gh200_mps_env(num_workers, local_scratch=local_scratch)
+    if use_mps and num_workers > HOPPER_MPS_MAX_CLIENTS:
+        raise ValueError(
+            f"Hopper CUDA MPS supports at most {HOPPER_MPS_MAX_CLIENTS} concurrent clients per GPU, "
+            f"got {num_workers}"
+        )
+    mps_env = build_gh200_mps_env(
+        num_workers, local_scratch=local_scratch, enable_mps=use_mps
+    )
     return TigrisJobRecommendation(
         task_kind=task_kind,
         trainable_params=trainable_params,

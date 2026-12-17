@@ -151,9 +151,18 @@ class PrototypeStrategy:
             protos = torch.stack([p for p, _ in entries], dim=0)
             if unit_norm:
                 protos = F.normalize(protos, dim=-1, eps=_EPS)
-            counts = torch.tensor([c for _, c in entries], device=device, dtype=torch.float64)
-            weights = counts / counts.sum()
-            mean = (weights.unsqueeze(-1) * protos.to(torch.float64)).sum(dim=0).to(torch.float32)
+            if device.type == "mps":
+                counts = torch.tensor([c for _, c in entries], device="cpu", dtype=torch.float64)
+                weights = counts / counts.sum()
+                mean = (
+                    (weights.unsqueeze(-1) * protos.detach().cpu().to(torch.float64))
+                    .sum(dim=0)
+                    .to(device=device, dtype=torch.float32)
+                )
+            else:
+                counts = torch.tensor([c for _, c in entries], device=device, dtype=torch.float64)
+                weights = counts / counts.sum()
+                mean = (weights.unsqueeze(-1) * protos.to(torch.float64)).sum(dim=0).to(torch.float32)
             if unit_norm:
                 if mean.norm().item() <= _EPS:
                     mean = torch.zeros_like(mean)

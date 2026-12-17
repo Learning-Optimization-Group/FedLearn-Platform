@@ -1,13 +1,100 @@
+import inspect
 import logging
 import math
 from abc import ABC, abstractmethod
-from typing import Optional, Callable, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Optional, Tuple
 from collections import OrderedDict
 import torch
 
+from fedlearn.hardware.precision import assert_dp_fp32
 from fedlearn.server._update_normalize import normalize_update, normalize_updates
 
 log = logging.getLogger(__name__)
+
+
+def _is_positive_finite_number(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and float(val) > 0.0
+    )
+
+
+def is_strategy_privacy_protected(
+    strategy: Any,
+    *,
+    secure_aggregation: bool = False,
+    has_secure_session_provider: bool = False,
+) -> bool:
+    """Return True when central differential privacy or secure aggregation is active."""
+    if secure_aggregation is True or has_secure_session_provider is True:
+        return True
+    if strategy is None:
+        return False
+    if getattr(strategy, "dp_enabled", False) is True:
+        return True
+    for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier"):
+        if _is_positive_finite_number(getattr(strategy, attr, None)):
+            return True
+    dp_acct = getattr(strategy, "dp_accountant", None)
+    if dp_acct is not None and (
+        _is_positive_finite_number(getattr(dp_acct, "noise_multiplier", None))
+        or _is_positive_finite_number(getattr(dp_acct, "noise_std_sum", None))
+    ):
+        return True
+    dp_cfg = getattr(strategy, "dp_config", None)
+    if dp_cfg is not None and (
+        _is_positive_finite_number(getattr(dp_cfg, "clip_norm", None))
+        and (
+            _is_positive_finite_number(getattr(dp_cfg, "target_epsilon", None))
+            or _is_positive_finite_number(getattr(dp_cfg, "noise_multiplier", None))
+        )
+    ):
+        return True
+    return False
+
+
+@contextmanager
+def _tf32_off_scope() -> Iterator[None]:
+    """Temporarily disable CUDA TF32 / reduced-precision matmul for DP arithmetic."""
+    prev_prec: Optional[str] = None
+    prev_matmul: Optional[bool] = None
+    prev_cudnn: Optional[bool] = None
+    try:
+        if hasattr(torch, "get_float32_matmul_precision") and hasattr(torch, "set_float32_matmul_precision"):
+            prev_prec = torch.get_float32_matmul_precision()
+        cuda_be = getattr(torch.backends, "cuda", None)
+        if cuda_be is not None and hasattr(cuda_be, "matmul") and hasattr(cuda_be.matmul, "allow_tf32"):
+            prev_matmul = bool(cuda_be.matmul.allow_tf32)
+        cudnn_be = getattr(torch.backends, "cudnn", None)
+        if cudnn_be is not None and hasattr(cudnn_be, "allow_tf32"):
+            prev_cudnn = bool(cudnn_be.allow_tf32)
+
+        if prev_prec is not None:
+            torch.set_float32_matmul_precision("highest")
+        if prev_matmul is not None:
+            torch.backends.cuda.matmul.allow_tf32 = False
+        if prev_cudnn is not None:
+            torch.backends.cudnn.allow_tf32 = False
+        yield
+    finally:
+        if prev_prec is not None:
+            try:
+                torch.set_float32_matmul_precision(prev_prec)
+            except Exception:
+                pass
+        if prev_matmul is not None:
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+            except Exception:
+                pass
+        if prev_cudnn is not None:
+            try:
+                torch.backends.cudnn.allow_tf32 = prev_cudnn
+            except Exception:
+                pass
 
 class Strategy(ABC):
     """Abstract base class for learning strategies."""
@@ -125,10 +212,22 @@ class FedAvgAggregator:
         if not sanitized_updates:
             raise ValueError("No valid updates after sanitization.")
 
-        for cid, params, _ in sanitized_updates:
-            for key, tensor in params.items():
-                if not torch.isfinite(tensor).all():
-                    raise ValueError(f"Client {cid} update contains non-finite values (NaN or Inf) in parameter '{key}'.")
+        by_device: dict[torch.device, list[torch.Tensor]] = {}
+        for _cid, params, _ in sanitized_updates:
+            for tensor in params.values():
+                if isinstance(tensor, torch.Tensor):
+                    chk = tensor.to(torch.float32) if tensor.dtype == torch.float64 else tensor
+                    by_device.setdefault(tensor.device, []).append(torch.isfinite(chk).all())
+
+        for flags in by_device.values():
+            if not bool(torch.stack(flags).all().item()):
+                for cid, params, _ in sanitized_updates:
+                    for key, tensor in params.items():
+                        chk = tensor.to(torch.float32) if tensor.dtype == torch.float64 else tensor
+                        if not bool(torch.isfinite(chk).all().item()):
+                            raise ValueError(
+                                f"Client {cid} update contains non-finite values (NaN or Inf) in parameter '{key}'."
+                            )
 
         # FR-18 / fedavg-4: template the aggregate on the UNION of client keys, and total examples
         # PER KEY. Templating on updates[0] alone silently drops any key only later clients carry;
@@ -146,18 +245,43 @@ class FedAvgAggregator:
                     aggregated_params[key] = torch.zeros_like(tensor.to(device), dtype=torch.float32)
                 key_totals[key] = key_totals.get(key, 0) + num_examples
 
-        for client_id, params, num_examples in sanitized_updates:
-            for key in params:
-                if key in aggregated_params:
-                    weight = num_examples / key_totals[key]
-                    torch.add(
-                        aggregated_params[key],
-                        params[key].to(device).float(),
-                        alpha=weight,
-                        out=aggregated_params[key],
-                    )
-            # Aggressively free client memory buffer
-            params.clear()
+        keys = list(aggregated_params.keys())
+        key_set = set(keys)
+        can_foreach = bool(keys) and len(set(key_totals.values())) == 1
+        if can_foreach:
+            ref_shapes = [aggregated_params[k].shape for k in keys]
+            for _cid, params, _num_examples in sanitized_updates:
+                if len(params) != len(keys) or set(params.keys()) != key_set:
+                    can_foreach = False
+                    break
+                if any(params[k].device != device or params[k].shape != ref_shapes[i] for i, k in enumerate(keys)):
+                    can_foreach = False
+                    break
+
+        if can_foreach:
+            agg_list = [aggregated_params[k] for k in keys]
+            total_examples = key_totals[keys[0]]
+            for _client_id, params, num_examples in sanitized_updates:
+                weight = num_examples / total_examples
+                src_list = [
+                    params[k] if params[k].dtype == torch.float32 else params[k].float()
+                    for k in keys
+                ]
+                torch._foreach_add_(agg_list, src_list, alpha=weight)
+                params.clear()
+        else:
+            for _client_id, params, num_examples in sanitized_updates:
+                for key in params:
+                    if key in aggregated_params:
+                        weight = num_examples / key_totals[key]
+                        torch.add(
+                            aggregated_params[key],
+                            params[key].to(device).float(),
+                            alpha=weight,
+                            out=aggregated_params[key],
+                        )
+                # Aggressively free client memory buffer
+                params.clear()
 
 
         return aggregated_params
@@ -177,7 +301,7 @@ class FedLoRA(Strategy):
                  dp_enabled=False, dp_clip_norm=None, dp_noise_multiplier=None, dp_seed=None,
                  dp_target_epsilon=None, dp_delta=None, dp_num_clients=None, dp_rounds=None,
                  dp_adjacency="add_remove", dp_accountant="rdp",
-                 subspace_dim=None, subspace_seed=42):
+                 subspace_dim=None, subspace_seed=42, csprng_noise=None):
         self.initial_parameters = initial_parameters
         self.evaluate_fn = evaluate_fn
         self.min_fit_clients = min_fit_clients
@@ -205,7 +329,7 @@ class FedLoRA(Strategy):
             self, "FedLoRA", initial_parameters, dp_enabled=dp_enabled, dp_clip_norm=dp_clip_norm,
             dp_noise_multiplier=dp_noise_multiplier, dp_seed=dp_seed, dp_target_epsilon=dp_target_epsilon,
             dp_delta=dp_delta, dp_num_clients=dp_num_clients, dp_rounds=dp_rounds, dp_adjacency=dp_adjacency,
-            dp_accountant=dp_accountant)
+            dp_accountant=dp_accountant, csprng_noise=csprng_noise)
 
     def initialize_parameters(self):
         return self.initial_parameters
@@ -230,6 +354,8 @@ class FedLoRA(Strategy):
         self._global = OrderedDict(
             (k, v.detach().clone().to(torch.float32)) for k, v in aggregated.items()
         )
+        if self.dp_enabled:
+            assert_dp_fp32(self._global, name="FedLoRA._global")
         return aggregated
 
     def _aggregate_fit_dp(self, results, server_round=0):
@@ -238,33 +364,44 @@ class FedLoRA(Strategy):
         NOT a frozen lora_A key), then re-attach the frozen A bit-identical (zero noise on A keeps
         the FFA invariant avg(B)@A == avg(B@A) exact)."""
         aggregatable_keys = sorted([k for k in self._client_keys(results) if k not in self._frozen_a])
-        if self.subspace_dim is not None:
-            from fedlearn.privacy.subspace_dp import subspace_dp_aggregate
-            aggregated = subspace_dp_aggregate(
-                results,
-                global_params=self._global,
-                aggregatable_keys=aggregatable_keys,
-                clip_norm=self.dp_clip_norm,
-                noise_multiplier=self.dp_noise_multiplier,
-                subspace_dim=self.subspace_dim,
-                server_round=server_round,
-                subspace_seed=self.subspace_seed,
-                generator=self._dp_generator,
-                adjacency=self.dp_adjacency,
-                public_cohort=self.clients_per_round,
+        with _tf32_off_scope():
+            assert_dp_fp32(
+                OrderedDict((k, self._global[k]) for k in aggregatable_keys if k in self._global),
+                name="FedLoRA._global",
             )
-        else:
-            from fedlearn.privacy.dp_mechanism import dp_aggregate
-            aggregated = dp_aggregate(
-                results,
-                global_params=self._global,
-                aggregatable_keys=aggregatable_keys,
-                clip_norm=self.dp_clip_norm,
-                noise_multiplier=self.dp_noise_multiplier,
-                generator=self._dp_generator,
-                adjacency=self.dp_adjacency,
-                public_cohort=self.clients_per_round,
-            )
+            if self.subspace_dim is not None:
+                from fedlearn.privacy.subspace_dp import subspace_dp_aggregate
+                subspace_kwargs = {}
+                if "csprng_noise" in inspect.signature(subspace_dp_aggregate).parameters:
+                    subspace_kwargs["csprng_noise"] = self.csprng_noise
+                aggregated = subspace_dp_aggregate(
+                    results,
+                    global_params=self._global,
+                    aggregatable_keys=aggregatable_keys,
+                    clip_norm=self.dp_clip_norm,
+                    noise_multiplier=self.dp_noise_multiplier,
+                    subspace_dim=self.subspace_dim,
+                    server_round=server_round,
+                    subspace_seed=self.subspace_seed,
+                    generator=self._dp_generator,
+                    adjacency=self.dp_adjacency,
+                    public_cohort=self.clients_per_round,
+                    **subspace_kwargs,
+                )
+            else:
+                from fedlearn.privacy.dp_mechanism import dp_aggregate
+                aggregated = dp_aggregate(
+                    results,
+                    global_params=self._global,
+                    aggregatable_keys=aggregatable_keys,
+                    clip_norm=self.dp_clip_norm,
+                    noise_multiplier=self.dp_noise_multiplier,
+                    generator=self._dp_generator,
+                    adjacency=self.dp_adjacency,
+                    public_cohort=self.clients_per_round,
+                    csprng_noise=self.csprng_noise,
+                )
+            assert_dp_fp32(aggregated, name="FedLoRA.aggregated")
         # Re-attach the frozen A and preserve the client/initial key order so checkpoints never drift.
         if self.aggregation == "FFA_LORA":
             agg_device = next((t.device for t in aggregated.values() if isinstance(t, torch.Tensor)), None)
@@ -278,6 +415,9 @@ class FedLoRA(Strategy):
             for k, v in aggregated.items():
                 if k not in ordered:
                     ordered[k] = v
+            for k, v in self._frozen_a.items():
+                if k not in ordered:
+                    ordered[k] = v.to(agg_device).clone() if agg_device is not None else v.clone()
             return ordered
         return aggregated
 
@@ -368,7 +508,7 @@ PROX_STABILITY_WARN = 1.0      # past here the step is large enough to be worth 
 
 def _configure_central_dp(strategy, label, initial_parameters, *, dp_enabled, dp_clip_norm, dp_noise_multiplier,
                           dp_seed, dp_target_epsilon, dp_delta, dp_num_clients, dp_rounds,
-                          dp_adjacency="add_remove", dp_accountant="rdp"):
+                          dp_adjacency="add_remove", dp_accountant="rdp", csprng_noise=None):
     """Shared central-DP configuration for FedLoRA and DPFedAvg (FR-13 / SE-11).
 
     Sets the ``dp_*`` attributes the eval card reads, solves or validates the noise multiplier with the
@@ -454,6 +594,9 @@ def _configure_central_dp(strategy, label, initial_parameters, *, dp_enabled, dp
     strategy._global = OrderedDict(
         (k, v.detach().clone().to(torch.float32)) for k, v in initial_parameters.items()
     )
+    if strategy.dp_enabled:
+        assert_dp_fp32(strategy._global, name=f"{label}._global")
+    strategy.csprng_noise = (strategy.dp_seed is None) if csprng_noise is None else bool(csprng_noise)
     # The DP noise generator is ALWAYS a DEDICATED torch.Generator (never the global default),
     # persisted across rounds so advancing it never reuses identical noise. With an explicit
     # dp_seed it is reproducible (tests/audits); in production (dp_seed=None) it is seeded from
@@ -487,7 +630,7 @@ class DPFedAvg(FedAvg):
     def __init__(self, initial_parameters, evaluate_fn=None, min_fit_clients=1, clients_per_round=None,
                  dp_clip_norm=None, dp_noise_multiplier=None, dp_seed=None, dp_target_epsilon=None,
                  dp_delta=None, dp_num_clients=None, dp_rounds=None, dp_adjacency="add_remove",
-                 dp_accountant="rdp", subspace_dim=None, subspace_seed=42):
+                 dp_accountant="rdp", subspace_dim=None, subspace_seed=42, csprng_noise=None):
         super().__init__(initial_parameters, evaluate_fn=evaluate_fn, min_fit_clients=min_fit_clients,
                          clients_per_round=clients_per_round)
         self.subspace_dim = None if subspace_dim is None else int(subspace_dim)
@@ -496,7 +639,7 @@ class DPFedAvg(FedAvg):
             self, "DPFedAvg", initial_parameters, dp_enabled=True, dp_clip_norm=dp_clip_norm,
             dp_noise_multiplier=dp_noise_multiplier, dp_seed=dp_seed, dp_target_epsilon=dp_target_epsilon,
             dp_delta=dp_delta, dp_num_clients=dp_num_clients, dp_rounds=dp_rounds, dp_adjacency=dp_adjacency,
-            dp_accountant=dp_accountant)
+            dp_accountant=dp_accountant, csprng_noise=csprng_noise)
 
     def aggregate_fit(self, server_round, results):
         if not results:
@@ -516,33 +659,44 @@ class DPFedAvg(FedAvg):
             ),
         )
         keys = sorted(FedLoRA._client_keys(results))
-        if self.subspace_dim is not None:
-            from fedlearn.privacy.subspace_dp import subspace_dp_aggregate
-            aggregated = subspace_dp_aggregate(
-                results,
-                global_params=self._global,
-                aggregatable_keys=keys,
-                clip_norm=self.dp_clip_norm,
-                noise_multiplier=self.dp_noise_multiplier,
-                subspace_dim=self.subspace_dim,
-                server_round=server_round,
-                subspace_seed=self.subspace_seed,
-                generator=self._dp_generator,
-                adjacency=self.dp_adjacency,
-                public_cohort=self.clients_per_round,
+        with _tf32_off_scope():
+            assert_dp_fp32(
+                OrderedDict((k, self._global[k]) for k in keys if k in self._global),
+                name="DPFedAvg._global",
             )
-        else:
-            from fedlearn.privacy.dp_mechanism import dp_aggregate
-            aggregated = dp_aggregate(
-                results,
-                global_params=self._global,
-                aggregatable_keys=keys,
-                clip_norm=self.dp_clip_norm,
-                noise_multiplier=self.dp_noise_multiplier,
-                generator=self._dp_generator,
-                adjacency=self.dp_adjacency,
-                public_cohort=self.clients_per_round,
-            )
+            if self.subspace_dim is not None:
+                from fedlearn.privacy.subspace_dp import subspace_dp_aggregate
+                subspace_kwargs = {}
+                if "csprng_noise" in inspect.signature(subspace_dp_aggregate).parameters:
+                    subspace_kwargs["csprng_noise"] = self.csprng_noise
+                aggregated = subspace_dp_aggregate(
+                    results,
+                    global_params=self._global,
+                    aggregatable_keys=keys,
+                    clip_norm=self.dp_clip_norm,
+                    noise_multiplier=self.dp_noise_multiplier,
+                    subspace_dim=self.subspace_dim,
+                    server_round=server_round,
+                    subspace_seed=self.subspace_seed,
+                    generator=self._dp_generator,
+                    adjacency=self.dp_adjacency,
+                    public_cohort=self.clients_per_round,
+                    **subspace_kwargs,
+                )
+            else:
+                from fedlearn.privacy.dp_mechanism import dp_aggregate
+                aggregated = dp_aggregate(
+                    results,
+                    global_params=self._global,
+                    aggregatable_keys=keys,
+                    clip_norm=self.dp_clip_norm,
+                    noise_multiplier=self.dp_noise_multiplier,
+                    generator=self._dp_generator,
+                    adjacency=self.dp_adjacency,
+                    public_cohort=self.clients_per_round,
+                    csprng_noise=self.csprng_noise,
+                )
+            assert_dp_fp32(aggregated, name="DPFedAvg.aggregated")
         for k, v in aggregated.items():
             self._global[k] = v.detach().clone().to(torch.float32)
         return aggregated

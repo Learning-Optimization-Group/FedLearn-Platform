@@ -60,12 +60,14 @@ class ClientSelector(Protocol):
 
 
 from fedlearn.selection.brfl_ts import BRFLThompsonSelector  # noqa: E402
+from fedlearn.selection.fairness import FairnessQuotaSelector  # noqa: E402
 from fedlearn.selection.oort import OortSelector  # noqa: E402
 
 __all__ = [
     "BRFLThompsonSelector",
     "ClientSelector",
     "ClientTelemetry",
+    "FairnessQuotaSelector",
     "OortSelector",
     "RoundOutcome",
 ]

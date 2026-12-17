@@ -230,7 +230,10 @@ def configure_runtime(
     try:
         import torch
 
-        torch.set_num_threads(plan.torch_threads)
+        try:
+            torch.set_num_threads(plan.torch_threads)
+        except RuntimeError:
+            pass
         try:
             torch.set_num_interop_threads(plan.interop_threads)
         except RuntimeError:

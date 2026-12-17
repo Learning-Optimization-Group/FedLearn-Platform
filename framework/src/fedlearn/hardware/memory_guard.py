@@ -89,7 +89,17 @@ def maybe_empty_cache(profile: Optional[HardwareProfile] = None, threshold: floa
                 cleared = True
         elif hasattr(torch, "mps") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             rec = float(torch.mps.recommended_max_memory()) if hasattr(torch.mps, "recommended_max_memory") else 0.0
-            cur = float(torch.mps.current_allocated_memory()) if hasattr(torch.mps, "current_allocated_memory") else 0.0
+            cur_alloc = (
+                float(torch.mps.current_allocated_memory())
+                if hasattr(torch.mps, "current_allocated_memory")
+                else 0.0
+            )
+            drv_alloc = (
+                float(torch.mps.driver_allocated_memory())
+                if hasattr(torch.mps, "driver_allocated_memory")
+                else 0.0
+            )
+            cur = max(cur_alloc, drv_alloc)
             if unified_low or (rec > 0 and (cur / rec) >= threshold):
                 torch.mps.empty_cache()
                 cleared = True

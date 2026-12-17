@@ -12,6 +12,9 @@ from fedlearn.selection import ClientTelemetry, RoundOutcome
 class OortSelector:
     """Selects clients balancing statistical utility, exploration, and Pacer speed control."""
 
+    requires_private_telemetry: bool = True
+    is_uniform_poisson: bool = False
+
     def __init__(
         self,
         exploration_factor: float = 0.2,
@@ -39,6 +42,7 @@ class OortSelector:
         self._rng = np.random.default_rng(seed)
         self._telemetry: dict[str, ClientTelemetry] = {}
         self._last_selected_round: dict[str, int] = {}
+        self._selection_counts: dict[str, int] = {}
         self._round_utilities: list[float] = []
         self._rounds_since_pace = 0
 
@@ -53,8 +57,8 @@ class OortSelector:
     def _score(self, client_id: str, round_num: int, fallback_loss: float) -> float:
         t = self._telemetry[client_id]
         base_u = self._statistical_utility(t, fallback_loss)
-        last_r = max(1, self._last_selected_round[client_id])
-        bonus = self.exploration_factor * math.sqrt(math.log(max(1, round_num)) / last_r)
+        count = max(1, self._selection_counts.get(client_id, 1))
+        bonus = self.exploration_factor * math.sqrt(math.log(max(1, round_num)) / count)
         penalty = 1.0
         if self.target_duration_s is not None and self.target_duration_s > 0.0:
             if t.duration_s > self.target_duration_s:
@@ -123,6 +127,7 @@ class OortSelector:
         round_tag = max(1, int(outcome.round_num))
         for cid in dict.fromkeys((*outcome.selected_ids, *outcome.participated_ids)):
             self._last_selected_round[cid] = round_tag
+            self._selection_counts[cid] = self._selection_counts.get(cid, 0) + 1
 
         if self.target_duration_s is None and tmap:
             self.target_duration_s = float(np.median([t.duration_s for t in tmap.values()]))

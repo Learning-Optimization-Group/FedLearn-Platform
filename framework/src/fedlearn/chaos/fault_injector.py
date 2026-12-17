@@ -4,11 +4,12 @@ from __future__ import annotations
 import copy
 import inspect
 import json
-from collections import Counter
+import threading
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Deque, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -69,13 +70,23 @@ class MetricEvent:
 class StructuredMetricSink:
     """Zero-dependency JSONL collector using OTel semantic attributes."""
 
-    def __init__(self, *, path: Optional[Union[str, Path]] = None) -> None:
+    def __init__(
+        self,
+        *,
+        path: Optional[Union[str, Path]] = None,
+        max_events: int = 10_000,
+    ) -> None:
+        if isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 1:
+            raise ValueError(f"max_events must be an int >= 1, got {max_events!r}")
         self._path = Path(path) if path is not None else None
-        self._events: List[MetricEvent] = []
+        self._max_events = int(max_events)
+        self._events: Deque[MetricEvent] = deque(maxlen=self._max_events)
+        self._lock = threading.RLock()
 
     @property
     def events(self) -> List[MetricEvent]:
-        return list(self._events)
+        with self._lock:
+            return list(self._events)
 
     def emit(
         self,
@@ -87,38 +98,43 @@ class StructuredMetricSink:
     ) -> MetricEvent:
         ts = timestamp_utc or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         event = MetricEvent(ts, name, int(round_num), dict(attributes or {}))
-        self._events.append(event)
-        if self._path is not None:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            with self._path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event.to_dict(), sort_keys=True) + "\n")
+        with self._lock:
+            self._events.append(event)
+            if self._path is not None:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                with self._path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(event.to_dict(), sort_keys=True) + "\n")
         return event
 
     def to_jsonl(self) -> str:
-        if not self._events:
-            return ""
-        return "\n".join(json.dumps(ev.to_dict(), sort_keys=True) for ev in self._events) + "\n"
+        with self._lock:
+            if not self._events:
+                return ""
+            return "\n".join(json.dumps(ev.to_dict(), sort_keys=True) for ev in self._events) + "\n"
 
     def summary(self) -> Dict[str, Any]:
-        by_name = Counter(ev.name for ev in self._events)
+        with self._lock:
+            events = list(self._events)
+        by_name = Counter(ev.name for ev in events)
         by_kind = Counter(
             str(ev.attributes["fl.chaos.kind"])
-            for ev in self._events if "fl.chaos.kind" in ev.attributes
+            for ev in events if "fl.chaos.kind" in ev.attributes
         )
         clients = sorted({
             str(ev.attributes["fl.client_id"])
-            for ev in self._events if "fl.client_id" in ev.attributes
+            for ev in events if "fl.client_id" in ev.attributes
         })
         return {
-            "total_events": len(self._events),
+            "total_events": len(events),
             "by_name": dict(sorted(by_name.items())),
             "by_chaos_kind": dict(sorted(by_kind.items())),
             "affected_clients": clients,
-            "rounds_touched": sorted({ev.round_num for ev in self._events}),
+            "rounds_touched": sorted({ev.round_num for ev in events}),
         }
 
     def clear(self) -> None:
-        self._events.clear()
+        with self._lock:
+            self._events.clear()
 
 
 def _clone_value(val: Any) -> Any:
