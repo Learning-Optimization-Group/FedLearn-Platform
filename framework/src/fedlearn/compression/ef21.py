@@ -59,6 +59,21 @@ class EF21ClientState:
         if self.g is None:
             self.g = _zeros_like_delta(u)
             self.v = _zeros_like_delta(u)
+        elif isinstance(u, torch.Tensor) != isinstance(self.g, torch.Tensor):
+            raise TypeError("update container type changed relative to existing EF21ClientState")
+        elif isinstance(u, torch.Tensor):
+            if tuple(u.shape) != tuple(self.g.shape):
+                raise ValueError(
+                    f"update tensor shape {tuple(u.shape)} does not match EF21 state {tuple(self.g.shape)}"
+                )
+        else:
+            if set(u.keys()) != set(self.g.keys()):
+                raise ValueError("update state dict keys do not match existing EF21ClientState")
+            for k, val in u.items():
+                if tuple(val.shape) != tuple(self.g[k].shape):
+                    raise ValueError(
+                        f"update key {k!r} shape {tuple(val.shape)} != {tuple(self.g[k].shape)}"
+                    )
         eta = self.momentum_eta
         if isinstance(u, torch.Tensor):
             self.v = u if eta == 1.0 else (1.0 - eta) * self.v + eta * u
@@ -116,6 +131,21 @@ class EF21ServerState:
         base = _clone_float(params)
         if self.g is None:
             self.g = _zeros_like_delta(base)
+        elif isinstance(base, torch.Tensor) != isinstance(self.g, torch.Tensor):
+            raise TypeError("params container type changed relative to existing EF21ServerState")
+        elif isinstance(base, torch.Tensor):
+            if tuple(base.shape) != tuple(self.g.shape):
+                raise ValueError(
+                    f"params tensor shape {tuple(base.shape)} != EF21 state {tuple(self.g.shape)}"
+                )
+        else:
+            if set(base.keys()) != set(self.g.keys()):
+                raise ValueError("params state dict keys do not match existing EF21ServerState")
+            for k, val in base.items():
+                if tuple(val.shape) != tuple(self.g[k].shape):
+                    raise ValueError(
+                        f"params key {k!r} shape {tuple(val.shape)} != {tuple(self.g[k].shape)}"
+                    )
 
         items = list(payloads.values()) if isinstance(payloads, Mapping) else list(payloads)
         inv_n = 1.0 / float(self.num_clients)
@@ -126,6 +156,10 @@ class EF21ServerState:
                     c = self.compressor.decompress(p)
                     if not isinstance(c, torch.Tensor):
                         raise TypeError("Expected tensor payload to match tensor params")
+                    if tuple(c.shape) != tuple(base.shape):
+                        raise ValueError(
+                            f"Payload tensor shape {tuple(c.shape)} != server params {tuple(base.shape)}"
+                        )
                     acc = acc + c.detach().float().to(base.device)
                 self.g = self.g + acc * inv_n
             return base - float(lr) * self.g
@@ -138,9 +172,13 @@ class EF21ServerState:
                 c = self.compressor.decompress(p)
                 if not isinstance(c, Mapping):
                     raise TypeError("Expected state-dict payload to match state-dict params")
+                if set(c.keys()) != set(acc_dict.keys()):
+                    raise KeyError("Payload keys do not match server params")
                 for k, val in c.items():
-                    if k not in acc_dict:
-                        raise KeyError(f"Payload key {k!r} not found in server params")
+                    if tuple(val.shape) != tuple(acc_dict[k].shape):
+                        raise ValueError(
+                            f"Payload key {k!r} shape {tuple(val.shape)} != {tuple(acc_dict[k].shape)}"
+                        )
                     acc_dict[k] = acc_dict[k] + val.detach().float().to(self.g[k].device)
             for k, val in acc_dict.items():
                 self.g[k] = self.g[k] + val * inv_n

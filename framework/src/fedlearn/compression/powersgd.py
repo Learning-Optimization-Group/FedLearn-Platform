@@ -99,13 +99,19 @@ class PowerSGDCompressor:
             if mat is not None and min(n, m) > self.min_matrix_dim:
                 r = min(self.rank, n, m)
                 err = self._errors.get(name)
-                mat_fb = (
-                    mat + err.to(mat.device)
-                    if (err is not None and err.shape == (n, m))
-                    else mat
-                )
+                if err is not None and err.shape != (n, m):
+                    raise ValueError(
+                        f"PowerSGD error buffer shape mismatch for {name!r}: "
+                        f"expected {tuple(err.shape)}, got {(n, m)} (call reset() on shape change)"
+                    )
+                mat_fb = mat + err.to(mat.device) if err is not None else mat
                 q = self._q_buffers.get(name)
-                if q is None or q.shape != (m, r) or q.device != mat.device:
+                if q is not None and q.shape != (m, r):
+                    raise ValueError(
+                        f"PowerSGD Q buffer shape mismatch for {name!r}: "
+                        f"expected {tuple(q.shape)}, got {(m, r)} (call reset() on shape change)"
+                    )
+                if q is None or q.device != mat.device:
                     init = torch.randn((m, r), generator=gen, dtype=torch.float32).to(mat.device)
                     q = _safe_qr(init, gen)
 
@@ -135,12 +141,18 @@ class PowerSGDCompressor:
 
     def decompress(self, payload: CompressedPayload) -> TensorOrStateDict:
         """Reconstruct tensor or OrderedDict from (P_hat, Q_plus) and raw buffers."""
+        if payload.codec != "powersgd":
+            raise ValueError(f"Expected codec 'powersgd', got {payload.codec!r}")
         out: OrderedDict[str, torch.Tensor] = OrderedDict()
         for idx, (name, is_lowrank) in enumerate(payload.metadata["specs"]):
             shape = payload.shapes[name]
             if is_lowrank:
                 p_hat = payload.tensors[f"p_{idx}"].to(torch.float32)
                 q_plus = payload.tensors[f"q_{idx}"].to(torch.float32)
+                if p_hat.ndim != 2 or q_plus.ndim != 2 or p_hat.shape[1] != q_plus.shape[1]:
+                    raise ValueError(
+                        f"Invalid PowerSGD factors for {name!r}: {p_hat.shape} and {q_plus.shape}"
+                    )
                 out[name] = (p_hat @ q_plus.T).reshape(shape)
             else:
                 out[name] = payload.tensors[f"raw_{idx}"].to(torch.float32).reshape(shape)

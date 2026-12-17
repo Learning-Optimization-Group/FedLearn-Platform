@@ -17,6 +17,7 @@ from fedlearn.compression.topk_qsgd import (
     _unflatten_delta,
 )
 from fedlearn.privacy.dp_accountant import DEFAULT_ORDERS, compute_rdp
+from fedlearn.privacy.dp_mechanism import ADJACENCY_SENSITIVITY_FACTOR
 
 _VALID_MODES = ("public_randk_dp", "norm_ec", "postprocess_dp")
 
@@ -108,10 +109,21 @@ class DPCompressedClient:
         orders: Sequence[float] = DEFAULT_ORDERS,
     ) -> List[float]:
         """Compute RDP curve via fedlearn.privacy.dp_accountant.compute_rdp."""
-        if adjacency not in ("add_remove", "replace_one"):
-            raise ValueError(f"adjacency must be 'add_remove' or 'replace_one', got {adjacency!r}")
-        adj_factor = 2.0 if adjacency == "replace_one" else 1.0
-        return compute_rdp(sample_rate, self.noise_multiplier / adj_factor, steps, orders=orders)
+        if adjacency not in ADJACENCY_SENSITIVITY_FACTOR:
+            raise ValueError(
+                f"adjacency must be one of {sorted(ADJACENCY_SENSITIVITY_FACTOR)}, got {adjacency!r}"
+            )
+        if steps < 1:
+            raise ValueError(f"steps must be >= 1, got {steps!r}")
+        order_list = [float(o) for o in orders]
+        if not order_list or any(o <= 1.0 or not math.isfinite(o) for o in order_list):
+            raise ValueError("orders must be non-empty with finite alpha > 1")
+        if self.noise_multiplier <= 0.0:
+            return [math.inf] * len(order_list)
+        adj_factor = ADJACENCY_SENSITIVITY_FACTOR[adjacency]
+        return compute_rdp(
+            sample_rate, self.noise_multiplier / adj_factor, steps, orders=order_list
+        )
 
     def compress(
         self,

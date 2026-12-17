@@ -153,6 +153,8 @@ class TopKCompressor:
         )
 
     def decompress(self, payload: CompressedPayload) -> TensorOrStateDict:
+        if payload.codec != "topk":
+            raise ValueError(f"Expected codec 'topk', got {payload.codec!r}")
         vals = payload.tensors["values"].to(torch.float32)
         idx = payload.tensors["indices"].to(torch.int64)
         out = torch.zeros(int(payload.metadata["d"]), dtype=torch.float32, device=vals.device)
@@ -202,6 +204,8 @@ class RandKCompressor:
         )
 
     def decompress(self, payload: CompressedPayload) -> TensorOrStateDict:
+        if payload.codec != "randk":
+            raise ValueError(f"Expected codec 'randk', got {payload.codec!r}")
         meta = payload.metadata
         d, k = int(meta["d"]), int(meta["k"])
         vals = payload.tensors["values"].to(torch.float32)
@@ -229,19 +233,23 @@ class QSGDCompressor:
     ) -> CompressedPayload:
         flat, shapes, single = _flatten_delta(delta)
         d = flat.numel()
-        norm = torch.linalg.vector_norm(flat) if d > 0 else torch.tensor(0.0, device=flat.device)
+        norm = (
+            torch.linalg.vector_norm(flat.double())
+            if d > 0
+            else torch.tensor(0.0, dtype=torch.float64, device=flat.device)
+        )
         if d == 0 or float(norm.item()) == 0.0:
             levels = torch.zeros(d, dtype=torch.uint8, device=flat.device)
             signs = _pack_bits(torch.ones(d, dtype=torch.bool, device=flat.device))
             norm_t = torch.zeros(1, dtype=torch.float32, device=flat.device)
         else:
             gen = _make_generator(seed)
-            scaled = (float(self.num_levels) / norm) * flat.abs()
+            scaled = (float(self.num_levels) / norm) * flat.double().abs()
             lower = torch.floor(scaled)
             prob = scaled - lower
-            rand = torch.rand(d, generator=gen, dtype=torch.float32).to(flat.device)
+            rand = torch.rand(d, generator=gen, dtype=torch.float64).to(flat.device)
             levels = (
-                (lower + (rand < prob).to(torch.float32))
+                (lower + (rand < prob).to(torch.float64))
                 .clamp(0, self.num_levels)
                 .to(torch.uint8)
             )
@@ -255,6 +263,8 @@ class QSGDCompressor:
         )
 
     def decompress(self, payload: CompressedPayload) -> TensorOrStateDict:
+        if payload.codec != "qsgd":
+            raise ValueError(f"Expected codec 'qsgd', got {payload.codec!r}")
         meta = payload.metadata
         d = int(meta["d"])
         levels = payload.tensors["levels"].to(torch.float32)
@@ -277,7 +287,7 @@ class Sign1BitCompressor:
         flat, shapes, single = _flatten_delta(delta)
         d = flat.numel()
         scale = (
-            flat.abs().mean().reshape(1).to(torch.float32)
+            flat.double().abs().mean().reshape(1).to(torch.float32)
             if d > 0
             else torch.zeros(1, dtype=torch.float32, device=flat.device)
         )
@@ -289,6 +299,8 @@ class Sign1BitCompressor:
         )
 
     def decompress(self, payload: CompressedPayload) -> TensorOrStateDict:
+        if payload.codec != "sign1bit":
+            raise ValueError(f"Expected codec 'sign1bit', got {payload.codec!r}")
         meta = payload.metadata
         d = int(meta["d"])
         signs = torch.where(_unpack_bits(payload.tensors["packed_signs"], d), 1.0, -1.0)
