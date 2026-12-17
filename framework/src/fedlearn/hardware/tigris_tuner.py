@@ -83,7 +83,9 @@ def probe_concurrency_knee(
         shm_budget = max(1, int(prof.shm_free_mb // 128.0))
 
     cap = min(cores, ram_budget) if shm_budget is None else min(cores, ram_budget, shm_budget)
-    if prof.is_gh200 and prof.cuda_mps_active:
+    # GPU jobs on GH200 run under CUDA MPS, which allows at most 48 clients per GPU, so cap the
+    # recommendation even when the MPS daemon is not running yet at probe time.
+    if prof.is_gh200:
         cap = min(cap, HOPPER_MPS_MAX_CLIENTS)
     if max_workers is not None:
         cap = min(cap, max(1, int(max_workers)))
