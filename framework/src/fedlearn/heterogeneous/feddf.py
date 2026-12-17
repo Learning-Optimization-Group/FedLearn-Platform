@@ -128,12 +128,15 @@ class FedDFStrategy:
             for s in self._students:
                 s.train()
             if self.mode == "logit":
-                opts = [torch.optim.Adam(s.parameters(), lr=self.lr) for s in self._students]
+                opts = [
+                    torch.optim.Adam([p for p in s.parameters() if p.requires_grad], lr=self.lr)
+                    for s in self._students
+                ]
                 for _ in range(self.distill_steps):
                     x = self._next_batch(it_state)
                     with torch.no_grad():
                         logits = [
-                            t(_move_inputs(x, _model_device(t))).detach().cpu()
+                            t(_move_inputs(x, _model_device(t))).detach().float().cpu()
                             for t in teachers
                         ]
                         mean_logits = torch.stack(logits, dim=0).mean(dim=0)
@@ -142,7 +145,11 @@ class FedDFStrategy:
                         s_dev = _model_device(s)
                         opt.zero_grad()
                         s_lp = F.log_softmax(s(_move_inputs(x, s_dev)) / self.temperature, dim=-1)
-                        kl = F.kl_div(s_lp, t_probs.to(s_dev), reduction="batchmean")
+                        kl = F.kl_div(
+                            s_lp,
+                            t_probs.to(device=s_dev, dtype=s_lp.dtype),
+                            reduction="batchmean",
+                        )
                         (kl * (self.temperature ** 2)).backward()
                         opt.step()
             else:
@@ -172,14 +179,13 @@ class FedDFStrategy:
                                 for tf in t_feats
                             ]
                             projs.append(w_list)
-                            opts.append(
-                                torch.optim.Adam(list(s.parameters()) + w_list, lr=self.lr)
-                            )
+                            s_params = [p for p in s.parameters() if p.requires_grad]
+                            opts.append(torch.optim.Adam(s_params + w_list, lr=self.lr))
                         opts[idx].zero_grad()
                         loss = sum(
                             F.mse_loss(
                                 h_s @ torch.linalg.matrix_exp(w - w.T)[:d_s, : int(tf.shape[-1])],
-                                tf.to(s_dev),
+                                tf.to(device=s_dev, dtype=h_s.dtype),
                             )
                             for tf, w in zip(t_feats, projs[idx])
                         ) / float(len(t_feats))
