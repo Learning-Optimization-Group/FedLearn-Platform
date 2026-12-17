@@ -123,6 +123,7 @@ mkdir -p \
   /var/lib/fedlearn/checkpoints \
   /var/lib/fedlearn/bundles \
   /var/lib/fedlearn/tmp \
-  /var/lib/fedlearn/datasets
+  /var/lib/fedlearn/datasets \
+  /var/lib/fedlearn/data_splits
 
 exec java -jar /app/app.jar "$@"

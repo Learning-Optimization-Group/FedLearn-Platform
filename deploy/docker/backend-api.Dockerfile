@@ -83,9 +83,9 @@ RUN /opt/venv/bin/pip install --no-cache-dir --no-deps /app/framework
 
 COPY fl-runtime/ /app/fl-runtime/
 COPY scripts/stage_model_bundle.py scripts/export_model.py /app/scripts/
-COPY --chmod=755 deploy/docker/backend-entrypoint.sh /app/backend-entrypoint.sh
+COPY deploy/docker/backend-entrypoint.sh /app/backend-entrypoint.sh
 
-RUN chmod +x /app/fl-runtime/*.sh \
+RUN chmod +x /app/backend-entrypoint.sh /app/fl-runtime/*.sh \
     && mkdir -p \
         /var/lib/fedlearn/models \
         /var/lib/fedlearn/blob-cache \
@@ -94,11 +94,13 @@ RUN chmod +x /app/fl-runtime/*.sh \
         /var/lib/fedlearn/bundles \
         /var/lib/fedlearn/tmp \
         /var/lib/fedlearn/datasets \
+        /var/lib/fedlearn/data_splits \
         /app/data \
     && ln -s /var/lib/fedlearn/models /app/models \
     && ln -s /var/lib/fedlearn/artifact-store /app/artifact-store \
     && ln -s /var/lib/fedlearn/checkpoints /app/data/checkpoints \
     && ln -s /var/lib/fedlearn/datasets /app/fl-runtime/data \
+    && ln -s /var/lib/fedlearn/data_splits /app/fl-runtime/data_splits \
     && chown -R ${APP_UID}:${APP_GID} /var/lib/fedlearn /app/data
 
 ENV PATH="/opt/venv/bin:${PATH}" \
