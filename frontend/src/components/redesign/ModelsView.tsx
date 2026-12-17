@@ -54,16 +54,23 @@ export function ModelsView() {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const res = await api.fetchProjects();
-        setProjects(Array.isArray(res.data) ? res.data : []);
+        if (!cancelled) {
+          setProjects(Array.isArray(res.data) ? res.data : []);
+          setError('');
+        }
       } catch {
-        setError('Failed to load models.');
+        if (!cancelled) setError('Failed to load models.');
       } finally {
-        setIsLoading(false);
+        if (!cancelled) setIsLoading(false);
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const summaries = useMemo(() => summarize(projects), [projects]);
@@ -93,7 +100,7 @@ export function ModelsView() {
                 </Card>
               ))}
             </div>
-          ) : summaries.length === 0 ? (
+          ) : !error && summaries.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center gap-4 pt-16 md:pt-24">
               <div className="grid h-12 w-12 place-items-center rounded-pill bg-surface-2 text-fg-muted">
                 <Boxes className="h-6 w-6" strokeWidth={1.5} />
@@ -105,7 +112,7 @@ export function ModelsView() {
                 </p>
               </div>
             </div>
-          ) : (
+          ) : summaries.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {summaries.map((m) => (
                 <Card key={`${m.modelType}-${m.modelName}`} padding="lg" className="flex flex-col gap-4">
@@ -144,7 +151,7 @@ export function ModelsView() {
                 </Card>
               ))}
             </div>
-          )}
+          ) : null}
         </div>
       </div>
     </div>
