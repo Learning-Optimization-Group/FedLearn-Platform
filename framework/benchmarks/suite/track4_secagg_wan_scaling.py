@@ -197,10 +197,18 @@ def _simulate_wan_straggler_trace(*, mode: str, seed: int, fedbuff_probe: Any) -
     sync_eval = evaluate_classifier(_model_fn, sync_params, test_x_t, test_y_t)
 
     # --- 2. Asynchronous FedBuff (K_buf=4, staleness discount (1 + tau)^-0.5) ---
-    fedbuff_obj = try_instantiate_strategy(fedbuff_probe.obj, clone_state(init_params), buffer_size=buffer_size)
-    async_src = "real_module" if fedbuff_obj is not None else "deterministic_fallback"
+    fedbuff_obj = try_instantiate_strategy(
+        fedbuff_probe.obj,
+        clone_state(init_params),
+        buffer_size=buffer_size,
+        staleness_alpha=0.5,
+        server_learning_rate=1.0,
+    )
+    use_real_fedbuff = fedbuff_obj is not None and hasattr(fedbuff_obj, "buffer_update")
+    async_src = "real_module" if use_real_fedbuff else "deterministic_fallback"
     async_params = clone_state(init_params)
-    version = 0
+    version = int(getattr(fedbuff_obj, "current_round", 1)) if use_real_fedbuff else 0
+    server_steps = 0
     async_updates = 0
     staleness_vals: List[int] = []
 
@@ -230,19 +238,29 @@ def _simulate_wan_straggler_trace(*, mode: str, seed: int, fedbuff_probe: Any) -
         nn.functional.cross_entropy(m(xb), yb).backward()
         opt.step()
         st = clone_state(m.state_dict())
-        delta = OrderedDict((k, st[k] - snap[k]) for k in keys)
-        tau = version - start_ver
+        tau = max(0, version - start_ver)
         staleness_vals.append(tau)
-        buf.append((delta, tau))
         async_updates += 1
 
-        if len(buf) >= buffer_size:
-            weights_b = [1.0 / math.sqrt(1.0 + t) for _, t in buf]
-            w_sum = sum(weights_b)
-            for k in keys:
-                async_params[k] = async_params[k] + sum((wb / w_sum) * d[k] for (d, _), wb in zip(buf, weights_b))
-            version += 1
-            buf.clear()
+        if use_real_fedbuff:
+            maybe_agg = fedbuff_obj.buffer_update(
+                f"client_{cid}", st, int(xb.shape[0]), trained_on_round=start_ver
+            )
+            if maybe_agg is not None:
+                async_params = clone_state(maybe_agg)
+                version = int(getattr(fedbuff_obj, "current_round", version + 1))
+                server_steps += 1
+        else:
+            delta = OrderedDict((k, st[k] - snap[k]) for k in keys)
+            buf.append((delta, tau))
+            if len(buf) >= buffer_size:
+                weights_b = [1.0 / math.sqrt(1.0 + t) for _, t in buf]
+                w_sum = sum(weights_b)
+                for k in keys:
+                    async_params[k] = async_params[k] + sum((wb / w_sum) * d[k] for (d, _), wb in zip(buf, weights_b))
+                version += 1
+                server_steps += 1
+                buf.clear()
 
         # Re-dispatch next client into available slot.
         next_cid = next_rr % num_clients
@@ -274,7 +292,7 @@ def _simulate_wan_straggler_trace(*, mode: str, seed: int, fedbuff_probe: Any) -
             "metrics": {
                 **async_eval,
                 "simulated_wall_s": round(async_wall, 3),
-                "server_steps": version,
+                "server_steps": server_steps,
                 "client_updates_processed": async_updates,
                 "updates_per_sec": round(async_updates / max(1e-6, async_wall), 3),
                 "mean_staleness": mean_stale,
