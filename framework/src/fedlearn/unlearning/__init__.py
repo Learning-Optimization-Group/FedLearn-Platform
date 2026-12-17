@@ -6,14 +6,16 @@ from .erasure_audit import (
     ProbeOutputs,
     compute_mia_advantage,
     compute_roc_auc,
+    compute_tpr_at_fpr,
 )
 from .idft import IDFTConfig, IDFTResult, IDFTUnlearner
-from .sifu import SIFUConfig, SIFUResult, SIFUUnlearner, calibrate_gaussian_sigma
+from .sifu import SIFUConfig, SIFUResult, SIFUUnlearner, UnlearningLedger, calibrate_gaussian_sigma
 
 __all__ = [
     "SIFUConfig",
     "SIFUResult",
     "SIFUUnlearner",
+    "UnlearningLedger",
     "calibrate_gaussian_sigma",
     "IDFTConfig",
     "IDFTResult",
@@ -24,4 +26,5 @@ __all__ = [
     "ErasureAuditor",
     "compute_roc_auc",
     "compute_mia_advantage",
+    "compute_tpr_at_fpr",
 ]

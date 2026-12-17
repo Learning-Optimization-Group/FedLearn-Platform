@@ -169,6 +169,7 @@ class DeComFL(Strategy):
         self.byzantine_fraction = float(byzantine_fraction)
         self.scalar_clip_norm = None if scalar_clip_norm is None else float(scalar_clip_norm)
         self.dp_config = dp_config
+        self.dp_enabled = dp_config is not None
         self._dp_rng = np.random.default_rng(int(dp_noise_seed)) if dp_noise_seed is not None else None
         self.zkp_bound = None if zkp_bound is None else int(zkp_bound)
         self.zkp_scale = int(zkp_scale)

@@ -20,7 +20,7 @@ from fedlearn.communication.generated import fedlearn_pb2_grpc
 SERVER_PROTOCOL_VERSION = 2
 
 # Import the business logic layer and helpers
-from .coordinator import FLCoordinator, MalformedDeComFLSubmission
+from .coordinator import FLCoordinator, MalformedDeComFLSubmission, is_strategy_privacy_protected
 from fedlearn.communication.serializer import (
     CHUNK_SIZE,
     chunks_to_parameters,
@@ -114,14 +114,7 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
             except Exception:
                 pass
         strat = getattr(self.coordinator, "strategy", None)
-        if strat is not None:
-            if getattr(strat, "dp_enabled", False) is True:
-                return True
-            for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier"):
-                val = getattr(strat, attr, None)
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0.0:
-                    return True
-        return False
+        return is_strategy_privacy_protected(strat)
 
     def _enforce_client_identity(self, client_id, context):
         """SE-15: pin one connection-token partition to one wire client_id. No-op when identity
@@ -209,8 +202,11 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
 
         except _Refusal as refusal:
             context.abort(refusal.code, refusal.details)
-        except Exception as e:
-            logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
+        except Exception:
+            if self._is_private_run():
+                logging.error("RPC failed for GetGlobalModel", exc_info=True)
+            else:
+                logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
             context.abort(grpc.StatusCode.INTERNAL, "An internal server error occurred.")
 
     def GetGlobalModelStream(self, request: fedlearn_pb2.GetGlobalModelRequest, context):
@@ -226,7 +222,10 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
             if params is None:
                 raise _Refusal(grpc.StatusCode.UNAVAILABLE, "Server not initialized")
 
-            logging.info(f"[Server] Streaming global model to {request.client_id} for round {current_round}")
+            if self._is_private_run():
+                logging.info(f"[Server] Streaming global model for round {current_round}")
+            else:
+                logging.info(f"[Server] Streaming global model to {request.client_id} for round {current_round}")
 
             chunks = list(parameters_to_chunks(params, num_examples=0, chunk_size=CHUNK_SIZE))
             num_chunks = len(chunks)
@@ -259,8 +258,11 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
 
         except _Refusal as refusal:
             context.abort(refusal.code, refusal.details)
-        except Exception as e:
-            logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
+        except Exception:
+            if self._is_private_run():
+                logging.error("RPC failed for GetGlobalModelStream", exc_info=True)
+            else:
+                logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
             context.abort(grpc.StatusCode.INTERNAL, "An internal server error occurred.")
 
     def SubmitModelUpdate(self, request: fedlearn_pb2.SubmitModelUpdateRequest, context):
@@ -313,10 +315,16 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
         except ValueError as e:
             # A malformed / non-finite payload is rejected by the serializer — a client error, so it
             # surfaces as INVALID_ARGUMENT (not the generic INTERNAL that hides the client's fault).
-            logging.info(f"[Server] Rejecting invalid model update from {client_id}: {e}")
+            if self._is_private_run():
+                logging.info(f"[Server] Rejecting invalid model update: {e}")
+            else:
+                logging.info(f"[Server] Rejecting invalid model update from {client_id}: {e}")
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid model update: {e}")
-        except Exception as e:
-            logging.error(f"RPC failed for client {client_id}", exc_info=True)
+        except Exception:
+            if self._is_private_run():
+                logging.error("RPC failed for SubmitModelUpdate", exc_info=True)
+            else:
+                logging.error(f"RPC failed for client {client_id}", exc_info=True)
             context.abort(grpc.StatusCode.INTERNAL, "An internal server error occurred.")
 
     def SubmitModelUpdateStream(self, request_iterator, context):
@@ -591,8 +599,11 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                 message=message
             )
 
-        except Exception as e:
-            logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
+        except Exception:
+            if self._is_private_run():
+                logging.error("RPC failed for Heartbeat", exc_info=True)
+            else:
+                logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
             return fedlearn_pb2.HeartbeatResponse(
                 acknowledged=False,
                 should_stop=False,
@@ -623,7 +634,10 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
             if self.coordinator.run_is_over():
                 return fedlearn_pb2.GetDeComFLConfigResponse(current_round=-1)
 
-            logging.info(f"[Server] DeComFL config request from {client_id} for round {current_round}")
+            if self._is_private_run():
+                logging.info(f"[Server] DeComFL config request for round {current_round}")
+            else:
+                logging.info(f"[Server] DeComFL config request from {client_id} for round {current_round}")
 
             # Get the seeds for this round — generated ONCE and shared by every client
             # (audit #28: previously regenerated + list-appended per client RPC, which gave each
@@ -671,8 +685,11 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                 golden_vector_sha256="",
             )
 
-        except Exception as e:
-            logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
+        except Exception:
+            if self._is_private_run():
+                logging.error("RPC failed for GetDeComFLConfig", exc_info=True)
+            else:
+                logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
             context.set_code(grpc.StatusCode.INTERNAL)
             context.set_details("An internal server error occurred.")
             return fedlearn_pb2.GetDeComFLConfigResponse()
@@ -815,16 +832,19 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                     "this server runs secure aggregation; plaintext gradient scalars are refused. "
                     "Send masked_gradients (the round config advertises secure_aggregation=1)."
                 )
-                logging.warning("[Server] Refusing plaintext submission from %s: %s",
-                                client_id, msg)
+                logging.warning("[Server] Refusing plaintext submission: %s", msg)
                 context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
                 context.set_details(msg)
                 return fedlearn_pb2.SubmitGradientScalarsResponse(received=False)
 
-            logging.info(
-                "[Server] Receiving PLAINTEXT gradient scalars from %s for round %s",
-                client_id, trained_on_round,
-            )
+            private_run = self._is_private_run()
+            if private_run:
+                logging.info("[Server] Receiving gradient scalars for round %s", trained_on_round)
+            else:
+                logging.info(
+                    "[Server] Receiving PLAINTEXT gradient scalars from %s for round %s",
+                    client_id, trained_on_round,
+                )
 
             # Convert proto gradients to nested list format
             gradient_scalars = self._proto_to_gradients(request.gradients)
@@ -838,7 +858,6 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                   f"{len(gradient_scalars[0]) if gradient_scalars else 0} perturbations per step "
                   f"(echoed seed steps: {echoed_steps})")
 
-            private_run = self._is_private_run()
             metrics_raw = None if private_run else getattr(request, "client_metrics", None)
             client_metrics = dict(metrics_raw) if metrics_raw else None
             self.coordinator.submit_decomfl_update(
@@ -857,13 +876,19 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
         except MalformedDeComFLSubmission as e:
             # FR-5: a wrong-shaped grid is the client's fault, not a server error — surface it as
             # INVALID_ARGUMENT so the client can correct the payload, rather than an opaque INTERNAL.
-            logging.info(f"[Server] Rejecting malformed DeComFL submit from {request.client_id}: {e}")
+            if self._is_private_run():
+                logging.info(f"[Server] Rejecting malformed DeComFL submit: {e}")
+            else:
+                logging.info(f"[Server] Rejecting malformed DeComFL submit from {request.client_id}: {e}")
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return fedlearn_pb2.SubmitGradientScalarsResponse(received=False)
 
-        except Exception as e:
-            logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
+        except Exception:
+            if self._is_private_run():
+                logging.error("RPC failed for SubmitGradientScalars", exc_info=True)
+            else:
+                logging.error(f"RPC failed for client {request.client_id}", exc_info=True)
             context.set_code(grpc.StatusCode.INTERNAL)
             context.set_details("An internal server error occurred.")
             return fedlearn_pb2.SubmitGradientScalarsResponse(received=False)
@@ -1117,13 +1142,17 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                 "compute_ms": request.compute_ms,
                 "timing_metrics": timing_metrics,
             })
-            logging.info(
-                f"[Server] Metrics from {request.client_id} round {request.round}: "
-                f"loss={request.loss:.4f} acc={request.accuracy:.4f} ({request.compute_ms}ms)"
-            )
+            if not self._is_private_run():
+                logging.info(
+                    f"[Server] Metrics from {request.client_id} round {request.round}: "
+                    f"loss={request.loss:.4f} acc={request.accuracy:.4f} ({request.compute_ms}ms)"
+                )
             return fedlearn_pb2.ReportClientMetricsResponse(acknowledged=True)
         except Exception:
-            logging.error(f"ReportClientMetrics failed for client {request.client_id}", exc_info=True)
+            if self._is_private_run():
+                logging.error("ReportClientMetrics failed", exc_info=True)
+            else:
+                logging.error(f"ReportClientMetrics failed for client {request.client_id}", exc_info=True)
             return fedlearn_pb2.ReportClientMetricsResponse(acknowledged=False)
 
     # Helper methods for proto conversion

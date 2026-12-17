@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -24,6 +25,8 @@ import numpy as np
 from fedlearn.communication.safetensors_codec import load_safetensors, save_safetensors
 
 ENV_VAR = "FEDLEARN_RECORD_CLIENT_UPDATES"
+TRANSCRIPT_ENV_VAR = "FEDLEARN_RECORD_ROUND_TRANSCRIPT"
+GENESIS_TRANSCRIPT_SHA256 = "0" * 64
 
 
 def _to_numpy_f32(value: Any) -> np.ndarray:
@@ -39,6 +42,20 @@ def _to_numpy_dict(parameters: Dict[str, Any]) -> Dict[str, np.ndarray]:
     if not isinstance(parameters, dict) or not parameters:
         raise ValueError("parameters must be a non-empty mapping of parameter names to arrays/tensors")
     return {str(key): _to_numpy_f32(val) for key, val in parameters.items()}
+
+
+def _serialize_state_dict(parameters: Dict[str, Any]) -> tuple[Dict[str, np.ndarray], bytes, str]:
+    """Serialize a parameter mapping canonically in sorted key order and return (tensors, payload, sha256)."""
+    tensors = _to_numpy_dict(parameters)
+    ordered = sorted(tensors.items(), key=lambda item: item[0])
+    payload = save_safetensors(ordered)
+    return {k: v for k, v in ordered}, payload, hashlib.sha256(payload).hexdigest()
+
+
+def hash_state_dict(parameters: Dict[str, Any]) -> str:
+    """Return the canonical safetensors SHA-256 digest of a parameter dictionary without importing torch."""
+    _, _, sha = _serialize_state_dict(parameters)
+    return sha
 
 
 def _l2_norm_dict(tensors: Dict[str, np.ndarray]) -> float:
@@ -104,18 +121,66 @@ class CheckpointHandle:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
-class ClientUpdateRecorder:
-    """Appends accepted client updates to JSONL and maintains indexed digests and rollback handles."""
+@dataclass(frozen=True)
+class RoundTranscriptEntry:
+    """Tamper-evident, identity-free per-round commitment transcript entry."""
 
-    def __init__(self, path: os.PathLike | str):
+    round_number: int
+    global_before_sha256: Optional[str]
+    global_after_sha256: str
+    delta_sha256: Optional[str] = None
+    participant_count: Optional[int] = None
+    commitment_only: bool = False
+    privacy_protected: bool = False
+    prev_transcript_sha256: str = GENESIS_TRANSCRIPT_SHA256
+    transcript_sha256: str = ""
+
+
+def _transcript_canonical_bytes(
+    *,
+    round_number: int,
+    global_before_sha256: Optional[str],
+    global_after_sha256: str,
+    delta_sha256: Optional[str],
+    participant_count: Optional[int],
+    commitment_only: bool,
+    privacy_protected: bool,
+    prev_transcript_sha256: str,
+) -> bytes:
+    payload: Dict[str, Any] = {
+        "kind": "round_transcript",
+        "round_number": int(round_number),
+        "global_before_sha256": global_before_sha256,
+        "global_after_sha256": str(global_after_sha256),
+        "delta_sha256": delta_sha256,
+        "commitment_only": bool(commitment_only),
+        "privacy_protected": bool(privacy_protected),
+        "prev_transcript_sha256": str(prev_transcript_sha256),
+    }
+    if not privacy_protected and participant_count is not None:
+        payload["participant_count"] = int(participant_count)
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+class ClientUpdateRecorder:
+    """Appends accepted client updates to JSONL and maintains indexed digests, transcripts, and rollback handles."""
+
+    def __init__(self, path: os.PathLike | str, *, commitment_only: bool = False):
         self.path = Path(path)
         self.index_path = self.path.with_name(self.path.name + ".unlearning_index.jsonl")
+        self.commitment_only = bool(commitment_only)
         self._digests: list[ClientUpdateDigest] = []
         self._by_client: dict[str, list[ClientUpdateDigest]] = {}
         self._by_round: dict[int, list[ClientUpdateDigest]] = {}
         self._by_key: dict[tuple[int, str], ClientUpdateDigest] = {}
         self._round_deltas: dict[int, RoundDeltaRecord] = {}
         self._checkpoints: dict[int, CheckpointHandle] = {}
+        self._transcripts: list[RoundTranscriptEntry] = []
+        self._transcript_by_round: dict[int, RoundTranscriptEntry] = {}
+
+    def _require_full_recorder(self, operation: str) -> None:
+        if self.commitment_only:
+            raise ValueError(f"{operation} is forbidden when commitment_only=True")
 
     def _index_digest(self, digest: ClientUpdateDigest) -> None:
         self._digests.append(digest)
@@ -136,6 +201,7 @@ class ClientUpdateRecorder:
         num_examples: int,
         timings: Optional[dict] = None,
     ) -> None:
+        self._require_full_recorder("record_decomfl")
         line = {
             "round": round_number,
             "client_id": client_id,
@@ -173,16 +239,21 @@ class ClientUpdateRecorder:
         *,
         sensitivity: Optional[float] = None,
     ) -> ClientUpdateDigest:
-        tensors = _to_numpy_dict(parameters)
-        payload = save_safetensors(list(tensors.items()))
-        sha = hashlib.sha256(payload).hexdigest()
+        self._require_full_recorder("record_model")
+        sens_val: Optional[float] = None
+        if sensitivity is not None:
+            sens_val = float(sensitivity)
+            if not math.isfinite(sens_val) or sens_val < 0.0:
+                raise ValueError("sensitivity must be finite and non-negative")
+
+        tensors, payload, sha = _serialize_state_dict(parameters)
         directory = self.path.with_name(self.path.name + ".states")
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / (sha + ".safetensors")
         _atomic_write_bytes(target, payload)
         rel_path = str(target.relative_to(self.path.parent))
 
-        line = {
+        line: Dict[str, Any] = {
             "round": round_number,
             "client_id": client_id,
             "num_examples": num_examples,
@@ -193,6 +264,8 @@ class ClientUpdateRecorder:
                 "bytes": len(payload),
             },
         }
+        if sens_val is not None:
+            line["sensitivity"] = sens_val
         if timings:
             line["timings"] = timings
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -209,7 +282,7 @@ class ClientUpdateRecorder:
             param_shapes={k: tuple(v.shape) for k, v in tensors.items()},
             kind="model",
             artifact_path=rel_path,
-            sensitivity=norm if sensitivity is None else float(sensitivity),
+            sensitivity=sens_val,
         )
         self._index_digest(digest)
         return digest
@@ -224,17 +297,19 @@ class ClientUpdateRecorder:
         global_after_sha256: Optional[str] = None,
     ) -> RoundDeltaRecord:
         """Persist and index an aggregated per-round parameter delta."""
-        tensors = _to_numpy_dict(delta_parameters)
-        payload = save_safetensors(list(tensors.items()))
-        sha = hashlib.sha256(payload).hexdigest()
+        self._require_full_recorder("record_round_delta")
+        r = int(round_number)
+        if r in self._round_deltas:
+            raise ValueError(f"duplicate round_delta for round {r}")
+        tensors, payload, sha = _serialize_state_dict(delta_parameters)
         directory = self.path.with_name(self.path.name + ".deltas")
         directory.mkdir(parents=True, exist_ok=True)
-        target = directory / f"round-{int(round_number):06d}-{sha[:12]}.safetensors"
+        target = directory / f"round-{r:06d}-{sha[:12]}.safetensors"
         _atomic_write_bytes(target, payload)
         rel_path = str(target.relative_to(self.path.parent))
 
         record = RoundDeltaRecord(
-            round_number=int(round_number),
+            round_number=r,
             client_ids=tuple(str(c) for c in client_ids),
             global_before_sha256=global_before_sha256,
             global_after_sha256=global_after_sha256,
@@ -268,18 +343,22 @@ class ClientUpdateRecorder:
         metadata: Optional[dict[str, Any]] = None,
     ) -> CheckpointHandle:
         """Persist and index an integrity-checked global checkpoint handle for rollback."""
-        tensors = _to_numpy_dict(global_parameters)
-        payload = save_safetensors(list(tensors.items()))
-        sha = hashlib.sha256(payload).hexdigest()
+        self._require_full_recorder("record_checkpoint")
+        r = int(round_number)
+        if r < 0:
+            raise ValueError(f"checkpoint round_number must be >= 0, got {r}")
+        if r in self._checkpoints:
+            raise ValueError(f"duplicate checkpoint for round {r}")
+        tensors, payload, sha = _serialize_state_dict(global_parameters)
         directory = self.path.with_name(self.path.name + ".checkpoints")
         directory.mkdir(parents=True, exist_ok=True)
-        target = directory / f"round-{int(round_number):06d}-{sha[:12]}.safetensors"
+        target = directory / f"round-{r:06d}-{sha[:12]}.safetensors"
         _atomic_write_bytes(target, payload)
         rel_path = str(target.relative_to(self.path.parent))
 
         handle = CheckpointHandle(
-            round_number=int(round_number),
-            checkpoint_id=f"ckpt-r{int(round_number)}-{sha[:12]}",
+            round_number=r,
+            checkpoint_id=f"ckpt-r{r}-{sha[:12]}",
             sha256=sha,
             path=rel_path,
             param_shapes={k: tuple(v.shape) for k, v in tensors.items()},
@@ -300,6 +379,147 @@ class ClientUpdateRecorder:
             }
         )
         return handle
+
+    def record_round_transcript(
+        self,
+        round_number: int,
+        global_before_sha256: Optional[str] = None,
+        global_after_sha256: Optional[str] = None,
+        *,
+        delta_sha256: Optional[str] = None,
+        participant_count: Optional[int] = None,
+        commitment_only: Optional[bool] = None,
+        privacy_protected: bool = False,
+    ) -> RoundTranscriptEntry:
+        """Append a hash-chained, client-identity-free round commitment entry to the transcript."""
+        r = int(round_number)
+        if r < 0:
+            raise ValueError(f"transcript round_number must be >= 0, got {r}")
+        if r in self._transcript_by_round:
+            raise ValueError(f"duplicate round_transcript for round {r}")
+        if self._transcripts and r <= self._transcripts[-1].round_number:
+            raise ValueError(
+                f"transcript round_number {r} must be greater than previous round {self._transcripts[-1].round_number}"
+            )
+        if not isinstance(global_after_sha256, str) or not global_after_sha256.strip():
+            raise ValueError("global_after_sha256 must be a non-empty SHA-256 string")
+        if global_before_sha256 is not None and (
+            not isinstance(global_before_sha256, str) or not global_before_sha256.strip()
+        ):
+            raise ValueError("global_before_sha256 must be None or a non-empty SHA-256 string")
+
+        is_priv = bool(privacy_protected)
+        is_commit = self.commitment_only if commitment_only is None else (bool(commitment_only) or self.commitment_only)
+        eff_delta = None if (is_priv or is_commit or delta_sha256 is None) else str(delta_sha256)
+        eff_count: Optional[int] = None
+        if not is_priv and participant_count is not None:
+            eff_count = int(participant_count)
+            if eff_count < 0:
+                raise ValueError(f"participant_count must be >= 0, got {eff_count}")
+
+        prev_sha = self.latest_transcript_sha256()
+        canonical = _transcript_canonical_bytes(
+            round_number=r,
+            global_before_sha256=global_before_sha256,
+            global_after_sha256=global_after_sha256,
+            delta_sha256=eff_delta,
+            participant_count=eff_count,
+            commitment_only=is_commit,
+            privacy_protected=is_priv,
+            prev_transcript_sha256=prev_sha,
+        )
+        t_sha = hashlib.sha256(canonical).hexdigest()
+
+        entry = RoundTranscriptEntry(
+            round_number=r,
+            global_before_sha256=global_before_sha256,
+            global_after_sha256=global_after_sha256,
+            delta_sha256=eff_delta,
+            participant_count=eff_count,
+            commitment_only=is_commit,
+            privacy_protected=is_priv,
+            prev_transcript_sha256=prev_sha,
+            transcript_sha256=t_sha,
+        )
+        self._transcripts.append(entry)
+        self._transcript_by_round[r] = entry
+
+        sidecar: Dict[str, Any] = {
+            "kind": "round_transcript",
+            "round_number": entry.round_number,
+            "global_before_sha256": entry.global_before_sha256,
+            "global_after_sha256": entry.global_after_sha256,
+            "delta_sha256": entry.delta_sha256,
+            "commitment_only": entry.commitment_only,
+            "privacy_protected": entry.privacy_protected,
+            "prev_transcript_sha256": entry.prev_transcript_sha256,
+            "transcript_sha256": entry.transcript_sha256,
+        }
+        if not entry.privacy_protected and entry.participant_count is not None:
+            sidecar["participant_count"] = entry.participant_count
+        self._append_sidecar(sidecar)
+        return entry
+
+    def get_round_transcript(self, round_number: int) -> Optional[RoundTranscriptEntry]:
+        """Return the recorded transcript entry for `round_number`, or None if absent."""
+        return self._transcript_by_round.get(int(round_number))
+
+    def list_transcripts(self) -> list[RoundTranscriptEntry]:
+        """Return all recorded round transcript entries in chain order."""
+        return list(self._transcripts)
+
+    def latest_transcript_sha256(self) -> str:
+        """Return the latest transcript entry SHA-256, or GENESIS_TRANSCRIPT_SHA256 when empty."""
+        return self._transcripts[-1].transcript_sha256 if self._transcripts else GENESIS_TRANSCRIPT_SHA256
+
+    @staticmethod
+    def _validate_transcript_entries(entries: Sequence[RoundTranscriptEntry]) -> Optional[str]:
+        expected_prev = GENESIS_TRANSCRIPT_SHA256
+        seen_rounds: set[int] = set()
+        last_round: Optional[int] = None
+        for idx, entry in enumerate(entries):
+            if entry.round_number < 0:
+                return f"transcript[{idx}] has negative round_number {entry.round_number}"
+            if entry.round_number in seen_rounds:
+                return f"duplicate round_transcript for round {entry.round_number}"
+            if last_round is not None and entry.round_number <= last_round:
+                return (
+                    f"transcript[{idx}] round_number {entry.round_number} "
+                    f"did not advance past {last_round}"
+                )
+            if not isinstance(entry.global_after_sha256, str) or not entry.global_after_sha256.strip():
+                return f"transcript[{idx}] missing global_after_sha256"
+            if entry.privacy_protected and (entry.participant_count is not None or entry.delta_sha256 is not None):
+                return f"transcript[{idx}] privacy_protected entry contains redacted fields"
+            if entry.commitment_only and entry.delta_sha256 is not None:
+                return f"transcript[{idx}] commitment_only entry contains delta_sha256"
+            if not entry.prev_transcript_sha256 or not hmac.compare_digest(
+                entry.prev_transcript_sha256, expected_prev
+            ):
+                return (
+                    f"transcript[{idx}] prev_transcript_sha256 mismatch at round {entry.round_number}"
+                )
+            canonical = _transcript_canonical_bytes(
+                round_number=entry.round_number,
+                global_before_sha256=entry.global_before_sha256,
+                global_after_sha256=entry.global_after_sha256,
+                delta_sha256=entry.delta_sha256,
+                participant_count=entry.participant_count,
+                commitment_only=entry.commitment_only,
+                privacy_protected=entry.privacy_protected,
+                prev_transcript_sha256=entry.prev_transcript_sha256,
+            )
+            expected_sha = hashlib.sha256(canonical).hexdigest()
+            if not entry.transcript_sha256 or not hmac.compare_digest(entry.transcript_sha256, expected_sha):
+                return f"transcript[{idx}] transcript_sha256 mismatch at round {entry.round_number}"
+            seen_rounds.add(entry.round_number)
+            last_round = entry.round_number
+            expected_prev = entry.transcript_sha256
+        return None
+
+    def verify_transcript_chain(self) -> bool:
+        """Verify continuity and SHA-256 integrity across the in-memory transcript chain."""
+        return self._validate_transcript_entries(self._transcripts) is None
 
     def _load_verified_safetensors(self, rel_path: str, expected_sha256: str) -> Dict[str, np.ndarray]:
         target = self.path.parent / rel_path
@@ -359,18 +579,22 @@ class ClientUpdateRecorder:
         return handle, state
 
     def rebuild_index_from_disk(self) -> None:
-        """Reconstruct in-memory update digests, round deltas, and checkpoints from disk logs."""
+        """Reconstruct in-memory update digests, round deltas, checkpoints, and transcripts from disk logs."""
         self._digests.clear()
         self._by_client.clear()
         self._by_round.clear()
         self._by_key.clear()
         self._round_deltas.clear()
         self._checkpoints.clear()
+        self._transcripts.clear()
+        self._transcript_by_round.clear()
 
         if self.path.is_file():
             for raw_line in self.path.read_text(encoding="utf-8").splitlines():
                 if not raw_line.strip():
                     continue
+                if self.commitment_only:
+                    raise ValueError("commitment_only recorder cannot load raw client updates from disk")
                 entry = json.loads(raw_line)
                 round_num = int(entry["round"])
                 client_id = str(entry["client_id"])
@@ -379,6 +603,10 @@ class ClientUpdateRecorder:
                     ms = entry["model_state"]
                     tensors = self._load_verified_safetensors(ms["path"], ms["sha256"])
                     norm = _l2_norm_dict(tensors)
+                    raw_sens = entry.get("sensitivity")
+                    sens_val = None if raw_sens is None else float(raw_sens)
+                    if sens_val is not None and (not math.isfinite(sens_val) or sens_val < 0.0):
+                        raise ValueError(f"invalid persisted sensitivity {raw_sens!r} in {self.path}")
                     self._index_digest(
                         ClientUpdateDigest(
                             round_number=round_num,
@@ -389,7 +617,7 @@ class ClientUpdateRecorder:
                             param_shapes={k: tuple(v.shape) for k, v in tensors.items()},
                             kind="model",
                             artifact_path=str(ms["path"]),
-                            sensitivity=norm,
+                            sensitivity=sens_val,
                         )
                     )
                 elif "gradient_scalars" in entry:
@@ -418,6 +646,8 @@ class ClientUpdateRecorder:
                 entry = json.loads(raw_line)
                 kind = entry.get("kind")
                 if kind == "round_delta":
+                    if self.commitment_only:
+                        raise ValueError("commitment_only recorder cannot load round_delta entries")
                     rec = RoundDeltaRecord(
                         round_number=int(entry["round_number"]),
                         client_ids=tuple(str(c) for c in entry["client_ids"]),
@@ -428,8 +658,12 @@ class ClientUpdateRecorder:
                         param_shapes={k: tuple(int(d) for d in v) for k, v in entry["param_shapes"].items()},
                         artifact_path=str(entry["artifact_path"]),
                     )
+                    if rec.round_number in self._round_deltas:
+                        raise ValueError(f"duplicate round_delta for round {rec.round_number} on disk")
                     self._round_deltas[rec.round_number] = rec
                 elif kind == "checkpoint":
+                    if self.commitment_only:
+                        raise ValueError("commitment_only recorder cannot load checkpoint entries")
                     handle = CheckpointHandle(
                         round_number=int(entry["round_number"]),
                         checkpoint_id=str(entry["checkpoint_id"]),
@@ -439,7 +673,37 @@ class ClientUpdateRecorder:
                         participating_clients=tuple(str(c) for c in entry["participating_clients"]),
                         metadata=dict(entry.get("metadata") or {}),
                     )
+                    if handle.round_number in self._checkpoints:
+                        raise ValueError(f"duplicate checkpoint for round {handle.round_number} on disk")
                     self._checkpoints[handle.round_number] = handle
+                elif kind == "round_transcript":
+                    if "client_ids" in entry:
+                        raise ValueError("round_transcript entry must not contain client_ids")
+                    priv = bool(entry.get("privacy_protected", False))
+                    if priv and "participant_count" in entry and entry["participant_count"] is not None:
+                        raise ValueError("privacy_protected round_transcript must omit participant_count")
+                    raw_count = entry.get("participant_count")
+                    t_entry = RoundTranscriptEntry(
+                        round_number=int(entry["round_number"]),
+                        global_before_sha256=entry.get("global_before_sha256"),
+                        global_after_sha256=str(entry.get("global_after_sha256") or ""),
+                        delta_sha256=entry.get("delta_sha256"),
+                        participant_count=None if raw_count is None else int(raw_count),
+                        commitment_only=bool(entry.get("commitment_only", False)),
+                        privacy_protected=priv,
+                        prev_transcript_sha256=str(entry.get("prev_transcript_sha256") or ""),
+                        transcript_sha256=str(entry.get("transcript_sha256") or ""),
+                    )
+                    if t_entry.round_number in self._transcript_by_round:
+                        raise ValueError(f"duplicate round_transcript for round {t_entry.round_number} on disk")
+                    self._transcripts.append(t_entry)
+                    self._transcript_by_round[t_entry.round_number] = t_entry
+
+            err = self._validate_transcript_entries(self._transcripts)
+            if err is not None:
+                self._transcripts.clear()
+                self._transcript_by_round.clear()
+                raise ValueError(err)
 
 
 def update_recorder_from_env(*, secure_aggregation: bool, dp_enabled: bool) -> Optional[ClientUpdateRecorder]:
@@ -454,3 +718,11 @@ def update_recorder_from_env(*, secure_aggregation: bool, dp_enabled: bool) -> O
             f"unset it for this run"
         )
     return ClientUpdateRecorder(path)
+
+
+def transcript_recorder_from_env() -> Optional[ClientUpdateRecorder]:
+    """Return a commitment-only recorder when ``FEDLEARN_RECORD_ROUND_TRANSCRIPT`` is set, else None."""
+    path = os.environ.get(TRANSCRIPT_ENV_VAR)
+    if not path:
+        return None
+    return ClientUpdateRecorder(path, commitment_only=True)

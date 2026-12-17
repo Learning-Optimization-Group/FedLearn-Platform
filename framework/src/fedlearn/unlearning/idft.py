@@ -51,6 +51,10 @@ class IDFTResult:
     retained_subspace_rank: int
     orthogonality_residual: float
     unlearned_parameters: Dict[str, np.ndarray]
+    certified: bool = False
+    epsilon: Optional[float] = None
+    delta: Optional[float] = None
+    sigma: float = 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -64,6 +68,10 @@ class IDFTResult:
             "disentanglement_ratio": self.disentanglement_ratio,
             "retained_subspace_rank": self.retained_subspace_rank,
             "orthogonality_residual": self.orthogonality_residual,
+            "certified": self.certified,
+            "epsilon": self.epsilon,
+            "delta": self.delta,
+            "sigma": self.sigma,
         }
 
 
@@ -77,7 +85,7 @@ def _orthonormal_basis(columns: list[np.ndarray], *, rcond: float) -> np.ndarray
     u, s, _ = np.linalg.svd(mat, full_matrices=False)
     if s.size == 0 or s[0] <= 0.0:
         return np.zeros((mat.shape[0], 0), dtype=np.float64)
-    tol = max(rcond * s[0] * max(mat.shape), 1e-12)
+    tol = max(rcond * s[0], np.finfo(np.float64).eps * max(mat.shape) * s[0])
     rank = int(np.sum(s > tol))
     return u[:, :rank]
 
@@ -156,6 +164,17 @@ class IDFTUnlearner:
             for d in digests:
                 client_state = recorder.load_client_update(r, d.client_id)
                 if prior_state is not None:
+                    if set(client_state.keys()) != set(prior_state.keys()):
+                        raise ValueError(
+                            f"parameter keys mismatch in round {r} for client {d.client_id!r}: "
+                            f"expected {sorted(prior_state.keys())}, got {sorted(client_state.keys())}"
+                        )
+                    for k in client_state:
+                        if tuple(client_state[k].shape) != tuple(prior_state[k].shape):
+                            raise ValueError(
+                                f"parameter shape mismatch for {k!r} in round {r} for client {d.client_id!r}: "
+                                f"{tuple(client_state[k].shape)} != {tuple(prior_state[k].shape)}"
+                            )
                     delta = {k: client_state[k] - prior_state[k] for k in client_state}
                 else:
                     delta = client_state
@@ -218,8 +237,12 @@ class IDFTUnlearner:
 
         if self.config.mode == "naive_subtract":
             removed = u_f
+            orth_removed_norm = float(np.linalg.norm(u_f_perp))
+            residual = float(np.linalg.norm(q_r.T @ u_f_perp)) if rank_r > 0 else 0.0
         elif self.config.mode == "disentangled":
             removed = self.config.perp_strength * u_f_perp + self.config.parallel_damping * u_f_parallel
+            orth_removed_norm = float(np.linalg.norm(u_f_perp))
+            residual = float(np.linalg.norm(q_r.T @ u_f_perp)) if rank_r > 0 else 0.0
         else:
             # orthogonal_complement: project out the orthogonal forgotten subspace from (w_global - w_anchor).
             if rank_r > 0:
@@ -229,11 +252,11 @@ class IDFTUnlearner:
             q_f_perp = _orthonormal_basis(orth_f_cols, rcond=self.config.rcond) if orth_f_cols else np.zeros((dim, 0))
             delta_global = global_vec - anchor_vec if anchor_vec is not None else global_vec
             removed = q_f_perp @ (q_f_perp.T @ delta_global) if q_f_perp.shape[1] > 0 else np.zeros(dim, dtype=np.float64)
+            orth_removed_norm = float(np.linalg.norm(removed))
+            residual = float(np.linalg.norm(q_r.T @ removed)) if rank_r > 0 else 0.0
 
         unlearned = global_vec - removed
-        orth_removed_norm = float(np.linalg.norm(u_f_perp))
         retained_aligned_norm = float(np.linalg.norm(u_f_parallel))
-        residual = float(np.linalg.norm(q_r.T @ u_f_perp)) if rank_r > 0 else 0.0
         return unlearned, forgotten_norm, orth_removed_norm, retained_aligned_norm, rank_r, residual
 
     def unlearn(

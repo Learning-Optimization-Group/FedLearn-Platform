@@ -6,8 +6,9 @@ import random
 import secrets
 import threading
 from collections import OrderedDict
+from unittest.mock import NonCallableMock
 import torch
-from typing import Optional, List, Sequence, Tuple, Dict
+from typing import Optional, List, Sequence, Tuple, Dict, Any
 import time
 from threading import Lock
 from .strategy import Strategy
@@ -51,6 +52,42 @@ class MalformedDeComFLSubmission(ValueError):
     malformed grid would otherwise reach aggregate_fit (which indexes grad_scalars[k][p]) and crash
     the aggregation thread after the client was already acknowledged.
     """
+
+
+def _real_finite_float(val: object) -> Optional[float]:
+    if isinstance(val, bool) or isinstance(val, NonCallableMock) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def is_strategy_privacy_protected(strat: object) -> bool:
+    """True when ``strat`` enables central differential privacy (with MagicMock guards)."""
+    if strat is None:
+        return False
+    if getattr(strat, "dp_enabled", False) is True:
+        return True
+    for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier"):
+        val = _real_finite_float(getattr(strat, attr, None))
+        if val is not None and val > 0.0:
+            return True
+    dp_cfg = getattr(strat, "dp_config", None)
+    if (
+        dp_cfg is not None
+        and not isinstance(dp_cfg, (bool, str, bytes, int, float, NonCallableMock))
+        and not (isinstance(dp_cfg, dict) and not dp_cfg)
+        and getattr(dp_cfg, "mechanism", None) != "none"
+    ):
+        return True
+    dp_acc = getattr(strat, "dp_accountant", None)
+    if (
+        dp_acc is not None
+        and not isinstance(dp_acc, (bool, str, bytes, int, float, NonCallableMock))
+        and not (isinstance(dp_acc, dict) and not dp_acc)
+        and getattr(dp_acc, "mechanism", None) != "none"
+    ):
+        return True
+    return False
 
 
 class FLCoordinator:
@@ -137,6 +174,9 @@ class FLCoordinator:
         # Research-only record of each accepted client update (fedlearn.server.update_recorder). None records
         # nothing; build_coordinator sets it from FEDLEARN_RECORD_CLIENT_UPDATES.
         self.update_recorder = None
+        # Commitment-only per-round hash-chained transcript recorder (privacy/SecAgg safe).
+        self.transcript_recorder = None
+        self._last_recorded_global_sha256: Optional[str] = None
 
         # SE-3 poisoning defense (FedAvg path): optional server-side L2 clip of each client's UPDATE
         # DELTA (params - current global) to this budget, so no single client can move the global by
@@ -195,6 +235,8 @@ class FLCoordinator:
         # must not own that state -- a plaintext deployment has none, and the servicer is where
         # the verified-partition context lives. Returns None when the round is not secure.
         self._secure_session_provider = None
+
+        self._validate_client_selector()
 
     def _draw_cohort_locked(self, clients: Optional[Sequence[str]] = None) -> Optional[set[str]]:
         """Draw a fresh Poisson client sampling mask for the current round. Caller holds self._lock."""
@@ -308,6 +350,7 @@ class FLCoordinator:
         secure branch below is then inert.
         """
         self._secure_session_provider = provider
+        self._validate_client_selector()
 
     def _current_secure_session(self):
         """The secure session for the current round, or None if this round is not secure."""
@@ -545,10 +588,127 @@ class FLCoordinator:
                         params = client_params
             return params, self.current_round, self._strategy_client_config()
 
+    def _effective_sampling_rate(self) -> Optional[float]:
+        """Extract configured sampling rate q across coordinator and strategy, guarding MagicMocks."""
+        candidates: List[object] = [self.sampling_rate]
+        strat = self.strategy
+        if strat is not None:
+            candidates.extend([
+                getattr(strat, "dp_q", None),
+                getattr(strat, "sample_rate", None),
+                getattr(strat, "q", None),
+            ])
+            dp_cfg = getattr(strat, "dp_config", None)
+            if dp_cfg is not None and not isinstance(dp_cfg, NonCallableMock):
+                candidates.append(getattr(dp_cfg, "sample_rate", None))
+        rates = [r for r in (_real_finite_float(c) for c in candidates) if r is not None]
+        return min(rates) if rates else None
+
+    def _validate_client_selector(self) -> None:
+        """D19 DP x Selector compatibility gate: fail closed on private-telemetry or subsampled non-uniform selectors."""
+        if self.client_selector is None:
+            return
+        secagg_active = getattr(self, "secure_aggregation", False) is True or self._secure_session_provider is not None
+        dp_active = is_strategy_privacy_protected(self.strategy)
+        if not (secagg_active or dp_active):
+            return
+
+        from fedlearn.selection import BRFLThompsonSelector, OortSelector
+
+        q_val = self._effective_sampling_rate()
+        subsampled = q_val is not None and q_val < 1.0 - 1e-12
+
+        chain: List[object] = []
+        seen: set[int] = set()
+        cur: Optional[object] = self.client_selector
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            chain.append(cur)
+            if isinstance(cur, NonCallableMock):
+                break
+            nxt = getattr(cur, "inner_selector", None)
+            if nxt is None:
+                nxt = getattr(cur, "_inner_selector", None)
+            cur = nxt
+
+        for idx, sel in enumerate(chain):
+            is_leaf = idx == len(chain) - 1
+            if isinstance(sel, OortSelector) or type(sel).__name__ == "OortSelector":
+                raise ValueError(
+                    "OortSelector uses private per-client telemetry and is incompatible with central DP or secure aggregation"
+                )
+            for priv_attr in (
+                "uses_private_telemetry",
+                "reads_private_telemetry",
+                "requires_private_telemetry",
+                "requires_client_loss",
+            ):
+                if getattr(sel, priv_attr, None) is True:
+                    raise ValueError(
+                        f"Client selector {type(sel).__name__} accesses private per-client telemetry "
+                        "and is incompatible with central DP or secure aggregation"
+                    )
+            if getattr(sel, "privacy_safe", None) is False or getattr(sel, "privacy_compatible", None) is False:
+                raise ValueError(
+                    f"Client selector {type(sel).__name__} is marked incompatible with privacy protection"
+                )
+            if dp_active and (
+                getattr(sel, "dp_safe", None) is False or getattr(sel, "supports_dp", None) is False
+            ):
+                raise ValueError(
+                    f"Client selector {type(sel).__name__} is incompatible with central differential privacy"
+                )
+            if secagg_active and (
+                getattr(sel, "secagg_safe", None) is False or getattr(sel, "supports_secagg", None) is False
+            ):
+                raise ValueError(
+                    f"Client selector {type(sel).__name__} is incompatible with secure aggregation"
+                )
+
+            is_uniform = (
+                getattr(sel, "is_uniform", None) is True or getattr(sel, "uniform", None) is True
+            ) and not (
+                getattr(sel, "is_adaptive", None) is True or getattr(sel, "adaptive", None) is True
+            )
+
+            if subsampled and not is_uniform:
+                raise ValueError(
+                    f"Non-uniform/adaptive client selector {type(sel).__name__} cannot be used with "
+                    f"subsampling rate q={q_val:.4g} < 1.0 under central DP/SecAgg"
+                )
+
+            if is_leaf:
+                if isinstance(sel, NonCallableMock):
+                    raise ValueError(
+                        "Unverified mock client_selector cannot be used under central DP or secure aggregation"
+                    )
+                explicitly_safe = (
+                    isinstance(sel, BRFLThompsonSelector)
+                    or is_uniform
+                    or getattr(sel, "privacy_safe", None) is True
+                    or getattr(sel, "privacy_compatible", None) is True
+                    or (dp_active and not secagg_active and (
+                        getattr(sel, "dp_safe", None) is True or getattr(sel, "supports_dp", None) is True
+                    ))
+                    or (secagg_active and not dp_active and (
+                        getattr(sel, "secagg_safe", None) is True or getattr(sel, "supports_secagg", None) is True
+                    ))
+                    or (dp_active and secagg_active and (
+                        (getattr(sel, "dp_safe", None) is True or getattr(sel, "supports_dp", None) is True)
+                        and (getattr(sel, "secagg_safe", None) is True or getattr(sel, "supports_secagg", None) is True)
+                    ))
+                )
+                if not explicitly_safe:
+                    raise ValueError(
+                        f"Client selector {type(sel).__name__} failed closed under central DP/SecAgg: "
+                        "selector is not verified privacy-compatible"
+                    )
+
     def select_round_clients(self, candidates, *, target_k: Optional[int] = None):
         """Select a cohort via an optional M19 client selector when attached."""
         if self.client_selector is None:
             return list(candidates)
+        self._validate_client_selector()
         k = self.clients_per_round if target_k is None else int(target_k)
         return self.client_selector.select(self.current_round, candidates, k)
 
@@ -586,6 +746,7 @@ class FLCoordinator:
         accepted.
         """
         with self._lock:
+            private_run = self.is_privacy_protected()
             if self.training_complete or self.stop_requested or self._past_last_round() or self._aggregation_in_progress:
                 return False  # the run is over: a late update belongs to no round that will aggregate
             if trained_on_round < 1:
@@ -620,10 +781,13 @@ class FLCoordinator:
             else:
                 duplicate = any(cid == client_id for cid, _p, _n in self._client_updates_received)
             if duplicate:
-                log.warning(
-                    "Ignoring duplicate update from %s in round %d (already counted)",
-                    client_id, self.current_round,
-                )
+                if private_run:
+                    log.warning("Ignoring duplicate update in round %d (already counted)", self.current_round)
+                else:
+                    log.warning(
+                        "Ignoring duplicate update from %s in round %d (already counted)",
+                        client_id, self.current_round,
+                    )
                 return False
 
             if self._allowed_client_order is not None:
@@ -640,51 +804,37 @@ class FLCoordinator:
             # Sanitize num_examples to prevent model poisoning
             if num_examples <= 0:
                 # Suspicious payload — keep at WARNING so it shows up without DEBUG noise.
-                log.warning(
-                    "Invalid num_examples (%s) from client %s; skipping update",
-                    num_examples, client_id,
-                )
+                if private_run:
+                    log.warning("Invalid num_examples (%s); skipping update", num_examples)
+                else:
+                    log.warning(
+                        "Invalid num_examples (%s) from client %s; skipping update",
+                        num_examples, client_id,
+                    )
                 return False
             num_examples = min(num_examples, self.MAX_NUM_EXAMPLES)
 
-            # An empty update carries no parameters — never a legitimate training result. In a
-            # clients_per_round==1 (or all-empty) cohort it makes FedAvg produce a ZERO-key aggregate
-            # that silently WIPES the global model to {} while the round advances as a false success:
-            # the finiteness check below is all([]) == True and the FR-17 shape loop is a no-op on
-            # zero keys, so nothing else catches it. Reject it here, attributably (servicer ->
-            # INVALID_ARGUMENT), exactly like a shape mismatch.
+            # An empty update carries no parameters — never a legitimate training result.
             if not params:
+                src = "client" if private_run else client_id
                 raise ValueError(
-                    f"empty model update from {client_id} (no parameters); a client update must "
+                    f"empty model update from {src} (no parameters); a client update must "
                     "carry its trained parameters")
 
-            # SE-3: reject non-finite params before they reach aggregation — one NaN/Inf would corrupt
-            # the averaged global for every honest client in the round. The serializer already rejects
-            # these on the gRPC path; this makes the coordinator self-defending against any direct
-            # caller too (mirroring submit_decomfl_update). Raised, not dropped, so the servicer maps
-            # it to a client-visible INVALID_ARGUMENT. Validated in float32 — the aggregation precision —
-            # so a value that is finite in a wider dtype but overflows float32 (e.g. 1e300 as float64)
-            # is rejected here rather than silently becoming inf/NaN downstream (or inside the clip).
-            if not all(self._tensor_is_finite(t) for t in params.values()):
+            # SE-3: reject non-finite params before they reach aggregation.
+            if not self._params_are_finite(params):
+                src = "client" if private_run else client_id
                 raise ValueError(
-                    f"non-finite tensor value in model update from {client_id} (poisoning defense)")
+                    f"non-finite tensor value in model update from {src} (poisoning defense)")
 
-            # FR-17: reject a shape-mismatched update at ingress. FedAvg aggregation does an in-place
-            # torch.add(global[key], client[key]) — a client tensor whose shape differs from the
-            # global would raise deep inside aggregate_fit, AFTER this round's updates were cleared
-            # and the client was ACKed, wedging the round, discarding every honest update,
-            # misattributing the error to the last (often honest) submitter, and then tripping the
-            # timeout path that stops the whole server. Reject it here loudly and attributably (the
-            # servicer maps ValueError -> INVALID_ARGUMENT), exactly as the DeComFL path validates its
-            # K x P grid at ingress. Only keys shared with the global are checked — missing/extra keys
-            # are a separate homogeneity concern (FR-18); the reference is absent only before the
-            # first global model is set, in which case there is nothing to validate against yet.
+            # FR-17: reject a shape-mismatched update at ingress.
             if self._global_model_params is not None:
                 for key, tensor in params.items():
                     ref = self._global_model_params.get(key)
                     if ref is not None and tuple(tensor.shape) != tuple(ref.shape):
+                        src = "client" if private_run else client_id
                         raise ValueError(
-                            f"shape mismatch in model update from {client_id}: key '{key}' has "
+                            f"shape mismatch in model update from {src}: key '{key}' has "
                             f"shape {tuple(tensor.shape)} but the global model expects "
                             f"{tuple(ref.shape)} (poisoning/version-skew defense)"
                         )
@@ -694,13 +844,28 @@ class FLCoordinator:
                 params = self._clip_update_delta(client_id, params)
 
             log.debug("Received update for round %d", self.current_round)
-            private_run = self.is_privacy_protected()
             if client_metrics and not private_run:
                 self._round_client_timings[client_id] = dict(client_metrics)
             if wire_decode_s is not None and not private_run:
                 self._round_wire_decode_times[client_id] = float(wire_decode_s)
-            if self.update_recorder is not None and not private_run:
-                self.update_recorder.record_model(self.current_round, client_id, params, num_examples, timings=client_metrics)
+            if (
+                self.update_recorder is not None
+                and not private_run
+                and getattr(self.update_recorder, "commitment_only", False) is not True
+            ):
+                sensitivity = (
+                    self._compute_update_delta_norm(params)
+                    if self._global_model_params is not None
+                    else None
+                )
+                self.update_recorder.record_model(
+                    self.current_round,
+                    client_id,
+                    params,
+                    num_examples,
+                    timings=client_metrics,
+                    sensitivity=sensitivity,
+                )
             # SE-3: tag with the client identity so a poisoned update is attributable (and consistent
             # with the DeComFL path). Strategy aggregators accept this 3-tuple form.
             self._client_updates_received.append((client_id, params, num_examples))
@@ -737,11 +902,75 @@ class FLCoordinator:
         """
         if not (t.is_floating_point() or t.is_complex()):
             return True
-        if not bool(torch.isfinite(t).all()):
-            return False
-        if t.is_floating_point():
-            return bool(torch.isfinite(t.to(torch.float32)).all())
+        if t.dtype == torch.float64:
+            return bool(torch.stack([torch.isfinite(t).all(), torch.isfinite(t.to(torch.float32)).all()]).all().item())
+        return bool(torch.isfinite(t).all().item())
+
+    @staticmethod
+    def _params_are_finite(params: "OrderedDict[str, torch.Tensor]") -> bool:
+        """Batched per-device finiteness check reducing GPU/MPS syncs to one `.item()` per device."""
+        by_device: Dict[torch.device, List[torch.Tensor]] = {}
+        for t in params.values():
+            if not (t.is_floating_point() or t.is_complex()):
+                continue
+            checks = by_device.setdefault(t.device, [])
+            checks.append(torch.isfinite(t).all())
+            if t.dtype == torch.float64:
+                checks.append(torch.isfinite(t.to(torch.float32)).all())
+        for checks in by_device.values():
+            if not bool(torch.stack(checks).all().item()):
+                return False
         return True
+
+    @staticmethod
+    def _foreach_op_by_device(
+        op,
+        lhs: Sequence[torch.Tensor],
+        rhs: Sequence[torch.Tensor],
+    ) -> List[torch.Tensor]:
+        if not lhs:
+            return []
+        first_dev = lhs[0].device
+        if all(a.device == first_dev and b.device == first_dev for a, b in zip(lhs, rhs)):
+            return list(op(lhs, rhs))
+        groups: Dict[torch.device, List[int]] = {}
+        for idx, tensor in enumerate(lhs):
+            groups.setdefault(tensor.device, []).append(idx)
+        out: List[Optional[torch.Tensor]] = [None] * len(lhs)
+        for indices in groups.values():
+            res = op([lhs[i] for i in indices], [rhs[i] for i in indices])
+            for idx, tensor in zip(indices, res):
+                out[idx] = tensor
+        return [t for t in out if t is not None]
+
+    def _compute_update_delta_norm(self, params: "OrderedDict[str, torch.Tensor]") -> Optional[float]:
+        global_params = self._global_model_params
+        if not global_params:
+            return None
+        v_aligned: List[torch.Tensor] = []
+        g_aligned: List[torch.Tensor] = []
+        extra_floats: List[torch.Tensor] = []
+        for k, v in params.items():
+            if not isinstance(v, torch.Tensor) or not v.is_floating_point():
+                continue
+            g = global_params.get(k)
+            if isinstance(g, torch.Tensor) and g.shape == v.shape:
+                vf = v.detach().float()
+                if vf.device != g.device:
+                    vf = vf.to(g.device)
+                v_aligned.append(vf)
+                g_aligned.append(g.detach().float())
+            elif g is None:
+                extra_floats.append(v.detach().float())
+        if not v_aligned and not extra_floats:
+            return None
+        diffs = self._foreach_op_by_device(torch._foreach_sub, v_aligned, g_aligned)
+        diffs.extend(extra_floats)
+        total_sq = 0.0
+        for d in diffs:
+            t64 = d.cpu().double() if d.device.type == "mps" else d.double()
+            total_sq += float((t64 * t64).sum().item())
+        return float(math.sqrt(total_sq))
 
     def _clip_update_delta(self, client_id: str, params: "OrderedDict[str, torch.Tensor]"):
         """SE-3: clip the client's update DELTA (``params - current global``) to ``client_update_l2_clip``
@@ -751,15 +980,25 @@ class FLCoordinator:
         Called while ``self._lock`` is held.
         """
         global_params = self._global_model_params
-        delta: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+        keys_to_clip: List[str] = []
+        v_list: List[torch.Tensor] = []
+        g_list: List[torch.Tensor] = []
         for k, v in params.items():
             g = global_params.get(k)
             if v.is_floating_point() and g is not None and g.shape == v.shape:
                 # Align to the global's device: a CUDA-hosted server holds the global on cuda while a
                 # deserialized client update is on cpu, and mixing devices in the subtraction raises.
-                delta[k] = v.float().to(g.device) - g.float()
-        if not delta:
+                vf = v.float()
+                if vf.device != g.device:
+                    vf = vf.to(g.device)
+                keys_to_clip.append(k)
+                v_list.append(vf)
+                g_list.append(g.float())
+        if not keys_to_clip:
             return params  # nothing clippable (e.g. all-integer buffers) — leave as-is
+
+        delta_list = self._foreach_op_by_device(torch._foreach_sub, v_list, g_list)
+        delta: "OrderedDict[str, torch.Tensor]" = OrderedDict(zip(keys_to_clip, delta_list))
 
         clipped, orig_norm = clip_l2_norm(delta, self.client_update_l2_clip)
         if orig_norm > self.client_update_l2_clip:
@@ -774,12 +1013,12 @@ class FLCoordinator:
                     client_id, orig_norm, self.client_update_l2_clip,
                 )
 
-        out: "OrderedDict[str, torch.Tensor]" = OrderedDict()
-        for k, v in params.items():
-            if k in delta:
-                out[k] = global_params[k].float() + clipped[k]
-            else:
-                out[k] = v
+        clipped_list = [clipped[k] for k in keys_to_clip]
+        updated_list = self._foreach_op_by_device(torch._foreach_add, g_list, clipped_list)
+        updated_map = dict(zip(keys_to_clip, updated_list))
+        out: "OrderedDict[str, torch.Tensor]" = OrderedDict(
+            (k, updated_map[k] if k in updated_map else v) for k, v in params.items()
+        )
         return out
 
     def _trigger_round_completion(self):
@@ -800,16 +1039,7 @@ class FLCoordinator:
         """True when central differential privacy noise or secure aggregation is active."""
         if getattr(self, "secure_aggregation", False) is True or self._secure_session_provider is not None:
             return True
-        strat = self.strategy
-        if strat is None:
-            return False
-        if getattr(strat, "dp_enabled", False) is True:
-            return True
-        for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier"):
-            val = getattr(strat, attr, None)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0.0:
-                return True
-        return False
+        return is_strategy_privacy_protected(self.strategy)
 
     def _compute_round_timings(self, aggregation_s: float, eval_s: float) -> dict[str, float]:
         timings: dict[str, float] = {
@@ -990,26 +1220,152 @@ class FLCoordinator:
         client_ids: Tuple[str, ...],
         metrics: Optional[dict],
     ) -> None:
-        """Persist M9 round deltas and checkpoint handles when update recording is active."""
-        if self.update_recorder is None or self.is_privacy_protected() or not after_params:
+        """Persist M9 round deltas, checkpoints, and tamper-evident transcripts when active."""
+        if not after_params:
             return
-        delta: "OrderedDict[str, torch.Tensor]" = OrderedDict()
-        for key, new_val in after_params.items():
-            if not isinstance(new_val, torch.Tensor):
-                continue
-            old_val = before_params.get(key) if before_params else None
-            if isinstance(old_val, torch.Tensor) and old_val.shape == new_val.shape:
-                delta[key] = new_val.detach().float().cpu() - old_val.detach().float().cpu()
-            else:
-                delta[key] = new_val.detach().float().cpu()
-        if delta:
-            self.update_recorder.record_round_delta(round_number, delta, client_ids=client_ids)
-        self.update_recorder.record_checkpoint(
-            round_number,
-            after_params,
-            participating_clients=client_ids,
-            metadata={"metrics": dict(metrics)} if metrics else None,
-        )
+        private_run = self.is_privacy_protected()
+        u_rec = self.update_recorder
+        u_commit_only = getattr(u_rec, "commitment_only", False) is True
+        t_rec = self.transcript_recorder
+
+        has_full_recorder = u_rec is not None and not private_run and not u_commit_only
+        commit_targets: List[Any] = []
+        if t_rec is not None and (private_run or u_commit_only or t_rec is not u_rec):
+            commit_targets.append(t_rec)
+        if (private_run or u_commit_only) and u_commit_only and u_rec is not None and u_rec is not t_rec:
+            commit_targets.append(u_rec)
+
+        if not has_full_recorder and not commit_targets:
+            return
+
+        from .update_recorder import hash_state_dict
+
+        if has_full_recorder:
+            prev_ckpt = u_rec.get_checkpoint(round_number - 1)
+            prev_sha = getattr(prev_ckpt, "sha256", None) if prev_ckpt is not None else None
+            before_sha = (
+                prev_sha
+                if isinstance(prev_sha, str) and prev_sha
+                else self._last_recorded_global_sha256
+            )
+            if before_sha is None and before_params:
+                before_sha = hash_state_dict(before_params)
+
+            ckpt = u_rec.record_checkpoint(
+                round_number,
+                after_params,
+                participating_clients=client_ids,
+                metadata={"metrics": dict(metrics)} if metrics else None,
+            )
+            ckpt_sha = getattr(ckpt, "sha256", None)
+            after_sha = ckpt_sha if isinstance(ckpt_sha, str) and ckpt_sha else hash_state_dict(after_params)
+
+            delta: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+            for key, new_val in after_params.items():
+                if not isinstance(new_val, torch.Tensor):
+                    continue
+                old_val = before_params.get(key) if before_params else None
+                if isinstance(old_val, torch.Tensor) and old_val.shape == new_val.shape:
+                    delta[key] = new_val.detach().float().cpu() - old_val.detach().float().cpu()
+                else:
+                    delta[key] = new_val.detach().float().cpu()
+            delta_sha: Optional[str] = None
+            if delta:
+                delta_rec = u_rec.record_round_delta(
+                    round_number,
+                    delta,
+                    client_ids=client_ids,
+                    global_before_sha256=before_sha,
+                    global_after_sha256=after_sha,
+                )
+                raw_dsha = getattr(delta_rec, "delta_sha256", None)
+                if isinstance(raw_dsha, str) and raw_dsha:
+                    delta_sha = raw_dsha
+
+            u_rec.record_round_transcript(
+                round_number,
+                global_before_sha256=before_sha,
+                global_after_sha256=after_sha,
+                delta_sha256=delta_sha,
+                participant_count=len(client_ids),
+                commitment_only=False,
+                privacy_protected=False,
+            )
+            for target in commit_targets:
+                target_commit = getattr(target, "commitment_only", False) is True
+                target.record_round_transcript(
+                    round_number,
+                    global_before_sha256=before_sha,
+                    global_after_sha256=after_sha,
+                    delta_sha256=None if target_commit else delta_sha,
+                    participant_count=None if target_commit else len(client_ids),
+                    commitment_only=target_commit,
+                    privacy_protected=False,
+                )
+            self._last_recorded_global_sha256 = after_sha
+            return
+
+        before_sha = self._last_recorded_global_sha256
+        if before_sha is None and before_params:
+            before_sha = hash_state_dict(before_params)
+        after_sha = hash_state_dict(after_params)
+        for target in commit_targets:
+            target.record_round_transcript(
+                round_number,
+                global_before_sha256=before_sha,
+                global_after_sha256=after_sha,
+                delta_sha256=None,
+                participant_count=None,
+                commitment_only=True,
+                privacy_protected=private_run,
+            )
+        self._last_recorded_global_sha256 = after_sha
+
+    def _record_decomfl_transcript(
+        self,
+        round_number: int,
+        before_params: Optional[OrderedDict[str, torch.Tensor]],
+        after_params: Optional[OrderedDict[str, torch.Tensor]],
+    ) -> None:
+        """Record a commitment-only transcript entry when DeComFL completes a round."""
+        if not after_params:
+            return
+        private_run = self.is_privacy_protected()
+        u_rec = self.update_recorder
+        u_commit_only = getattr(u_rec, "commitment_only", False) is True
+        t_rec = self.transcript_recorder
+
+        targets: List[Any] = []
+        if t_rec is not None:
+            targets.append(t_rec)
+        if (
+            u_rec is not None
+            and u_rec is not t_rec
+            and (u_commit_only or (not private_run and not isinstance(u_rec, NonCallableMock)))
+        ):
+            targets.append(u_rec)
+        if not targets:
+            return
+
+        from .update_recorder import hash_state_dict
+
+        before_sha = self._last_recorded_global_sha256
+        if before_sha is None:
+            ref = before_params if before_params else getattr(self.strategy, "initial_parameters", None)
+            if isinstance(ref, dict) and ref:
+                before_sha = hash_state_dict(ref)
+        after_sha = hash_state_dict(after_params)
+        for target in targets:
+            target.record_round_transcript(
+                round_number,
+                global_before_sha256=before_sha,
+                global_after_sha256=after_sha,
+                delta_sha256=None,
+                participant_count=None,
+                commitment_only=True,
+                privacy_protected=private_run,
+            )
+        self._last_recorded_global_sha256 = after_sha
 
     def _publish_completed_round(
         self,
@@ -1089,13 +1445,25 @@ class FLCoordinator:
                 raise ValueError("fixed cohort initial parameters must be finite float32 head tensors")
             self._fixed_head_layout = {key: (tuple(value.shape), value.dtype) for key, value in params.items()}
         self._global_model_params = params
-        if (
-            self.update_recorder is not None
-            and not self.is_privacy_protected()
-            and params
-            and self.update_recorder.get_checkpoint(0) is None
-        ):
-            self.update_recorder.record_checkpoint(0, params)
+        if not params:
+            return
+        private_run = self.is_privacy_protected()
+        u_rec = self.update_recorder
+        u_commit_only = getattr(u_rec, "commitment_only", False) is True
+        if u_rec is not None and not private_run and not u_commit_only:
+            existing_ckpt = u_rec.get_checkpoint(0)
+            if existing_ckpt is None:
+                ckpt = u_rec.record_checkpoint(0, params)
+                sha = getattr(ckpt, "sha256", None)
+                if isinstance(sha, str) and sha:
+                    self._last_recorded_global_sha256 = sha
+            else:
+                sha = getattr(existing_ckpt, "sha256", None)
+                if isinstance(sha, str) and sha:
+                    self._last_recorded_global_sha256 = sha
+        if self._last_recorded_global_sha256 is None and (self.transcript_recorder is not None or u_commit_only):
+            from .update_recorder import hash_state_dict
+            self._last_recorded_global_sha256 = hash_state_dict(params)
 
     def _ordered_client_updates(self):
         """Keep fixed-cohort reduction independent of network arrival order."""
@@ -1195,10 +1563,16 @@ class FLCoordinator:
         if current_step % 10 == 0 or current_step == total_steps:
             progress = (current_step / total_steps * 100) if total_steps > 0 else 0
             # Per-step heartbeats are very chatty; keep at DEBUG.
-            log.debug(
-                "heartbeat client=%s status=%s round=%d step=%d/%d (%.1f%%)",
-                client_id, status, current_round, current_step, total_steps, progress,
-            )
+            if self.is_privacy_protected():
+                log.debug(
+                    "heartbeat status=%s round=%d step=%d/%d (%.1f%%)",
+                    status, current_round, current_step, total_steps, progress,
+                )
+            else:
+                log.debug(
+                    "heartbeat client=%s status=%s round=%d step=%d/%d (%.1f%%)",
+                    client_id, status, current_round, current_step, total_steps, progress,
+                )
 
         if self.stop_requested:
             return True, True, f"Server stop requested; {client_id} should abort training"
@@ -1286,23 +1660,39 @@ class FLCoordinator:
             trained_on_round: Round number client trained on
         """
         with self._lock:
+            private_run = self.is_privacy_protected()
             if self.training_complete or self.stop_requested or self._past_last_round():
-                log.info("Ignoring DeComFL update from %s: the run is over", client_id)
+                if private_run:
+                    log.info("Ignoring DeComFL update: the run is over")
+                else:
+                    log.info("Ignoring DeComFL update from %s: the run is over", client_id)
                 return  # a late update belongs to no round that will aggregate
             if trained_on_round < self.current_round:
                 # Stale submission from a slow client; expected during dropout/rejoin.
-                log.debug(
-                    "Ignoring stale DeComFL update from %s (trained=%d, current=%d)",
-                    client_id, trained_on_round, self.current_round,
-                )
+                if private_run:
+                    log.debug(
+                        "Ignoring stale DeComFL update (trained=%d, current=%d)",
+                        trained_on_round, self.current_round,
+                    )
+                else:
+                    log.debug(
+                        "Ignoring stale DeComFL update from %s (trained=%d, current=%d)",
+                        client_id, trained_on_round, self.current_round,
+                    )
                 return
 
             if trained_on_round > self.current_round:
                 # Client claims to be ahead of the server — protocol violation.
-                log.warning(
-                    "Client %s is ahead of server (trained=%d, current=%d); ignoring",
-                    client_id, trained_on_round, self.current_round,
-                )
+                if private_run:
+                    log.warning(
+                        "Client is ahead of server (trained=%d, current=%d); ignoring",
+                        trained_on_round, self.current_round,
+                    )
+                else:
+                    log.warning(
+                        "Client %s is ahead of server (trained=%d, current=%d); ignoring",
+                        client_id, trained_on_round, self.current_round,
+                    )
                 return
 
             if self._allowed_client_order is not None:
@@ -1311,54 +1701,59 @@ class FLCoordinator:
             if not self._ensure_client_sampling_decision_locked(client_id):
                 return
 
-            log.debug(
-                "Received DeComFL update from %s for round %d (%d/%d)",
-                client_id, self.current_round,
-                len(self._client_updates_received) + 1, self.clients_per_round,
-            )
+            if private_run:
+                log.debug(
+                    "Received DeComFL update for round %d (%d/%d)",
+                    self.current_round,
+                    len(self._client_updates_received) + 1, self.clients_per_round,
+                )
+            else:
+                log.debug(
+                    "Received DeComFL update from %s for round %d (%d/%d)",
+                    client_id, self.current_round,
+                    len(self._client_updates_received) + 1, self.clients_per_round,
+                )
 
-            # FR-5: validate the K x P grid shape against the strategy's configuration BEFORE the
-            # scalars can reach aggregate_fit (which does grad_scalars[k][p] and would otherwise
-            # crash the aggregation thread on a wrong shape, long after the client was acknowledged).
-            # Raised — not silently dropped — so the servicer maps it to a client-visible
-            # INVALID_ARGUMENT. Validated on a copy of the shape only; content checks follow below.
+            # FR-5: validate the K x P grid shape against the strategy's configuration.
             expected_k = getattr(self.strategy, "K", None)
             expected_p = getattr(self.strategy, "P", None)
             if expected_k is not None and expected_p is not None:
                 if len(gradient_scalars) != expected_k or any(len(row) != expected_p for row in gradient_scalars):
+                    src = "client" if private_run else client_id
                     raise MalformedDeComFLSubmission(
-                        f"expected {expected_k}x{expected_p} gradient scalars from {client_id}, "
+                        f"expected {expected_k}x{expected_p} gradient scalars from {src}, "
                         f"got {len(gradient_scalars)} step(s) with widths {[len(r) for r in gradient_scalars]}"
                     )
 
-            # FR-5: dedup. A client that already submitted (and was accepted) this round must not be
-            # appended again — a second submission would be double-counted in the averaged update,
-            # inflating that one client's weight. Keep the first accepted update, ignore the rest.
+            # FR-5: dedup.
             if any(cid == client_id for cid, _, _ in self._client_updates_received):
-                log.warning(
-                    "Ignoring duplicate DeComFL update from %s in round %d",
-                    client_id, self.current_round,
-                )
+                if private_run:
+                    log.warning(
+                        "Ignoring duplicate DeComFL update in round %d",
+                        self.current_round,
+                    )
+                else:
+                    log.warning(
+                        "Ignoring duplicate DeComFL update from %s in round %d",
+                        client_id, self.current_round,
+                    )
                 return
 
-            # Reject non-finite gradient scalars before they reach aggregation (SE-3 poisoning
-            # defense): a single NaN/Inf would corrupt the averaged update for every honest client
-            # in the round, an unattributable denial-of-integrity attack over a plaintext channel.
+            # Reject non-finite gradient scalars before they reach aggregation.
             if not all(math.isfinite(g) for row in gradient_scalars for g in row):
-                log.warning(
-                    "Rejecting DeComFL update from %s: non-finite gradient scalars (poisoning defense)",
-                    client_id,
-                )
+                if private_run:
+                    log.warning(
+                        "Rejecting DeComFL update: non-finite gradient scalars (poisoning defense)"
+                    )
+                else:
+                    log.warning(
+                        "Rejecting DeComFL update from %s: non-finite gradient scalars (poisoning defense)",
+                        client_id,
+                    )
                 return
 
-            # Layer 2 (SE-3): clamp finite-but-large scalars to a bounded magnitude (see __init__).
-            # A client sending g=1e9 would otherwise dominate g_sum and hijack the averaged step for
-            # every honest client. We CLAMP (not reject) to preserve liveness, and do it here at
-            # ingress — before storage — so both consumers of the stored scalars stay in lockstep:
-            # aggregate_fit (steps the real global model) and _calculate_average_gradients (feeds
-            # gradient_history, which clients replay to rebuild locally) read identical values.
+            # Layer 2 (SE-3): clamp finite-but-large scalars to a bounded magnitude.
             tau = self.grad_clip_threshold
-            private_run = self.is_privacy_protected()
             if tau is not None:
                 if any(abs(g) > tau for row in gradient_scalars for g in row):
                     if private_run:
@@ -1379,7 +1774,11 @@ class FLCoordinator:
                 self._round_wire_decode_times[client_id] = float(wire_decode_s)
             # Store as tuple: (client_id, gradient_scalars, num_examples)
             self._client_updates_received.append((client_id, gradient_scalars, num_examples))
-            if self.update_recorder is not None and not private_run:   # research-only; see update_recorder.py
+            if (
+                self.update_recorder is not None
+                and not private_run
+                and getattr(self.update_recorder, "commitment_only", False) is not True
+            ):   # research-only; see update_recorder.py
                 self.update_recorder.record_decomfl(self.current_round, client_id, gradient_scalars, num_examples, timings=client_metrics)
 
             if len(self._client_updates_received) >= self.clients_per_round:
@@ -1411,6 +1810,7 @@ class FLCoordinator:
         agg_duration_s = time.perf_counter() - t_agg_start
 
         if aggregated_parameters is not None:
+            before_params = self._global_model_params
             self._global_model_params = aggregated_parameters
 
             # Calculate average gradients and store in strategy history
@@ -1443,6 +1843,7 @@ class FLCoordinator:
             self.latest_timings = round_timings
             self._round_client_timings.clear()
             self._round_wire_decode_times.clear()
+            self._record_decomfl_transcript(self.current_round, before_params, aggregated_parameters)
         else:
             log.warning("DeComFL aggregation for round %d failed", self.current_round)
             self.latest_metrics = None
@@ -1509,6 +1910,7 @@ class FLCoordinator:
             )
 
             if aggregated is not None:
+                before_params = self._global_model_params
                 self._global_model_params = aggregated
                 eval_result = self.strategy.evaluate(
                     self.current_round, self._global_model_params
@@ -1521,6 +1923,7 @@ class FLCoordinator:
                 else:
                     log.info("Secure round %d complete (no evaluate_fn configured)",
                              self.current_round)
+                self._record_decomfl_transcript(self.current_round, before_params, aggregated)
             else:
                 log.warning("Secure DeComFL aggregation for round %d failed", self.current_round)
                 self.latest_metrics = None

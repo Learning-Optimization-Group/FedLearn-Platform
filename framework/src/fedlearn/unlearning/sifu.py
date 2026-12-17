@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Optional, Seque
 
 import numpy as np
 
+from fedlearn.privacy.gdp_accountant import gdp_required_noise_multiplier
+
 if TYPE_CHECKING:
     from fedlearn.server.update_recorder import ClientUpdateRecorder
 
@@ -21,12 +23,8 @@ def _to_numpy_dict(parameters: Dict[str, Any]) -> Dict[str, np.ndarray]:
     return out
 
 
-def _normal_cdf(z: float) -> float:
-    return 0.5 * math.erfc(-z / math.sqrt(2.0))
-
-
 def calibrate_gaussian_sigma(sensitivity: float, epsilon: float, delta: float) -> float:
-    """Calibrate exact analytic Gaussian noise std (Balle & Wang, ICML '18) using stdlib math."""
+    """Calibrate exact analytic Gaussian noise std (Balle & Wang / GDP) via log-space bisection."""
     if sensitivity < 0.0 or not math.isfinite(sensitivity):
         raise ValueError("sensitivity must be finite and non-negative")
     if sensitivity == 0.0:
@@ -36,27 +34,13 @@ def calibrate_gaussian_sigma(sensitivity: float, epsilon: float, delta: float) -
     if not 0.0 < delta < 1.0 or not math.isfinite(delta):
         raise ValueError("delta must lie strictly in (0, 1)")
 
-    def delta_at(alpha: float) -> float:
-        if alpha <= 0.0:
-            return 0.0
-        return _normal_cdf(alpha * 0.5 - epsilon / alpha) - math.exp(epsilon) * _normal_cdf(
-            -alpha * 0.5 - epsilon / alpha
-        )
-
-    lo = 0.0
-    hi = max(1.0, math.sqrt(2.0 * epsilon))
-    while delta_at(hi) <= delta:
-        lo = hi
-        hi *= 2.0
-        if hi > 1e6:
-            break
-    for _ in range(96):
-        mid = 0.5 * (lo + hi)
-        if delta_at(mid) <= delta:
-            lo = mid
-        else:
-            hi = mid
-    return float(sensitivity / max(lo, 1e-12))
+    try:
+        z = gdp_required_noise_multiplier(epsilon, 1, delta)
+    except ValueError as exc:
+        if "needs no noise" in str(exc):
+            return float(sensitivity * 1e-6)
+        raise
+    return float(sensitivity * z)
 
 
 @dataclass(frozen=True)
@@ -68,6 +52,8 @@ class SIFUConfig:
     sensitivity_threshold: Optional[float] = 0.5
     max_sigma: Optional[float] = None
     default_lipschitz: float = 1.0
+    max_total_epsilon: Optional[float] = None
+    max_total_delta: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.epsilon <= 0.0 or not math.isfinite(self.epsilon):
@@ -82,6 +68,46 @@ class SIFUConfig:
             raise ValueError("max_sigma must be finite and non-negative")
         if self.default_lipschitz <= 0.0 or not math.isfinite(self.default_lipschitz):
             raise ValueError("default_lipschitz must be finite and positive")
+        if self.max_total_epsilon is not None and (
+            self.max_total_epsilon <= 0.0 or not math.isfinite(self.max_total_epsilon)
+        ):
+            raise ValueError("max_total_epsilon must be finite and positive")
+        if self.max_total_delta is not None and (
+            not 0.0 < self.max_total_delta < 1.0 or not math.isfinite(self.max_total_delta)
+        ):
+            raise ValueError("max_total_delta must lie strictly in (0, 1)")
+
+
+@dataclass
+class UnlearningLedger:
+    """Sequential composition ledger tracking cumulative SIFU unlearning privacy expenditure."""
+
+    cumulative_epsilon: float = 0.0
+    cumulative_delta: float = 0.0
+    cumulative_mu: float = 0.0
+    forgotten_clients_history: list[tuple[str, ...]] = field(default_factory=list)
+
+    def keys(self) -> tuple[str, ...]:
+        return ("cumulative_epsilon", "cumulative_delta", "cumulative_mu", "forgotten_clients_history")
+
+    def __getitem__(self, key: str) -> Any:
+        if key not in self.keys():
+            raise KeyError(key)
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key) if key in self.keys() else default
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key in self.keys()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cumulative_epsilon": self.cumulative_epsilon,
+            "cumulative_delta": self.cumulative_delta,
+            "cumulative_mu": self.cumulative_mu,
+            "forgotten_clients_history": [list(t) for t in self.forgotten_clients_history],
+        }
 
 
 @dataclass(frozen=True)
@@ -118,6 +144,25 @@ class SIFUResult:
         }
 
 
+def _delta_norm_from_prior(
+    client_state: Dict[str, np.ndarray],
+    prior_state: Dict[str, np.ndarray],
+    round_num: int,
+    client_id: str,
+) -> float:
+    sq = 0.0
+    for k, val in client_state.items():
+        arr = val.astype(np.float64, copy=False)
+        if k in prior_state:
+            if arr.shape != prior_state[k].shape:
+                raise ValueError(f"shape mismatch for {k!r} in round {round_num} client {client_id!r}")
+            diff = arr - prior_state[k].astype(np.float64, copy=False)
+        else:
+            diff = arr
+        sq += float(np.sum(diff * diff))
+    return float(math.sqrt(sq))
+
+
 class SIFUUnlearner:
     """Tracks per-round client sensitivities and executes SIFU checkpoint rollback + Gaussian noise."""
 
@@ -133,6 +178,7 @@ class SIFUUnlearner:
         self._round_lipschitz: dict[int, float] = {}
         self._checkpoints: dict[int, Dict[str, np.ndarray]] = {}
         self._latest_round: int = 0
+        self.unlearning_ledger = UnlearningLedger()
 
     @classmethod
     def from_recorder(
@@ -142,29 +188,67 @@ class SIFUUnlearner:
         config: Optional[SIFUConfig] = None,
         lipschitz_factor: float = 1.0,
         weight_by_examples: bool = True,
+        updates_are_deltas: Optional[bool] = None,
     ) -> SIFUUnlearner:
         """Build a SIFUUnlearner directly from an indexed ClientUpdateRecorder."""
         unlearner = cls(config=config, recorder=recorder)
         checkpoints = recorder.list_checkpoints()
-        all_rounds = sorted(
-            {ckpt.round_number for ckpt in checkpoints}
-            | {
-                d.round_number
-                for cid in recorder.all_client_ids()
-                for d in recorder.get_client_history(cid)
-            }
-        )
+        digest_rounds = {
+            d.round_number
+            for cid in recorder.all_client_ids()
+            for d in recorder.get_client_history(cid)
+        }
+        if any(r < 1 for r in digest_rounds):
+            bad_rounds = sorted(r for r in digest_rounds if r < 1)
+            raise ValueError(f"client update digests must have round_number >= 1, got {bad_rounds}")
+
+        all_rounds = sorted({ckpt.round_number for ckpt in checkpoints} | digest_rounds)
         for r in all_rounds:
             if r < 1:
+                if r == 0:
+                    unlearner._latest_round = max(unlearner._latest_round, 0)
                 continue
             digests = recorder.get_round_digests(r)
             if not digests:
                 unlearner.record_round(r, {}, lipschitz_factor=lipschitz_factor)
                 continue
+
+            prior_state: Optional[Dict[str, np.ndarray]] = None
+            has_model_digests = any(d.kind == "model" for d in digests)
+            if updates_are_deltas is False and has_model_digests:
+                if recorder.get_checkpoint(r - 1) is None:
+                    raise ValueError(
+                        f"checkpoint for round {r - 1} is required to recover client deltas when updates_are_deltas=False"
+                    )
+                _, prior_state = recorder.rollback_to_checkpoint(r - 1)
+            elif updates_are_deltas is None and any(
+                d.kind == "model" and d.sensitivity is None for d in digests
+            ):
+                if recorder.get_checkpoint(r - 1) is not None:
+                    _, prior_state = recorder.rollback_to_checkpoint(r - 1)
+
             total_ex = sum(max(1, d.num_examples) for d in digests)
             round_map: dict[str, float] = {}
             for d in digests:
-                base_sens = d.sensitivity if d.sensitivity is not None else d.l2_norm
+                if updates_are_deltas is True:
+                    base_sens = float(d.sensitivity) if d.sensitivity is not None else float(d.l2_norm)
+                elif updates_are_deltas is False:
+                    if d.kind == "model" and prior_state is not None:
+                        base_sens = _delta_norm_from_prior(
+                            recorder.load_client_update(r, d.client_id), prior_state, r, d.client_id
+                        )
+                    else:
+                        base_sens = float(d.sensitivity) if d.sensitivity is not None else float(d.l2_norm)
+                else:
+                    if d.sensitivity is not None:
+                        base_sens = float(d.sensitivity)
+                    elif d.kind == "model" and prior_state is not None:
+                        base_sens = _delta_norm_from_prior(
+                            recorder.load_client_update(r, d.client_id), prior_state, r, d.client_id
+                        )
+                    else:
+                        base_sens = float(d.l2_norm)
+
                 weight = (max(1, d.num_examples) / float(total_ex)) if weight_by_examples else (1.0 / len(digests))
                 round_map[d.client_id] = float(base_sens * weight)
             unlearner.record_round(r, round_map, lipschitz_factor=lipschitz_factor)
@@ -298,6 +382,28 @@ class SIFUUnlearner:
             sensitivity_threshold=sensitivity_threshold,
             max_sigma=max_sigma,
         )
+
+        if sens > 0.0 and sigma > 0.0:
+            mu_step = float(sens / sigma)
+            eps_step = eps
+            delta_step = dlt
+        else:
+            mu_step = 0.0
+            eps_step = 0.0
+            delta_step = 0.0
+
+        next_eps = self.unlearning_ledger.cumulative_epsilon + eps_step
+        next_delta = self.unlearning_ledger.cumulative_delta + delta_step
+        next_mu = math.hypot(self.unlearning_ledger.cumulative_mu, mu_step)
+        if self.config.max_total_epsilon is not None and next_eps > self.config.max_total_epsilon + 1e-12:
+            raise ValueError(
+                f"cumulative unlearning epsilon {next_eps:.6g} exceeds max_total_epsilon {self.config.max_total_epsilon:.6g}"
+            )
+        if self.config.max_total_delta is not None and next_delta > self.config.max_total_delta + 1e-15:
+            raise ValueError(
+                f"cumulative unlearning delta {next_delta:.6g} exceeds max_total_delta {self.config.max_total_delta:.6g}"
+            )
+
         base_state = self._load_checkpoint_state(rollback_round)
         rng = np.random.default_rng(seed)
 
@@ -321,6 +427,11 @@ class SIFUUnlearner:
             )
             final_params = _to_numpy_dict(retrained)
             rounds_retrained = len(remaining)
+
+        self.unlearning_ledger.cumulative_epsilon = next_eps
+        self.unlearning_ledger.cumulative_delta = next_delta
+        self.unlearning_ledger.cumulative_mu = next_mu
+        self.unlearning_ledger.forgotten_clients_history.append(targets)
 
         cum_map = self.cumulative_sensitivities_by_round(targets)
         return SIFUResult(

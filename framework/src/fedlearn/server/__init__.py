@@ -6,7 +6,7 @@ from .server import start_server, ServerConfig
 from .decomfl_strategy import DeComFL
 
 # Strategy classes
-from .strategy import DPFedAvg, FedAvg, FedLoRA, FedProx, FedOpt
+from .strategy import DPFedAvg, FedAvg, FedLoRA, FedProx, FedOpt, is_strategy_privacy_protected
 from .ad_fedadam import ADFedAdam
 
 # Robust aggregation (FR-12): coordinate-wise median / trimmed-mean + norm clipping
@@ -36,7 +36,7 @@ _LAZY_EXPORTS = {
 
 __all__ = [
     "start_server", "ServerConfig", "DeComFL", "DPFedAvg", "FedAvg", "FedLoRA", "FedProx", "FedOpt",
-    "ADFedAdam", "RobustAggregator", *_LAZY_EXPORTS.keys(),
+    "ADFedAdam", "RobustAggregator", "is_strategy_privacy_protected", *_LAZY_EXPORTS.keys(),
 ]
 
 
