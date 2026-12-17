@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -65,6 +65,7 @@ class DPAdaptiveClipping:
         min_clip_norm: float = 1e-4,
         max_clip_norm: Optional[float] = None,
         seed: Optional[int] = None,
+        strict_dp: Optional[bool] = None,
     ):
         if initial_clip_norm <= 0:
             raise ValueError(f"initial_clip_norm must be positive, got {initial_clip_norm}")
@@ -85,6 +86,7 @@ class DPAdaptiveClipping:
         self.z_b = float(noise_multiplier)
         self.min_clip_norm = float(min_clip_norm)
         self.max_clip_norm = float(max_clip_norm) if max_clip_norm is not None else None
+        self.strict_dp = (self.z_b > 0.0) if strict_dp is None else bool(strict_dp)
 
         self._generator = torch.Generator()
         if seed is not None:
@@ -92,7 +94,7 @@ class DPAdaptiveClipping:
         else:
             self._generator.seed()
 
-        self.last_stats: Dict[str, float] = {}
+        self.last_stats: Dict[str, Optional[float]] = {}
 
     def _update_from_count(self, unclipped_count: float, raw_n: int, denom: float) -> float:
         raw_fraction = (unclipped_count / raw_n) if raw_n > 0 else 0.0
@@ -112,7 +114,7 @@ class DPAdaptiveClipping:
         self.last_stats = {
             "applied_clip_norm": self.clip_norm,
             "next_clip_norm": new_clip,
-            "raw_unclipped_fraction": raw_fraction,
+            "raw_unclipped_fraction": None if self.strict_dp else raw_fraction,
             "noisy_unclipped_fraction": noisy_fraction,
             "indicator_noise_std": noise_std,
         }
@@ -150,6 +152,52 @@ class DPAdaptiveClipping:
         if self.z_b == 0.0:
             return [math.inf for _ in target_orders]
         return compute_rdp(sample_rate, self.z_b, 1, target_orders)
+
+    def compose_into_accountant(
+        self,
+        accountant: Any,
+        *,
+        sample_rate: float = 1.0,
+        steps: int = 1,
+    ) -> Any:
+        """Compose ``steps`` rounds of the indicator release (z_b) into an accountant or privacy filter.
+
+        Supports :class:`~fedlearn.privacy.dp_accountant.RDPAccountant`,
+        :class:`~fedlearn.privacy.pld_accountant.PLDAccountant`, and
+        :class:`~fedlearn.privacy.adaptive_filter.MartingalePrivacyFilter`.
+        """
+        if self.z_b <= 0.0:
+            raise ValueError("Cannot compose indicator privacy budget when noise_multiplier == 0.0.")
+        if not (0.0 <= sample_rate <= 1.0):
+            raise ValueError(f"sample_rate must be in [0, 1], got {sample_rate!r}")
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+            raise ValueError(f"steps must be a non-negative integer, got {steps!r}")
+        if steps == 0:
+            return accountant
+
+        if hasattr(accountant, "can_spend") and hasattr(accountant, "step"):
+            from fedlearn.privacy.adaptive_filter import RoundPrivacyCharge
+
+            base_round = int(getattr(accountant, "rounds_completed", 0))
+            for i in range(steps):
+                charge = RoundPrivacyCharge(
+                    round_idx=base_round + i + 1,
+                    noise_multiplier=self.z_b,
+                    sample_rate=float(sample_rate),
+                    clip_norm=1.0,
+                    sensitivity=1.0,
+                )
+                accountant.step(charge)
+            return accountant
+
+        if hasattr(accountant, "step"):
+            accountant.step(noise_multiplier=self.z_b, sample_rate=float(sample_rate), num_steps=int(steps))
+            return accountant
+
+        raise TypeError(
+            f"accountant {type(accountant).__name__!r} must implement step(...) "
+            f"(RDPAccountant, PLDAccountant, or MartingalePrivacyFilter)."
+        )
 
     def clip_deltas(
         self, deltas: Sequence["OrderedDict[str, torch.Tensor]"]

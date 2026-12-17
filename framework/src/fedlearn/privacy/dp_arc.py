@@ -243,6 +243,11 @@ class DPAdaptiveRobustClipper:
         denom = float(cohort_size if cohort_size is not None and cohort_size > 0 else n)
 
         applied = self._clip_norm
+        raw_frac = (
+            (sum(1.0 for x in client_norms if x <= applied) / float(n) if n > 0 else 0.0)
+            if not dp_active
+            else None
+        )
         if self.config.mode == "indicator":
             if dp_active and self.config.indicator_noise_multiplier <= 0.0:
                 raise ValueError("DP-ARC indicator mode requires indicator_noise_multiplier > 0 under DP.")
@@ -252,13 +257,9 @@ class DPAdaptiveRobustClipper:
             else:
                 next_c = self._indicator_clipper.step(client_norms, cohort_size=int(round(denom)))
             self._clip_norm = next_c
-            raw_frac = self._indicator_clipper.last_stats.get("raw_unclipped_fraction")
             noisy_frac = self._indicator_clipper.last_stats.get("noisy_unclipped_fraction")
         else:
             next_c = self._clip_norm
-            raw_frac = (
-                sum(1.0 for x in client_norms if x <= applied) / float(n) if n > 0 else 0.0
-            )
             noisy_frac = None
 
         self.round_count += 1
@@ -274,7 +275,7 @@ class DPAdaptiveRobustClipper:
                 float(self.config.quantile_epsilon) if self.config.mode == "trimmed_quantile" else None
             ),
             "noisy_unclipped_fraction": noisy_frac,
-            "raw_unclipped_fraction": None if dp_active else raw_frac,
+            "raw_unclipped_fraction": raw_frac,
         }
         self.last_stats = stats
         self.history.append(dict(stats))

@@ -352,8 +352,9 @@ def _build_pld_from_cdf(
         raise ValueError(f"Invalid PLD support [{y_min}, {y_max}]")
     eff_dy = float(dy)
     span = y_max - y_min
-    if span > 0.0 and int(math.ceil(span / eff_dy)) + 2 > max_grid_points // 2:
-        eff_dy = span / float(max(16, (max_grid_points // 2) - 2))
+    max_pts = max(16, (max_grid_points // 2) - 2)
+    while span > 0.0 and int(math.ceil(span / eff_dy)) + 2 > max_pts:
+        eff_dy *= 2.0
 
     k_min = int(math.floor(y_min / eff_dy))
     k_max = int(math.ceil(y_max / eff_dy))

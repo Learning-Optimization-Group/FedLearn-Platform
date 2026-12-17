@@ -34,9 +34,11 @@ deltas, and a CPU generator keeps the noise reproducible regardless of the aggre
 """
 
 import math
+import os
 from collections import OrderedDict
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 
 # Reuse the exact same global-L2-norm clip the robust-aggregation path (FR-12) uses, so DP clipping
@@ -54,6 +56,83 @@ _REPLACE_ONE_RULES = ("mean", "trimmed_mean", "centered_clip")
 # in units of S/N. Add/remove holds only over a fixed public denominator: dividing by a cohort size that
 # depends on who took part makes one removal move the mean by up to 2S/N (tests/test_dp_adjacency.py).
 ADJACENCY_SENSITIVITY_FACTOR = {"add_remove": 1.0, "replace_one": 2.0}
+
+_CSPRNG_CHUNK_PAIRS = 524_288  # 524k float64 pairs = ~8 MiB per os.urandom chunk
+_INV_2_53 = 2.0 ** -53
+_TWO_PI = 2.0 * math.pi
+
+
+def sample_gaussian_noise(
+    shape: Tuple[int, ...],
+    std: float,
+    *,
+    generator: Optional[torch.Generator] = None,
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+    csprng: bool = False,
+    high_precision: bool = False,
+) -> torch.Tensor:
+    """Sample Gaussian noise N(0, std^2) with optional CSPRNG and float64 Box-Muller snapping resistance.
+
+    Args:
+        shape: Output tensor shape.
+        std: Standard deviation (>= 0).
+        generator: Optional torch.Generator used when ``csprng=False``.
+        device: Target torch device.
+        dtype: Target torch dtype (default ``torch.float32``).
+        csprng: If True, draw 53-bit uniform variates from ``os.urandom`` and transform via
+            double-precision Box-Muller before casting to ``dtype`` (snapping-resistant).
+        high_precision: If True (and ``csprng=False``), draw float64 uniforms from ``generator``
+            and transform via float64 Box-Muller before casting to ``dtype``.
+    """
+    if std is None or not math.isfinite(std) or std < 0.0:
+        raise ValueError(f"std must be finite and >= 0, got {std!r}")
+    if float(std) == 0.0:
+        return torch.zeros(shape, dtype=dtype, device=device)
+
+    if csprng:
+        numel = math.prod(shape) if shape else 1
+        out_np = np.empty(numel, dtype=np.float64)
+        pos = 0
+        while pos < numel:
+            rem = numel - pos
+            n_pairs = min(_CSPRNG_CHUNK_PAIRS, (rem + 1) // 2)
+            raw = np.frombuffer(os.urandom(16 * n_pairs), dtype=np.uint64)
+            u = ((raw >> np.uint64(11)).astype(np.float64) + 0.5) * _INV_2_53
+            u1 = u[:n_pairs]
+            u2 = u[n_pairs:]
+            r = np.sqrt(-2.0 * np.log(u1))
+            theta = _TWO_PI * u2
+            z = np.empty(2 * n_pairs, dtype=np.float64)
+            z[0::2] = r * np.cos(theta)
+            z[1::2] = r * np.sin(theta)
+            take = min(rem, 2 * n_pairs)
+            out_np[pos : pos + take] = float(std) * z[:take]
+            pos += take
+        t64 = torch.from_numpy(out_np).reshape(shape)
+        return t64.to(device=device, dtype=dtype)
+
+    if generator is None:
+        generator = torch.Generator()
+        generator.seed()
+
+    if high_precision:
+        numel = math.prod(shape) if shape else 1
+        n_pairs = (numel + 1) // 2
+        u = torch.empty(2 * n_pairs, dtype=torch.float64).uniform_(0.0, 1.0, generator=generator)
+        u1 = torch.clamp(u[:n_pairs], min=_INV_2_53)
+        u2 = u[n_pairs:]
+        r = torch.sqrt(-2.0 * torch.log(u1))
+        theta = _TWO_PI * u2
+        z = torch.empty(2 * n_pairs, dtype=torch.float64)
+        z[0::2] = r * torch.cos(theta)
+        z[1::2] = r * torch.sin(theta)
+        t64 = (float(std) * z[:numel]).reshape(shape)
+        return t64.to(device=device, dtype=dtype)
+
+    noise = torch.empty(shape, dtype=dtype, device=device)
+    noise.normal_(mean=0.0, std=float(std), generator=generator)
+    return noise
 
 
 def replace_one_sensitivity(
@@ -145,6 +224,17 @@ def _clipped_deltas(results, global_params, keys, clip_norm):
 clipped_deltas = _clipped_deltas
 
 
+def _extract_reference(
+    global_params: "OrderedDict[str, torch.Tensor]", keys: Sequence[str]
+) -> "OrderedDict[str, torch.Tensor]":
+    ref: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+    for k in keys:
+        if k not in global_params:
+            raise KeyError(f"aggregatable key {k!r} missing from global_params.")
+        ref[k] = global_params[k].detach().float().cpu()
+    return ref
+
+
 def dp_aggregate(
     results: Sequence[tuple],
     global_params: "OrderedDict[str, torch.Tensor]",
@@ -154,6 +244,10 @@ def dp_aggregate(
     generator: Optional[torch.Generator] = None,
     adjacency: str = "add_remove",
     public_cohort: Optional[int] = None,
+    fixed_denominator: Optional[float] = None,
+    strict_cohort_check: bool = False,
+    csprng_noise: bool = False,
+    high_precision_noise: bool = False,
 ) -> "OrderedDict[str, torch.Tensor]":
     """Central-DP aggregation of adapter deltas over the aggregatable keys only.
 
@@ -167,69 +261,111 @@ def dp_aggregate(
         aggregatable_keys: the client keys to privatise (adapter ``B`` + head) — every client key
             that is NOT a frozen ``lora_A`` key. Clipping and noise touch ONLY these keys.
         clip_norm: the L2 clip bound ``S`` (> 0), applied jointly to each client's delta.
-        noise_multiplier: ``z`` (>= 0). Per-coordinate Gaussian std is ``c*z*S/N`` with ``c`` from
+        noise_multiplier: ``z`` (>= 0). Per-coordinate Gaussian std is ``c*z*S/denom`` with ``c`` from
             :data:`ADJACENCY_SENSITIVITY_FACTOR`; ``z=0`` => no noise (deterministic clip + uniform
             average).
         generator: optional :class:`torch.Generator` for reproducible noise; ``None`` => fresh
             entropy.
         adjacency: ``"add_remove"`` (default) or ``"replace_one"``: the neighbour relation the
             accounted epsilon refers to.
-        public_cohort: the fixed, public cohort size the denominator must equal. When given, a call
-            with any other number of updates is refused, since the mean's sensitivity would no
-            longer be the calibrated one. ``None`` skips the check (offline callers that fix ``N``
-            themselves).
+        public_cohort: the fixed, public cohort size. Under ``replace_one``, a call with a different
+            update count is refused. Under ``add_remove``, unless ``strict_cohort_check=True``,
+            a varying update count (including empty) divides by ``fixed_denominator`` or
+            ``public_cohort`` without acting as a presence oracle.
+        fixed_denominator: explicit public denominator ``D`` (> 0) overriding ``public_cohort`` / ``n``.
+        strict_cohort_check: if True under ``add_remove``, enforce ``len(results) == public_cohort``.
+        csprng_noise: if True, draw snapping-resistant Gaussian noise via ``os.urandom`` float64 Box-Muller.
+        high_precision_noise: if True (when ``csprng_noise=False``), use float64 Box-Muller with ``generator``.
 
     Returns:
         ``OrderedDict`` ``{k: global_params[k] + mean_delta[k]}`` for ``k`` in ``aggregatable_keys``
         (in that order), as float32 CPU tensors. Frozen keys are the caller's to re-attach.
 
     Raises:
-        ValueError: on empty ``results``, non-positive ``clip_norm``, negative ``noise_multiplier``,
-            empty ``aggregatable_keys``, an unknown ``adjacency``, or a cohort that differs from
-            ``public_cohort``.
+        ValueError: on invalid bounds, empty ``results`` without a public denominator, empty
+            ``aggregatable_keys``, an unknown ``adjacency``, or a strict cohort mismatch.
         KeyError: if a key is missing from ``global_params`` or from a client's params.
     """
     if adjacency not in ADJACENCY_SENSITIVITY_FACTOR:
         raise ValueError(f"adjacency must be one of {sorted(ADJACENCY_SENSITIVITY_FACTOR)}, got {adjacency!r}")
-    if not results:
-        raise ValueError("dp_aggregate requires at least one client update.")
     if clip_norm is None or not math.isfinite(clip_norm) or clip_norm <= 0:
         raise ValueError(f"clip_norm (S) must be positive and finite, got {clip_norm}")
     if noise_multiplier is None or not math.isfinite(noise_multiplier) or noise_multiplier < 0:
         raise ValueError(f"noise_multiplier (z) must be finite and >= 0, got {noise_multiplier}")
+    if fixed_denominator is not None and (not math.isfinite(fixed_denominator) or fixed_denominator <= 0):
+        raise ValueError(f"fixed_denominator must be positive and finite, got {fixed_denominator}")
+    if public_cohort is not None and (not math.isfinite(public_cohort) or public_cohort < 1):
+        raise ValueError(f"public_cohort must be >= 1 and finite, got {public_cohort}")
 
     keys = list(aggregatable_keys)
     if not keys:
         raise ValueError("dp_aggregate requires at least one aggregatable key.")
 
-    ref, clipped_deltas = _clipped_deltas(results, global_params, keys, clip_norm)
-    n = len(clipped_deltas)
-    if public_cohort is not None and n != public_cohort:
-        raise ValueError(
-            f"dp_aggregate received {n} client updates but the public cohort is {public_cohort}: the "
-            f"noise is calibrated for a fixed denominator, so releasing on a different cohort size "
-            f"would understate epsilon."
-        )
+    has_public_denom = (fixed_denominator is not None) or (public_cohort is not None)
+    if adjacency == "replace_one":
+        if not results:
+            raise ValueError("dp_aggregate requires at least one client update.")
+        ref, clipped_list = _clipped_deltas(results, global_params, keys, clip_norm)
+        n = len(clipped_list)
+        if public_cohort is not None and n != public_cohort:
+            raise ValueError(
+                f"dp_aggregate received {n} client updates but the public cohort is {public_cohort}: the "
+                f"noise is calibrated for a fixed denominator, so releasing on a different cohort size "
+                f"would understate epsilon."
+            )
+        denom = float(fixed_denominator) if fixed_denominator is not None else float(n)
+    else:  # add_remove
+        if has_public_denom:
+            if strict_cohort_check:
+                if not results:
+                    raise ValueError("dp_aggregate requires at least one client update.")
+                ref, clipped_list = _clipped_deltas(results, global_params, keys, clip_norm)
+                n = len(clipped_list)
+                if public_cohort is not None and n != public_cohort:
+                    raise ValueError(
+                        f"dp_aggregate received {n} client updates but the public cohort is {public_cohort}: the "
+                        f"noise is calibrated for a fixed denominator, so releasing on a different cohort size "
+                        f"would understate epsilon."
+                    )
+            else:
+                if results:
+                    ref, clipped_list = _clipped_deltas(results, global_params, keys, clip_norm)
+                else:
+                    ref = _extract_reference(global_params, keys)
+                    clipped_list = []
+            denom = float(fixed_denominator if fixed_denominator is not None else public_cohort)
+        else:
+            if not results:
+                raise ValueError("dp_aggregate requires at least one client update.")
+            ref, clipped_list = _clipped_deltas(results, global_params, keys, clip_norm)
+            denom = float(len(clipped_list))
 
     # Sum of per-client CLIPPED deltas over the aggregatable keys.
     sum_delta: "OrderedDict[str, torch.Tensor]" = OrderedDict(
         (k, torch.zeros_like(ref[k])) for k in keys
     )
-    for clipped in clipped_deltas:
+    for clipped in clipped_list:
         for k in keys:
             sum_delta[k] = sum_delta[k] + clipped[k]
 
-    # Uniform average (1/N) + Gaussian noise N(0, (c*z*S/N)^2) per coordinate on the aggregatable keys.
-    std = ADJACENCY_SENSITIVITY_FACTOR[adjacency] * float(noise_multiplier) * float(clip_norm) / n
-    if generator is None and std > 0.0:
+    # Uniform average (1/denom) + Gaussian noise N(0, (c*z*S/denom)^2) per coordinate on the aggregatable keys.
+    std = ADJACENCY_SENSITIVITY_FACTOR[adjacency] * float(noise_multiplier) * float(clip_norm) / denom
+    if generator is None and std > 0.0 and not csprng_noise:
         generator = torch.Generator()
         generator.seed()
     out: "OrderedDict[str, torch.Tensor]" = OrderedDict()
     for k in keys:
-        mean_delta = sum_delta[k] / n
+        mean_delta = sum_delta[k] / denom
         if std > 0.0:
-            noise = torch.empty_like(mean_delta)
-            noise.normal_(mean=0.0, std=std, generator=generator)
+            noise = sample_gaussian_noise(
+                mean_delta.shape,
+                std,
+                generator=generator,
+                device=mean_delta.device,
+                dtype=mean_delta.dtype,
+                csprng=csprng_noise,
+                high_precision=high_precision_noise,
+            )
             mean_delta = mean_delta + noise
         out[k] = ref[k] + mean_delta
         if "running_var" in k or k.endswith(".var"):
@@ -247,52 +383,123 @@ def dp_robust_aggregate(
     trim_ratio: float = 0.0,
     centered_clip_tau: Optional[float] = None,
     generator: Optional[torch.Generator] = None,
+    adjacency: str = "replace_one",
+    public_cohort: Optional[int] = None,
+    fixed_denominator: Optional[float] = None,
+    csprng_noise: bool = False,
+    high_precision_noise: bool = False,
 ) -> "OrderedDict[str, torch.Tensor]":
-    """Central DP over a clipped mean, coordinate-wise trimmed mean, or centered clipping, under replace-one adjacency.
+    """Central DP over a clipped mean, coordinate-wise trimmed mean, or centered clipping.
 
-    Clips each client's delta jointly to L2 norm ``S``, aggregates with ``rule`` (``"mean"``,
-    ``"trimmed_mean"``, or ``"centered_clip"``, unweighted), then adds Gaussian noise with per-coordinate std
-    ``z * replace_one_sensitivity(rule, n, S, trim_ratio, centered_clip_tau)``. Using one adjacency keeps
-    comparison matched at the same ``z``; the accountant's ``z`` is sensitivity-normalized, so it carries
-    over unchanged.
-
-    Args mirror :func:`dp_aggregate`, plus ``rule``, ``trim_ratio``, and ``centered_clip_tau``.
-
-    Returns:
-        ``OrderedDict`` ``{k: global_params[k] + aggregate[k]}`` for ``k`` in ``aggregatable_keys``
-        (in that order), as float32 CPU tensors. Frozen keys are the caller's to re-attach.
-
-    Raises:
-        ValueError: on empty ``results``, negative ``noise_multiplier``, empty ``aggregatable_keys``,
-            a non-finite client delta, or any configuration :func:`replace_one_sensitivity` rejects.
-        KeyError: if a key is missing from ``global_params`` or from a client's params.
+    Supports ``replace_one`` adjacency (all three rules, enforcing ``len(results) == public_cohort``
+    when ``public_cohort`` is set) and ``add_remove`` adjacency (``mean`` and ``centered_clip``,
+    requiring an explicit ``public_cohort`` or ``fixed_denominator`` and supporting arbitrary
+    including empty participant counts without leaking presence).
     """
-    if not results:
-        raise ValueError("dp_robust_aggregate requires at least one client update.")
+    if adjacency not in ADJACENCY_SENSITIVITY_FACTOR:
+        raise ValueError(f"adjacency must be one of {sorted(ADJACENCY_SENSITIVITY_FACTOR)}, got {adjacency!r}")
     if noise_multiplier is None or not math.isfinite(noise_multiplier) or noise_multiplier < 0:
         raise ValueError(f"noise_multiplier (z) must be finite and >= 0, got {noise_multiplier}")
+    if clip_norm is None or not math.isfinite(clip_norm) or clip_norm <= 0:
+        raise ValueError(f"clip_norm (S) must be positive and finite, got {clip_norm}")
+    if fixed_denominator is not None and (not math.isfinite(fixed_denominator) or fixed_denominator <= 0):
+        raise ValueError(f"fixed_denominator must be positive and finite, got {fixed_denominator}")
+    if public_cohort is not None and (not math.isfinite(public_cohort) or public_cohort < 1):
+        raise ValueError(f"public_cohort must be >= 1 and finite, got {public_cohort}")
+
     keys = list(aggregatable_keys)
     if not keys:
         raise ValueError("dp_robust_aggregate requires at least one aggregatable key.")
 
-    sensitivity = replace_one_sensitivity(
-        rule, len(results), clip_norm, trim_ratio, centered_clip_tau=centered_clip_tau
-    )
-    ref, clipped_deltas = _clipped_deltas(results, global_params, keys, clip_norm)
+    if adjacency == "add_remove":
+        if rule not in ("mean", "centered_clip"):
+            raise ValueError(
+                f"dp_robust_aggregate under 'add_remove' adjacency only supports ('mean', 'centered_clip'), got {rule!r}"
+            )
+        if fixed_denominator is None and public_cohort is None:
+            raise ValueError(
+                "dp_robust_aggregate under 'add_remove' adjacency requires explicit public_cohort or fixed_denominator."
+            )
+        denom = float(fixed_denominator if fixed_denominator is not None else public_cohort)
+        eff_clip = (
+            min(float(clip_norm), float(centered_clip_tau))
+            if (rule == "centered_clip" and centered_clip_tau is not None and centered_clip_tau > 0)
+            else float(clip_norm)
+        )
+        sensitivity = eff_clip / denom
+        std = float(noise_multiplier) * sensitivity
+        if generator is None and std > 0.0 and not csprng_noise:
+            generator = torch.Generator()
+            generator.seed()
+        if results:
+            ref, clipped_list = _clipped_deltas(results, global_params, keys, eff_clip)
+        else:
+            ref = _extract_reference(global_params, keys)
+            clipped_list = []
+
+        sum_delta: "OrderedDict[str, torch.Tensor]" = OrderedDict(
+            (k, torch.zeros_like(ref[k])) for k in keys
+        )
+        for c in clipped_list:
+            for k in keys:
+                sum_delta[k] = sum_delta[k] + c[k]
+
+        out: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+        for k in keys:
+            agg = sum_delta[k] / denom
+            if std > 0.0:
+                agg = agg + sample_gaussian_noise(
+                    agg.shape,
+                    std,
+                    generator=generator,
+                    device=agg.device,
+                    dtype=agg.dtype,
+                    csprng=csprng_noise,
+                    high_precision=high_precision_noise,
+                )
+            out[k] = ref[k] + agg
+            if "running_var" in k or k.endswith(".var"):
+                out[k] = torch.clamp(out[k], min=1e-6)
+        return out
+
+    # replace_one adjacency
+    if not results:
+        raise ValueError("dp_robust_aggregate requires at least one client update.")
+    n = len(results)
+    if public_cohort is not None and n != public_cohort:
+        raise ValueError(
+            f"dp_robust_aggregate received {n} client updates but the public cohort is {public_cohort}: "
+            f"releasing on a mismatched cohort violates replace_one sensitivity."
+        )
+    if fixed_denominator is not None:
+        if rule not in ("mean", "centered_clip"):
+            raise ValueError(f"dp_robust_aggregate does not support fixed_denominator with rule={rule!r}.")
+        eff_clip = (
+            min(float(clip_norm), float(centered_clip_tau))
+            if (rule == "centered_clip" and centered_clip_tau is not None and centered_clip_tau > 0)
+            else float(clip_norm)
+        )
+        sensitivity = 2.0 * eff_clip / float(fixed_denominator)
+        ref, clipped_list = _clipped_deltas(results, global_params, keys, eff_clip)
+    else:
+        sensitivity = replace_one_sensitivity(
+            rule, n, clip_norm, trim_ratio, centered_clip_tau=centered_clip_tau
+        )
+        ref, clipped_list = _clipped_deltas(results, global_params, keys, clip_norm)
 
     std = float(noise_multiplier) * sensitivity
-    if generator is None and std > 0.0:
+    if generator is None and std > 0.0 and not csprng_noise:
         generator = torch.Generator()
         generator.seed()
-    out: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+    out = OrderedDict()
 
-    if rule == "centered_clip":
+    if rule == "centered_clip" and fixed_denominator is None:
         eff_tau = (
             min(float(clip_norm), float(centered_clip_tau))
             if (centered_clip_tau is not None and centered_clip_tau > 0)
             else float(clip_norm)
         )
-        flat = torch.stack([torch.cat([c[k].reshape(-1) for k in keys]) for c in clipped_deltas], dim=0)
+        flat = torch.stack([torch.cat([c[k].reshape(-1) for k in keys]) for c in clipped_list], dim=0)
         reduced = centered_clip(flat, centre=torch.zeros_like(flat[0]), tau=eff_tau, iterations=1)
         offset = 0
         for k in keys:
@@ -300,26 +507,39 @@ def dp_robust_aggregate(
             agg = reduced[offset:offset + numel].reshape(ref[k].shape).clone()
             offset += numel
             if std > 0.0:
-                noise = torch.empty_like(agg)
-                noise.normal_(mean=0.0, std=std, generator=generator)
-                agg = agg + noise
+                agg = agg + sample_gaussian_noise(
+                    agg.shape,
+                    std,
+                    generator=generator,
+                    device=agg.device,
+                    dtype=agg.dtype,
+                    csprng=csprng_noise,
+                    high_precision=high_precision_noise,
+                )
             out[k] = ref[k] + agg
             if "running_var" in k or k.endswith(".var"):
                 out[k] = torch.clamp(out[k], min=1e-6)
         return out
 
+    denom_rep = float(fixed_denominator) if fixed_denominator is not None else float(len(clipped_list))
     for k in keys:
-        stacked = torch.stack([c[k] for c in clipped_deltas], dim=0)
-        if rule == "mean":
-            agg = stacked.mean(dim=0)
+        stacked = torch.stack([c[k] for c in clipped_list], dim=0)
+        if rule == "mean" or (rule == "centered_clip" and fixed_denominator is not None):
+            agg = stacked.sum(dim=0) / denom_rep
         elif rule == "trimmed_mean":
             agg = trimmed_mean(stacked, trim_ratio)
         else:
             raise ValueError(f"rule must be one of {_REPLACE_ONE_RULES}, got {rule!r}")
         if std > 0.0:
-            noise = torch.empty_like(agg)
-            noise.normal_(mean=0.0, std=std, generator=generator)
-            agg = agg + noise
+            agg = agg + sample_gaussian_noise(
+                agg.shape,
+                std,
+                generator=generator,
+                device=agg.device,
+                dtype=agg.dtype,
+                csprng=csprng_noise,
+                high_precision=high_precision_noise,
+            )
         out[k] = ref[k] + agg
         if "running_var" in k or k.endswith(".var"):
             out[k] = torch.clamp(out[k], min=1e-6)

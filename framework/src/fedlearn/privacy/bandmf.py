@@ -384,6 +384,9 @@ class BandMFNoiseCorrelator:
         keys: Sequence[str],
         base_std: float,
         generator: Optional[torch.Generator] = None,
+        *,
+        csprng: bool = False,
+        high_precision: bool = False,
     ) -> "OrderedDict[str, torch.Tensor]":
         """Generate correlated perturbation xi_t matching ``ref_shapes[k]`` for ``k`` in ``keys``.
 
@@ -399,9 +402,11 @@ class BandMFNoiseCorrelator:
             self.round_count += 1
             return xi
 
-        if generator is None:
+        if generator is None and not csprng:
             generator = torch.Generator()
             generator.seed()
+
+        from fedlearn.privacy.dp_mechanism import sample_gaussian_noise
 
         z_std = float(base_std) * self.sensitivity_factor()
         theta0 = float(self.coeffs[0])
@@ -409,8 +414,15 @@ class BandMFNoiseCorrelator:
         hist_list = list(self._history)
         hist_len = len(hist_list)
         for k in keys:
-            z_t = torch.empty(ref_shapes[k].shape, dtype=torch.float32, device=ref_shapes[k].device)
-            z_t.normal_(mean=0.0, std=z_std, generator=generator)
+            z_t = sample_gaussian_noise(
+                ref_shapes[k].shape,
+                z_std,
+                generator=generator,
+                device=ref_shapes[k].device,
+                dtype=torch.float32,
+                csprng=csprng,
+                high_precision=high_precision,
+            )
             acc = z_t
             for j in range(1, min(self.bandwidth, hist_len + 1)):
                 prev = hist_list[-j][k]
@@ -427,10 +439,15 @@ class BandMFNoiseCorrelator:
         shape: Tuple[int, ...],
         base_std: float,
         generator: Optional[torch.Generator] = None,
+        *,
+        csprng: bool = False,
+        high_precision: bool = False,
     ) -> torch.Tensor:
         """Convenience single-tensor wrapper around :meth:`step_dict`."""
         ref = OrderedDict([("_", torch.zeros(shape, dtype=torch.float32))])
-        return self.step_dict(ref, ["_"], base_std, generator=generator)["_"]
+        return self.step_dict(
+            ref, ["_"], base_std, generator=generator, csprng=csprng, high_precision=high_precision
+        )["_"]
 
 
 class BLTMechanism:
@@ -530,6 +547,9 @@ class BLTMechanism:
         keys: Sequence[str],
         base_std: float,
         generator: Optional[torch.Generator] = None,
+        *,
+        csprng: bool = False,
+        high_precision: bool = False,
     ) -> "OrderedDict[str, torch.Tensor]":
         """Stream exact correlated perturbation xi_t = (B^{-1} Z)_t using O(b) buffer states."""
         if not (math.isfinite(base_std) and base_std >= 0.0):
@@ -549,15 +569,24 @@ class BLTMechanism:
             self.round_count += 1
             return xi
 
-        if generator is None:
+        if generator is None and not csprng:
             generator = torch.Generator()
             generator.seed()
+
+        from fedlearn.privacy.dp_mechanism import sample_gaussian_noise
 
         z_std = float(base_std) * self.sensitivity_factor()
         xi: "OrderedDict[str, torch.Tensor]" = OrderedDict()
         for k in keys:
-            z_t = torch.empty(ref_shapes[k].shape, dtype=torch.float32, device=ref_shapes[k].device)
-            z_t.normal_(mean=0.0, std=z_std, generator=generator)
+            z_t = sample_gaussian_noise(
+                ref_shapes[k].shape,
+                z_std,
+                generator=generator,
+                device=ref_shapes[k].device,
+                dtype=torch.float32,
+                csprng=csprng,
+                high_precision=high_precision,
+            )
             # B = scale * (I + sum_m w_m T_{lam_m}), so Z_t / scale = xi_t + sum_m w_m s_{t,m}
             rhs = z_t / self.scale
             for m in range(self.num_buffers):
@@ -575,10 +604,15 @@ class BLTMechanism:
         shape: Tuple[int, ...],
         base_std: float,
         generator: Optional[torch.Generator] = None,
+        *,
+        csprng: bool = False,
+        high_precision: bool = False,
     ) -> torch.Tensor:
         """Convenience single-tensor wrapper around :meth:`step_dict`."""
         ref = OrderedDict([("_", torch.zeros(shape, dtype=torch.float32))])
-        return self.step_dict(ref, ["_"], base_std, generator=generator)["_"]
+        return self.step_dict(
+            ref, ["_"], base_std, generator=generator, csprng=csprng, high_precision=high_precision
+        )["_"]
 
 
 def calibrate_blt_parameters(

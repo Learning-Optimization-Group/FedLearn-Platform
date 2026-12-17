@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from fedlearn.privacy.dp_mechanism import clipped_deltas
+from fedlearn.privacy.dp_mechanism import clipped_deltas, sample_gaussian_noise
 from fedlearn.server._update_normalize import normalize_updates
 from fedlearn.server.robust_aggregation import (
     WindowedMomentumAnchor, bulyan_aggregate, centered_clip, coordinate_wise_median,
@@ -133,7 +133,9 @@ class ComposedStrategy(Strategy):
                  privacy_filter: Optional[Any] = None,
                  privacy_filter_config: Optional[Any] = None,
                  sample_rate: float = 1.0,
-                 dropout_rate: float = 0.0):
+                 dropout_rate: float = 0.0,
+                 csprng_noise: Optional[bool] = None,
+                 high_precision_noise: bool = False):
         if rule not in RULES:
             raise ValueError(f"rule must be one of {RULES}, got {rule!r}")
         if clip_norm is not None and (not math.isfinite(clip_norm) or clip_norm <= 0):
@@ -238,6 +240,8 @@ class ComposedStrategy(Strategy):
             self._generator.seed()
         else:
             self._generator = torch.Generator().manual_seed(int(noise_seed))
+        self.csprng_noise = (noise_seed is None and bool(strict_dp_ledger)) if csprng_noise is None else bool(csprng_noise)
+        self.high_precision_noise = bool(high_precision_noise)
         self._global = OrderedDict((k, v.detach().float().cpu().clone()) for k, v in initial_parameters.items())
         self._fedopt = (FedOpt(initial_parameters, server_learning_rate=optimizer_lr, variant=optimizer)
                         if optimizer != "none" else None)
@@ -321,6 +325,14 @@ class ComposedStrategy(Strategy):
 
     def initialize_parameters(self):
         return self.initial_parameters
+
+    def effective_joint_noise_multiplier(self) -> float:
+        """Effective per-round Gaussian noise multiplier including DP-ARC indicator composition."""
+        if self.z <= 0.0:
+            return 0.0
+        if self._dp_arc is not None and self._dp_arc.config.mode == "indicator":
+            return float(self._dp_arc.joint_noise_multiplier(self.z))
+        return float(self.z)
 
     def _reduce_deltas(self, deltas, weights, keys):
         return reduce_deltas(deltas, weights, keys, self.rule, self.rule_params)
@@ -407,6 +419,7 @@ class ComposedStrategy(Strategy):
                     mean_shrink=1.0,
                     sensitivity=None,
                     noise_std=0.0,
+                    effective_joint_noise_multiplier=0.0,
                     subspace_dim=self.subspace_dim,
                     snr_amplification=1.0,
                     noise_reduction_factor=1.0,
@@ -630,23 +643,60 @@ class ComposedStrategy(Strategy):
             z = projector.project_dict(reduced, canonical_keys, server_round=server_round)
             if apply_noise and std > 0.0:
                 if self._noise_correlator is not None:
-                    noise_k = self._noise_correlator.step_tensor(z.shape, std, generator=self._generator)
+                    from fedlearn.privacy.bandmf import BandMFNoiseCorrelator, BLTMechanism
+
+                    if isinstance(self._noise_correlator, (BandMFNoiseCorrelator, BLTMechanism)):
+                        noise_k = self._noise_correlator.step_tensor(
+                            z.shape,
+                            std,
+                            generator=self._generator,
+                            csprng=self.csprng_noise,
+                            high_precision=self.high_precision_noise,
+                        )
+                    else:
+                        noise_k = self._noise_correlator.step_tensor(z.shape, std, generator=self._generator)
                 else:
-                    noise_k = torch.empty_like(z)
-                    noise_k.normal_(mean=0.0, std=std, generator=self._generator)
+                    noise_k = sample_gaussian_noise(
+                        z.shape,
+                        std,
+                        generator=self._generator,
+                        device=z.device,
+                        dtype=z.dtype,
+                        csprng=self.csprng_noise,
+                        high_precision=self.high_precision_noise,
+                    )
                 noisy_z = z + noise_k
             else:
                 noisy_z = z
             reduced = projector.reconstruct_dict(noisy_z, reduced, canonical_keys, server_round=server_round)
         elif apply_noise and std > 0.0:
             if self._noise_correlator is not None:
-                noise_dict = self._noise_correlator.step_dict(reduced, keys, std, generator=self._generator)
+                from fedlearn.privacy.bandmf import BandMFNoiseCorrelator, BLTMechanism
+
+                if isinstance(self._noise_correlator, (BandMFNoiseCorrelator, BLTMechanism)):
+                    noise_dict = self._noise_correlator.step_dict(
+                        reduced,
+                        keys,
+                        std,
+                        generator=self._generator,
+                        csprng=self.csprng_noise,
+                        high_precision=self.high_precision_noise,
+                    )
+                else:
+                    noise_dict = self._noise_correlator.step_dict(reduced, keys, std, generator=self._generator)
                 for k in keys:
                     reduced[k] = reduced[k] + noise_dict[k]
             else:
                 for k in keys:
-                    noise = torch.empty_like(reduced[k])
-                    noise.normal_(mean=0.0, std=std, generator=self._generator)
+                    noise = sample_gaussian_noise(
+                        reduced[k].shape,
+                        std,
+                        generator=self._generator,
+                        device=reduced[k].device,
+                        dtype=reduced[k].dtype,
+                        csprng=self.csprng_noise,
+                        high_precision=self.high_precision_noise,
+                    )
                     reduced[k] = reduced[k] + noise
         stats["timings"]["noise"] = time.perf_counter() - t
 
@@ -661,6 +711,7 @@ class ComposedStrategy(Strategy):
                 norms, cohort_size=eff_denom, dp_active=(self.z > 0.0)
             )
             self.clip_norm = next_clip
+            arc_stats["effective_joint_noise_multiplier"] = self.effective_joint_noise_multiplier()
             stats["dp_arc"] = arc_stats
 
         if apply_noise and self._brem_anchor is not None:
@@ -736,6 +787,9 @@ class ComposedStrategy(Strategy):
             mean_shrink=m_shrink,
             sensitivity=sens,
             noise_std=std,
+            effective_joint_noise_multiplier=(
+                self.effective_joint_noise_multiplier() if is_dp_active else 0.0
+            ),
             subspace_dim=self.subspace_dim,
             snr_amplification=(
                 math.sqrt(d_ambient / self.subspace_dim)
