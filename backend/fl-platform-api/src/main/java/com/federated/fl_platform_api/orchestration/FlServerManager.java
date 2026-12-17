@@ -1,6 +1,7 @@
 package com.federated.fl_platform_api.orchestration;
 
 import com.federated.fl_platform_api.model.RobustAggregationSettings;
+import com.federated.fl_platform_api.model.RobustMethod;
 import com.federated.fl_platform_api.model.FedOptSettings;
 
 import com.federated.fl_platform_api.exception.ProjectStateException;
@@ -119,6 +120,9 @@ public class FlServerManager {
     @Autowired
     private com.federated.fl_platform_api.repository.RunRepository runRepository;
 
+    @Autowired(required = false)
+    private com.federated.fl_platform_api.repository.DpReleaseLedgerRepository dpReleaseLedgerRepository;
+
     @Autowired
     private com.federated.fl_platform_api.service.RunService runService;
     @Autowired
@@ -217,6 +221,7 @@ public class FlServerManager {
                                                    Integer secureAggThreshold, Integer clientsPerRound) {
         RunIntent intent = intentFor(project);
         requireDpPolicySatisfied(project, intent);   // SE-11: gate every start path, before any spawn
+        requireDpBudgetAvailable(project, intent);
         requireModelTypeInCatalog(project, strategy);   // SE-10: unknown modelType -> 400 before spawn
         if (!isBlank(ecsClusterName)) {
             // The ECS/Fargate production path is not implemented (OP-14 decision: hardened single-VM
@@ -249,6 +254,7 @@ public class FlServerManager {
         RunIntent intent = run.getIntent().orElseThrow(() ->
                 new IllegalStateException("Run " + run.getId() + " has no recorded intent and cannot be resumed"));
         requireDpPolicySatisfied(project, intent);
+        requireDpBudgetAvailable(project, intent);
         requireModelTypeInCatalog(project, run.getStrategy());
 
         return resumeLocalServer(project, run, intent, attemptId, checkpointDir);
@@ -269,12 +275,14 @@ public class FlServerManager {
             boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
             String initModelPath = registryModelResolver.resolveModelPath(project).orElse(null);
 
+            RunLaunchOptions launchOptions = launchOptionsFor(run);
             List<String> command = buildServerCommand(
                     project, intent, run.getStrategy(), run.getNumRounds(), run.getMinClients(), freePort,
                     absoluteScriptPath, isWindows, initModelPath, null, null,
                     run.getClientsPerRound() > run.getMinClients() ? run.getClientsPerRound() : null,
                     "FedOpt".equals(run.getStrategy()) ? run.getFedOpt() : null,
-                    "ADFedAdam".equals(run.getStrategy()) ? run.getCenteredClipTau() : null);
+                    "ADFedAdam".equals(run.getStrategy()) ? run.getCenteredClipTau() : null,
+                    launchOptions);
 
             command.add("--resume-from-checkpoint");
             command.add("--checkpoint-directory");
@@ -443,10 +451,11 @@ public class FlServerManager {
                     ? runRepository.findById(project.getActiveRunId()).orElse(null) : null;
             FedOptSettings fedOpt = "FedOpt".equals(strategy) && activeRun != null ? activeRun.getFedOpt() : null;
             Double adFedAdamTau = "ADFedAdam".equals(strategy) && activeRun != null ? activeRun.getCenteredClipTau() : null;
+            RunLaunchOptions launchOptions = launchOptionsFor(activeRun);
             List<String> command = buildServerCommand(
                     project, intent, strategy, numRounds, minClients, freePort, absoluteScriptPath, isWindows,
                     initModelPath, robust, secureAggThreshold, clientsPerRound,
-                    fedOpt, adFedAdamTau);
+                    fedOpt, adFedAdamTau, launchOptions);
 
             if (isEligibleForRecovery(strategy, secureAggThreshold, intent) && project.getActiveRunId() != null) {
                 Path cpDir = getCheckpointDirectory(project.getActiveRunId());
@@ -652,13 +661,12 @@ public class FlServerManager {
         }
     }
 
-    private void onChildExit(UUID projectId, UUID runId, ProcessHandle handle, PortReservation reservation) {
-        onChildExit(projectId, runId, null, handle, reservation);
-    }
-
     // SE-10: identifier-like fields (strategy, model-type, task-type) — a bare token, no separators.
     private static final java.util.regex.Pattern SAFE_TOKEN =
             java.util.regex.Pattern.compile("[A-Za-z0-9_]+");
+    // SE-10: content-addressed sha256 digest (lowercase 64-hex).
+    private static final java.util.regex.Pattern SAFE_SHA256 =
+            java.util.regex.Pattern.compile("[0-9a-f]{64}");
     // SE-10: a model reference (local filename stem or a HuggingFace repo id such as
     // "Qwen/Qwen2.5-0.5B") — alphanumeric start, then the limited set '/._-'. The leading-alnum
     // anchor blocks option injection ('-x'); ".." is rejected separately to block path traversal.
@@ -692,6 +700,19 @@ public class FlServerManager {
         }
     }
 
+    private static void requireSafeSha256(String field, String value) {
+        if (value == null || !SAFE_SHA256.matcher(value).matches()) {
+            throw new IllegalArgumentException("Illegal " + field + " for FL-server spawn");
+        }
+    }
+
+    private static void requireSafeJsonArg(String field, String value) {
+        if (value == null || value.isBlank() || value.startsWith("-")
+                || value.chars().anyMatch(c -> c == '\0' || c == '\n' || c == '\r')) {
+            throw new IllegalArgumentException("Illegal " + field + " for FL-server spawn");
+        }
+    }
+
     /**
      * SE-11 run-start DP policy gate: a {@code regulated} project may not start unless DP is
      * enabled AND its (epsilon, delta, clip-norm) config is complete. Enforced here — the single
@@ -716,6 +737,40 @@ public class FlServerManager {
                             + "4-8 for medical/regulated data), dpDelta in (0,1) exclusive, and "
                             + "dpClipNorm > 0 (the per-user contribution bound).");
         }
+    }
+
+    private void requireDpBudgetAvailable(Project project, RunIntent intent) {
+        if (!intent.dpEnabled() || intent.dpTargetEpsilon() == null) {
+            return;
+        }
+        double priorSpent = Math.max(project.getDpConsumedEpsilon(), ledgerSpentForProject(project.getId()));
+        if (priorSpent >= intent.dpTargetEpsilon() - 1e-9) {
+            throw new ProjectStateException(
+                    "Cannot start DP run for project " + project.getId()
+                            + ": cumulative DP privacy budget exhausted (consumed epsilon="
+                            + priorSpent + ", target budget=" + intent.dpTargetEpsilon() + ").");
+        }
+    }
+
+    private double ledgerSpentForProject(UUID projectId) {
+        if (dpReleaseLedgerRepository == null || runRepository == null || projectId == null) {
+            return 0.0;
+        }
+        List<Run> runs = runRepository.findByProjectId(projectId);
+        if (runs == null || runs.isEmpty()) {
+            return 0.0;
+        }
+        List<UUID> runIds = runs.stream().map(Run::getId).filter(java.util.Objects::nonNull).toList();
+        if (runIds.isEmpty()) {
+            return 0.0;
+        }
+        double total = 0.0;
+        for (Object[] row : dpReleaseLedgerRepository.maxEpsilonSpentByRunIdIn(runIds)) {
+            if (row != null && row.length >= 2 && row[1] instanceof Number eps) {
+                total += eps.doubleValue();
+            }
+        }
+        return total;
     }
 
     /**
@@ -840,17 +895,78 @@ public class FlServerManager {
                 isWindows, initModelPath, robust, secureAggThreshold, clientsPerRound, fedOpt, null);
     }
 
+    /**
+     * Optional DP runtime options and strategy-specific hyperparameters passed to {@code fl_server.py}.
+     */
+    public record RunLaunchOptions(
+            String dpAccountant,
+            String dpAdjacency,
+            Double dpNoiseMultiplier,
+            Double dpSamplingRate,
+            boolean dpAllowSampledOptIn,
+            boolean strictDpLedger,
+            Double proximalMu,
+            Double serverLearningRate
+    ) {
+        public static final RunLaunchOptions NONE =
+                new RunLaunchOptions(null, null, null, null, false, false, null, null);
+    }
+
+    static RunLaunchOptions launchOptionsFor(Run run) {
+        if (run == null) {
+            return RunLaunchOptions.NONE;
+        }
+        return new RunLaunchOptions(
+                run.getDpAccountant(),
+                run.getDpAdjacency(),
+                run.getDpNoiseMultiplier(),
+                run.getDpSamplingRate(),
+                run.isDpAllowSampledOptIn(),
+                run.isStrictDpLedger(),
+                run.getProximalMu(),
+                run.getServerLearningRate());
+    }
+
     static List<String> buildServerCommand(Project project, RunIntent intent, String strategy, Integer numRounds,
                                            Integer minClients, int freePort, String absoluteScriptPath,
                                            boolean isWindows, String initModelPath,
                                            RobustAggregationSettings robust, Integer secureAggThreshold,
                                            Integer clientsPerRound, FedOptSettings fedOpt,
                                            Double adFedAdamTau) {
+        return buildServerCommand(project, intent, strategy, numRounds, minClients, freePort, absoluteScriptPath,
+                isWindows, initModelPath, robust, secureAggThreshold, clientsPerRound, fedOpt, adFedAdamTau,
+                RunLaunchOptions.NONE);
+    }
+
+    static List<String> buildServerCommand(Project project, RunIntent intent, String strategy, Integer numRounds,
+                                           Integer minClients, int freePort, String absoluteScriptPath,
+                                           boolean isWindows, String initModelPath,
+                                           RobustAggregationSettings robust, Integer secureAggThreshold,
+                                           Integer clientsPerRound, FedOptSettings fedOpt,
+                                           Double adFedAdamTau, RunLaunchOptions options) {
+        RunLaunchOptions opts = options == null ? RunLaunchOptions.NONE : options;
         if (fedOpt != null && !"FedOpt".equals(strategy)) {
             throw new IllegalArgumentException("FedOpt settings apply only to FedOpt");
         }
         if (adFedAdamTau != null && !"ADFedAdam".equals(strategy)) {
             throw new IllegalArgumentException("adFedAdamTau applies only to ADFedAdam, not " + strategy);
+        }
+        if (opts.serverLearningRate() != null) {
+            if (!"ADFedAdam".equals(strategy)) {
+                throw new IllegalArgumentException("serverLearningRate applies only to ADFedAdam, not " + strategy);
+            }
+            if (!Double.isFinite(opts.serverLearningRate())
+                    || opts.serverLearningRate() <= 0 || opts.serverLearningRate() > 10.0) {
+                throw new IllegalArgumentException("serverLearningRate must be in (0, 10]");
+            }
+        }
+        if (opts.proximalMu() != null) {
+            if (!"FedProx".equals(strategy)) {
+                throw new IllegalArgumentException("proximalMu applies only to FedProx, not " + strategy);
+            }
+            if (!Double.isFinite(opts.proximalMu()) || opts.proximalMu() < 0) {
+                throw new IllegalArgumentException("proximalMu must be >= 0");
+            }
         }
         // Robust settings mean something only to the Robust strategy. Anywhere else fl_server.py would ignore
         // them, and the run record would name a rule that never ran.
@@ -869,15 +985,13 @@ public class FlServerManager {
             throw new IllegalArgumentException("clientsPerRound " + clientsPerRound + " is below minClients "
                     + minClients + ": a round would complete short of the minimum.");
         }
-        // A larger round size means nothing to the FoT server, which has no round of devices, and is refused on a DP
-        // project, whose accounting is fixed to a cohort of minClients (fl_server.py refuses it too).
         boolean largerRound = clientsPerRound != null && minClients != null && clientsPerRound > minClients;
         if (largerRound && isFoT) {
             throw new IllegalArgumentException("clientsPerRound does not apply to FoT text-federation runs");
         }
-        if (largerRound && intent.dpEnabled()) {
-            throw new IllegalArgumentException(
-                    "clientsPerRound must equal minClients on a differentially private project");
+        if (!intent.dpEnabled()
+                && (opts.dpAllowSampledOptIn() || opts.dpSamplingRate() != null || opts.dpNoiseMultiplier() != null)) {
+            throw new IllegalArgumentException("DP launch options require dpEnabled=true");
         }
         // SE-11: the FoT text-federation server has no DP flag contract; spawning it for a
         // DP-enabled project would silently train without DP. Fail closed.
@@ -886,13 +1000,66 @@ public class FlServerManager {
                     "DP is not supported for FoT text-federation runs; disable dpEnabled or use a "
                             + "gradient strategy.");
         }
-        // SE-11: fl_server.py implements central DP only in FedLoRA and FedAvg (DPFedAvg). Any other strategy
-        // would accept --dp-enabled, train in the clear, and register an artifact without a dp section, which
-        // the upload gate treats as non-DP. Fail closed rather than hand a private project a public model.
-        if (!isFoT && intent.dpEnabled() && !"FedLoRA".equals(strategy) && !"FedAvg".equals(strategy)) {
+        boolean isRobust = "Robust".equals(strategy);
+        boolean isStandardDpStrategy = "FedLoRA".equals(strategy) || "FedAvg".equals(strategy);
+        // SE-11: central DP is implemented only for FedLoRA, FedAvg, and Robust (trimmed_mean or centered_clip).
+        if (!isFoT && intent.dpEnabled() && !isStandardDpStrategy && !isRobust) {
             throw new IllegalArgumentException(
-                    "Central DP is implemented only by the FedLoRA and FedAvg strategies, not " + strategy
-                            + "; disable dpEnabled or use FedLoRA or FedAvg.");
+                    "Central DP is implemented only by the FedLoRA and FedAvg strategies (or Robust with "
+                            + "trimmed_mean/centered_clip), not " + strategy
+                            + "; disable dpEnabled or use FedLoRA, FedAvg, or Robust.");
+        }
+        if (intent.dpEnabled() && isRobust) {
+            if (robust == null
+                    || (robust.method() != RobustMethod.TRIMMED_MEAN
+                    && robust.method() != RobustMethod.CENTERED_CLIP)) {
+                String ruleName = robust == null ? "median" : robust.method().wireName();
+                throw new IllegalArgumentException(
+                        "Central DP with Robust strategy is supported only for trimmed_mean and centered_clip "
+                                + "(not " + ruleName + "); FedLoRA and FedAvg also support Central DP.");
+            }
+        }
+        if (largerRound && intent.dpEnabled() && !opts.dpAllowSampledOptIn()) {
+            throw new IllegalArgumentException(
+                    "clientsPerRound must equal minClients on a differentially private project");
+        }
+        Double effectiveSamplingRate = null;
+        if (intent.dpEnabled() && opts.dpAllowSampledOptIn()) {
+            if (opts.dpSamplingRate() != null) {
+                effectiveSamplingRate = opts.dpSamplingRate();
+            } else if (largerRound && minClients != null && minClients > 0) {
+                effectiveSamplingRate = (double) minClients / (double) clientsPerRound;
+            } else {
+                throw new IllegalArgumentException(
+                        "dpSamplingRate in (0, 1] is required when dpAllowSampledOptIn is enabled");
+            }
+            if (!Double.isFinite(effectiveSamplingRate)
+                    || effectiveSamplingRate <= 0.0 || effectiveSamplingRate > 1.0) {
+                throw new IllegalArgumentException("dpSamplingRate must be in (0, 1]");
+            }
+            if (effectiveSamplingRate < 1.0 && "gdp".equalsIgnoreCase(opts.dpAccountant())) {
+                throw new IllegalArgumentException(
+                        "GDP accountant requires sampling rate q=1; use rdp with sampled opt-in");
+            }
+        }
+        String normalizedAccountant = normalizeDpAccountant(opts.dpAccountant());
+        String normalizedAdjacency = normalizeDpAdjacency(opts.dpAdjacency());
+        if (intent.dpEnabled() && isRobust && robust.method() == RobustMethod.TRIMMED_MEAN) {
+            if ("add_remove".equals(normalizedAdjacency)) {
+                throw new IllegalArgumentException(
+                        "Central DP with trimmed_mean requires replace_one adjacency; add_remove is unsupported.");
+            }
+            double trim = robust.trimRatio() != null ? robust.trimRatio() : RobustMethod.DEFAULT_TRIM_RATIO;
+            if (!Double.isFinite(trim) || trim < 0.0 || trim >= 0.5) {
+                throw new IllegalArgumentException("trimRatio must be in [0, 0.5) for Robust DP trimmed_mean");
+            }
+            if (minClients != null) {
+                int kept = minClients - 2 * (int) (trim * minClients);
+                if (kept <= 0) {
+                    throw new IllegalArgumentException(
+                            "trimRatio=" + trim + " trims all " + minClients + " clients in the cohort");
+                }
+            }
         }
         // SE-10: allowlist every project-derived string this branch will place on the argv. Ints
         // (rounds/clients/port) and the server-generated UUID are type-safe and need no check.
@@ -907,6 +1074,12 @@ public class FlServerManager {
             String taskType = intent.taskType();
             if (taskType != null && !taskType.isBlank()) {
                 requireSafeToken("task-type", taskType);
+            }
+            if (project.getBaseRefSha256() != null && !project.getBaseRefSha256().isBlank()) {
+                requireSafeSha256("base-ref-sha256", project.getBaseRefSha256());
+            }
+            if (project.getDerivationSpec() != null && !project.getDerivationSpec().isBlank()) {
+                requireSafeJsonArg("derivation-spec", project.getDerivationSpec());
             }
         }
         List<String> command = new ArrayList<>();
@@ -951,13 +1124,22 @@ public class FlServerManager {
             }
             // P1: pass the project's training arm through to the runtime. Emitted only when it is
             // not FULL, so every existing spawn's argv is byte-identical to before -- fl_server.py
-            // and client.py both resolve an omitted arm to FULL. Whether the RECIPE supports the
-            // arm is validated in recipes.validate_arm() on the Python side (the catalog is the
-            // authority); the enum and the V22 CHECK bound the vocabulary on this side.
+            // and client.py both resolve an omitted arm to FULL.
             TrainingArm arm = intent.trainingArm();
             if (arm != null && arm != TrainingArm.FULL) {
                 command.add("--training-arm");
                 command.add(arm.name());
+            }
+            if (project.isInitFromPretrained()) {
+                command.add("--init-from-pretrained");
+            }
+            if (project.getBaseRefSha256() != null && !project.getBaseRefSha256().isBlank()) {
+                command.add("--base-ref-sha256");
+                command.add(project.getBaseRefSha256());
+            }
+            if (project.getDerivationSpec() != null && !project.getDerivationSpec().isBlank()) {
+                command.add("--derivation-spec");
+                command.add(project.getDerivationSpec());
             }
             if ("LLM_LORA".equalsIgnoreCase(project.getModelType())) {
                 command.add("--aggregation");
@@ -967,44 +1149,82 @@ public class FlServerManager {
                 command.add(tt == null || tt.isBlank() ? "SEQ_CLASSIFICATION" : tt);
             }
             if (intent.dpEnabled()) {
-                // SE-11: the --dp-* flag names are a pinned contract with fl_server.py's argparse —
-                // do not rename. Creation validates completeness, but the spawn seam re-checks so a
-                // null knob can never reach the argv as the string "null" (SE-10 fail-closed). All
-                // values are typed numbers formatted via String.valueOf, never raw strings.
+                // SE-11: the --dp-* flag names are a pinned contract with fl_server.py's argparse.
                 Double epsilon = intent.dpTargetEpsilon();
+                Double noiseMultiplier = opts.dpNoiseMultiplier();
                 Double delta = intent.dpDelta();
                 Double clipNorm = intent.dpClipNorm();
-                if (!Project.isCompleteDpConfig(epsilon, delta, clipNorm)) {
+                if (epsilon != null && noiseMultiplier != null) {
+                    throw new IllegalArgumentException(
+                            "Incomplete or conflicting DP config: specify either dpTargetEpsilon or dpNoiseMultiplier, not both.");
+                }
+                boolean validBudget = epsilon != null
+                        ? Project.isCompleteDpConfig(epsilon, delta, clipNorm)
+                        : (noiseMultiplier != null && Double.isFinite(noiseMultiplier) && noiseMultiplier > 0
+                                && delta != null && Double.isFinite(delta) && delta > 0 && delta < 1
+                                && clipNorm != null && Double.isFinite(clipNorm) && clipNorm > 0);
+                if (!validBudget) {
                     throw new IllegalArgumentException(
                             "Incomplete DP config for FL-server spawn: requires dpTargetEpsilon > 0 "
-                                    + "(guidance: 4-8), dpDelta in (0,1), and dpClipNorm > 0.");
+                                    + "(guidance: 4-8) or dpNoiseMultiplier > 0, dpDelta in (0,1), and dpClipNorm > 0.");
+                }
+                Double effectiveEpsilon = epsilon;
+                if (effectiveEpsilon != null && project.getDpConsumedEpsilon() > 0.0) {
+                    double remaining = effectiveEpsilon - project.getDpConsumedEpsilon();
+                    if (remaining <= 1e-9) {
+                        throw new ProjectStateException(
+                                "Cumulative DP privacy budget exhausted for project " + project.getId()
+                                        + " (consumed=" + project.getDpConsumedEpsilon()
+                                        + ", target=" + effectiveEpsilon + ").");
+                    }
+                    effectiveEpsilon = remaining;
                 }
                 command.add("--dp-enabled");
                 command.add("--dp-clip-norm");
                 command.add(String.valueOf(clipNorm.doubleValue()));
-                command.add("--dp-target-epsilon");
-                command.add(String.valueOf(epsilon.doubleValue()));
+                if (effectiveEpsilon != null) {
+                    command.add("--dp-target-epsilon");
+                    command.add(String.valueOf(effectiveEpsilon.doubleValue()));
+                } else {
+                    command.add("--dp-noise-multiplier");
+                    command.add(String.valueOf(noiseMultiplier.doubleValue()));
+                }
                 command.add("--dp-delta");
                 command.add(String.valueOf(delta.doubleValue()));
                 command.add("--dp-rounds");
                 command.add(String.valueOf(numRounds));
-                command.add("--dp-num-clients");
-                command.add(String.valueOf(minClients));
-                // A live run always has every client in every round (q = 1, enforced by fl_server.py), the
-                // case exact Gaussian-DP accounting covers: same claimed epsilon, 13-24% less noise than RDP.
+                if (!opts.dpAllowSampledOptIn() && minClients != null) {
+                    command.add("--dp-num-clients");
+                    command.add(String.valueOf(minClients));
+                }
+                String resolvedAccountant = normalizedAccountant != null
+                        ? normalizedAccountant
+                        : (opts.dpAllowSampledOptIn() && effectiveSamplingRate != null && effectiveSamplingRate < 1.0
+                                ? "rdp"
+                                : "gdp");
                 command.add("--dp-accountant");
-                command.add("gdp");
-                // A frozen-head DP run starts its head's output layer at zero: under a binding clip a random
-                // head barely moves and its direction caps utility. Data-independent, so no privacy cost.
-                // Not on a continued run, whose head is already trained (fl_server.py refuses that too).
+                command.add(resolvedAccountant);
+                String resolvedAdjacency = normalizedAdjacency != null
+                        ? normalizedAdjacency
+                        : (isRobust ? "replace_one" : null);
+                if (resolvedAdjacency != null) {
+                    // Verified against fl-runtime/fl_server.py:803 (--dp-adjacency choices are hyphenated).
+                    command.add("--dp-adjacency");
+                    command.add(dpAdjacencyWireValue(resolvedAdjacency));
+                }
+                if (isRobust || opts.strictDpLedger()) {
+                    command.add("--strict-dp-ledger");
+                }
+                if (opts.dpAllowSampledOptIn() && effectiveSamplingRate != null) {
+                    command.add("--dp-sampling-rate");
+                    command.add(String.valueOf(effectiveSamplingRate.doubleValue()));
+                    command.add("--dp-allow-sampled-opt-in");
+                }
                 if ((arm == TrainingArm.FROZEN_HEAD || arm == TrainingArm.OVA_LP) && initModelPath == null) {
                     command.add("--head-init");
                     command.add("zero");
                 }
             }
-            // Robust aggregation rule and settings. The flag names are a pinned contract with fl_server.py's
-            // argparse. The method comes from an enum (still allowlist-checked); numbers go through
-            // String.valueOf, and each is emitted only when set, so 0.0 is passed rather than dropped.
             if (fedOpt != null) {
                 command.addAll(List.of("--fedopt-variant", fedOpt.variant(),
                         "--fedopt-server-learning-rate", fedOpt.serverLearningRate().toString(),
@@ -1023,6 +1243,9 @@ public class FlServerManager {
                 if (robust.trimRatio() != null) {
                     command.add("--robust-trim-ratio");
                     command.add(String.valueOf(robust.trimRatio().doubleValue()));
+                } else if (intent.dpEnabled() && robust.method() == RobustMethod.TRIMMED_MEAN) {
+                    command.add("--robust-trim-ratio");
+                    command.add(String.valueOf(RobustMethod.DEFAULT_TRIM_RATIO));
                 }
                 if (robust.centeredClipTau() != null) {
                     command.add("--centered-clip-tau");
@@ -1033,8 +1256,14 @@ public class FlServerManager {
                 command.add("--centered-clip-tau");
                 command.add(String.valueOf(adFedAdamTau.doubleValue()));
             }
-            // Secure aggregation, a pinned flag contract with fl_server.py's argparse. The threshold is always
-            // passed, so the argv carries the value the run was stored with rather than relying on the default.
+            if (opts.serverLearningRate() != null) {
+                command.add("--server-learning-rate");
+                command.add(String.valueOf(opts.serverLearningRate().doubleValue()));
+            }
+            if (opts.proximalMu() != null) {
+                command.add("--proximal-mu");
+                command.add(String.valueOf(opts.proximalMu().doubleValue()));
+            }
             if (secureAggThreshold != null) {
                 command.add("--secure-aggregation");
                 command.add("--secure-agg-threshold");
@@ -1042,6 +1271,32 @@ public class FlServerManager {
             }
         }
         return command;
+    }
+
+    private static String normalizeDpAccountant(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String normalized = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"rdp".equals(normalized) && !"gdp".equals(normalized)) {
+            throw new IllegalArgumentException("Unsupported dpAccountant (expected 'rdp' or 'gdp')");
+        }
+        return normalized;
+    }
+
+    private static String normalizeDpAdjacency(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String normalized = raw.trim().toLowerCase(java.util.Locale.ROOT).replace('-', '_');
+        if (!"replace_one".equals(normalized) && !"add_remove".equals(normalized)) {
+            throw new IllegalArgumentException("Unsupported dpAdjacency (expected 'replace_one' or 'add_remove')");
+        }
+        return normalized;
+    }
+
+    private static String dpAdjacencyWireValue(String canonical) {
+        return "replace_one".equals(canonical) ? "replace-one" : "add-remove";
     }
 
     /**
@@ -1114,11 +1369,20 @@ public class FlServerManager {
      * a compromise of the FL server cannot forge web/admin sessions (trust-domain isolation).
      * Package-private + static so it is unit-testable without spawning a process.
      */
+    /**
+     * Strips all environment variables outside {@link #CHILD_ENV_ALLOWLIST} and
+     * {@link #CHILD_ENV_ALLOWED_PREFIXES} so child processes never inherit backend
+     * secrets (DB credentials, JWT secrets, cloud keys).
+     */
+    public static void scrubChildEnv(Map<String, String> env) {
+        env.keySet().removeIf(key -> !isAllowedChildEnvKey(key));
+    }
+
     static void configureChildEnv(Map<String, String> env, String internalApiKey, String backendUrl,
                                   String flTokenSecret, boolean requireClientAuth, String runId,
                                   boolean requireTls, String internalRunToken) {
         // SE-17: drop every inherited key that is not on the allowlist BEFORE setting the run vars.
-        env.keySet().removeIf(key -> !isAllowedChildEnvKey(key));
+        scrubChildEnv(env);
         env.put("FEDLEARN_INTERNAL_API_KEY", internalApiKey == null ? "" : internalApiKey);
         // SE-7: scoped per-run token the child presents on /api/internal/** callbacks, so the backend
         // can bind each call to this run's project (a leaked run token can mutate only its project).
@@ -1176,6 +1440,8 @@ public class FlServerManager {
         recordProcessIdentity(runId, null, pid, startInstant, port, internalTokenHash);
     }
 
+    private static final long GRACEFUL_STOP_WAIT_SECONDS = 5L;
+
     public boolean stopServerForProject(UUID projectId) {
         runTokenRegistry.evictForProject(projectId);   // SE-7: invalidate this run's internal token
         // BA-13: free the port this project's child held (it is reserved for the child's life now, not
@@ -1184,11 +1450,10 @@ public class FlServerManager {
         releasePort(reservation);
         ProcessHandle handle = runningServers.remove(projectId);
         if (handle != null && handle.isAlive()) {
-            log.info("Stopping FL server for project {}", projectId);
-            // The tracked handle is the wrapper script; the FL server is its child. Kill the whole tree.
-            java.util.List<ProcessHandle> tree = ProcessTrees.destroyForcibly(handle);
+            log.info("Stopping FL server for project {} (SIGTERM graceful window {}s)",
+                    projectId, GRACEFUL_STOP_WAIT_SECONDS);
             try {
-                ProcessTrees.awaitExit(tree, stopWaitSeconds());
+                ProcessTrees.destroyGracefullyThenForcibly(handle, GRACEFUL_STOP_WAIT_SECONDS, stopWaitSeconds());
             } catch (InterruptedException e) {
                 log.warn("Interrupted while waiting for FL server {} to terminate", projectId);
                 Thread.currentThread().interrupt();
@@ -1218,7 +1483,7 @@ public class FlServerManager {
             try {
                 runningServers.remove(id, p);
                 if (p.isAlive()) {
-                    ProcessTrees.awaitExit(ProcessTrees.destroyForcibly(p), stopWaitSeconds());
+                    ProcessTrees.destroyGracefullyThenForcibly(p, GRACEFUL_STOP_WAIT_SECONDS, stopWaitSeconds());
                 }
             } catch (InterruptedException e) {
                 log.warn("Interrupted while waiting for FL server {} to terminate during shutdown", id);

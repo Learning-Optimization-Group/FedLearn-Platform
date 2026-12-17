@@ -23,22 +23,13 @@ import { Button, Card, ConfirmDialog, MetricTile, SectionLabel, Skeleton, Status
 import { PageHeader } from './PageHeader';
 import { LogViewerV2 } from './LogViewer';
 import { createLogger } from '../../lib/logger';
+import { useCopyToClipboard } from '../../hooks/useCopyToClipboard';
 
 const log = createLogger('AdminProjectDetail');
 
 /** Mono id with a copy-to-clipboard affordance. */
 function CopyableId({ value, label }: { value: string; label: string }) {
-    const [copied, setCopied] = useState(false);
-
-    const handleCopy = async () => {
-        try {
-            await navigator.clipboard.writeText(value);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 2000);
-        } catch (err) {
-            log.warn('clipboard copy failed', err);
-        }
-    };
+    const { copied, copy } = useCopyToClipboard(2000);
 
     return (
         <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -47,7 +38,7 @@ function CopyableId({ value, label }: { value: string; label: string }) {
             </span>
             <button
                 type="button"
-                onClick={handleCopy}
+                onClick={() => { void copy(value); }}
                 aria-label={copied ? `${label} copied` : `Copy ${label}`}
                 className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors duration-[120ms] hover:bg-surface-2 hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >

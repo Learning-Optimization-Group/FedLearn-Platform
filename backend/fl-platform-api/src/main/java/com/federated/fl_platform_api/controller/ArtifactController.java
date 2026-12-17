@@ -18,7 +18,9 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.InputStream;
 import java.util.UUID;
 
 /**
@@ -80,21 +82,28 @@ public class ArtifactController {
         return a == null ? ResponseEntity.notFound().build() : ResponseEntity.ok(ArtifactDto.from(a));
     }
 
-    /** Download the artifact's immutable, content-addressed bytes. The blob store verifies the on-disk
-     *  content hashes to the stored key before returning, so a corrupted blob 500s rather than serving
-     *  wrong weights. The content hash is echoed as a (strong) ETag. */
+    /** Stream the artifact's immutable, content-addressed bytes after streaming SHA-256 verification. */
     @GetMapping("/{id}/blob")
-    public ResponseEntity<byte[]> blob(@PathVariable UUID id) {
+    public ResponseEntity<StreamingResponseBody> blob(@PathVariable UUID id) {
         ModelArtifact a = visibleOr404(id);
         if (a == null) {
             return ResponseEntity.notFound().build();
         }
-        byte[] bytes = blobStore.get(a.getBlobSha256()); // integrity-checked on read (BA-11)
-        return ResponseEntity.ok()
+        String sha256 = a.getBlobSha256();
+        long contentLength = blobStore.verifyAndSize(sha256); // streaming integrity check before committing 200
+        StreamingResponseBody stream = outputStream -> {
+            try (InputStream in = blobStore.openStream(sha256)) {
+                in.transferTo(outputStream);
+            }
+        };
+        ResponseEntity.BodyBuilder response = ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .eTag("\"" + a.getBlobSha256() + "\"")
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + id + ".bin\"")
-                .body(bytes);
+                .eTag("\"" + sha256 + "\"")
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + id + ".bin\"");
+        if (contentLength >= 0L) {
+            response.contentLength(contentLength);
+        }
+        return response.body(stream);
     }
 
     /** The project's most recent artifact of {@code kind} (default FULL_CHECKPOINT) — its current head. */

@@ -48,6 +48,7 @@ public class ScriptExecutionPlanResolver implements ExecutionPlanResolver {
                 "--recipe", recipeKey, "--strategy", strategy, "--training-arm", trainingArm,
                 "--data-source", dataSource.name(), "--initial-state=" + initialState.toAbsolutePath());
         ProcessBuilder pb = new ProcessBuilder(command);
+        com.federated.fl_platform_api.orchestration.FlServerManager.scrubChildEnv(pb.environment());
         pb.redirectError(ProcessBuilder.Redirect.DISCARD);
         Process process = pb.start();
         String stdout;

@@ -77,6 +77,15 @@ public final class ProcessTrees {
         process.destroyForcibly();
     }
 
+    /** Request graceful termination (SIGTERM) for {@code root} and every descendant; returns all signalled handles. */
+    public static List<ProcessHandle> destroy(ProcessHandle root) {
+        List<ProcessHandle> tree = new ArrayList<>(root.descendants().toList());
+        tree.forEach(ProcessHandle::destroy);
+        root.destroy();
+        tree.add(root);
+        return tree;
+    }
+
     /** Forcibly terminate {@code root} and every descendant; returns all the processes it signalled. */
     public static List<ProcessHandle> destroyForcibly(ProcessHandle root) {
         List<ProcessHandle> tree = new ArrayList<>(root.descendants().toList());
@@ -84,6 +93,28 @@ public final class ProcessTrees {
         root.destroyForcibly();
         tree.add(root);
         return tree;
+    }
+
+    /**
+     * Send graceful {@link ProcessHandle#destroy()} (SIGTERM) to {@code root} and its descendants, wait up to
+     * {@code gracefulSeconds} via {@link ProcessHandle#onExit()}, and escalate to {@link ProcessHandle#destroyForcibly()}
+     * if any process in the tree remains alive after the grace window.
+     */
+    public static void destroyGracefullyThenForcibly(ProcessHandle root, long gracefulSeconds, long forceWaitSeconds)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        List<ProcessHandle> tree = destroy(root);
+        try {
+            awaitExit(tree, gracefulSeconds);
+        } catch (TimeoutException | ExecutionException gracefulTimeout) {
+            tree.forEach(ProcessHandle::destroyForcibly);
+            List<ProcessHandle> remaining = destroyForcibly(root);
+            awaitExit(remaining, forceWaitSeconds);
+            return;
+        }
+        if (tree.stream().anyMatch(ProcessHandle::isAlive)) {
+            List<ProcessHandle> remaining = destroyForcibly(root);
+            awaitExit(remaining, forceWaitSeconds);
+        }
     }
 
     /**

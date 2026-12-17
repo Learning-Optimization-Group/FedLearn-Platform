@@ -22,6 +22,7 @@ import { errorMessage, type AuditEventItem, type Paged } from '../../services/ap
 import { Card, Button, Input, Skeleton } from '../ui';
 import { PageHeader } from './PageHeader';
 import { cn } from '../../lib/utils';
+import { useCopyToClipboard } from '../../hooks/useCopyToClipboard';
 
 const PAGE_SIZE = 50;
 const DEBOUNCE_MS = 350;
@@ -76,27 +77,12 @@ function prettyMetadata(metadata?: string): string {
 
 /** Icon-only copy affordance for target ids. */
 function CopyIdButton({ value }: { value: string }) {
-    const [copied, setCopied] = useState(false);
-
-    useEffect(() => {
-        if (!copied) return;
-        const t = setTimeout(() => setCopied(false), 1500);
-        return () => clearTimeout(t);
-    }, [copied]);
-
-    const handleCopy = async () => {
-        try {
-            await navigator.clipboard.writeText(value);
-            setCopied(true);
-        } catch {
-            /* no-op */
-        }
-    };
+    const { copied, copy } = useCopyToClipboard(1500);
 
     return (
         <button
             type="button"
-            onClick={handleCopy}
+            onClick={() => { void copy(value); }}
             title={copied ? 'Copied' : 'Copy id'}
             aria-label={copied ? 'Copied' : `Copy id ${value}`}
             className={cn(

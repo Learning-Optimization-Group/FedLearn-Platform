@@ -10,6 +10,7 @@ import com.federated.fl_platform_api.model.RobustMethod;
 import com.federated.fl_platform_api.exception.ResourceNotFoundException;
 import com.federated.fl_platform_api.exception.ServerProcessException;
 import com.federated.fl_platform_api.model.AuditAction;
+import com.federated.fl_platform_api.model.FedOptSettings;
 import com.federated.fl_platform_api.model.MembershipRole;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.ProjectStatus;
@@ -149,12 +150,6 @@ public class ProjectService {
     }
 
     /**
-     * The effective FL strategy for a run. LLM_LORA projects ONLY work under FedLoRA
-     * (FedAvg drops lora_A from the global → server-eval uses a random A); the model
-     * type therefore dictates the strategy. Everything else honors the requested
-     * strategy (or FedAvg by default).
-     */
-    /**
      * The Robust aggregation settings for a start, or null when the request carries none.
      *
      * <p>Refuses, with a 400, anything the server would ignore or could not run: robust fields on another
@@ -164,6 +159,165 @@ public class ProjectService {
      * The last one matters most - on the Python side such a rule does not fail, it refuses every round and
      * the run "completes" without ever training.
      */
+    static String normalizeBaseRef(String baseRef) {
+        if (baseRef == null || baseRef.isBlank()) {
+            return null;
+        }
+        String normalized = baseRef.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!normalized.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("baseRef must be a 64-character lowercase hex sha256");
+        }
+        return normalized;
+    }
+
+    static String normalizeDerivationSpec(String derivationSpec) {
+        if (derivationSpec == null || derivationSpec.isBlank()) {
+            return null;
+        }
+        String trimmed = derivationSpec.trim();
+        if (trimmed.startsWith("-") || trimmed.chars().anyMatch(c -> c == '\0' || c == '\n' || c == '\r')) {
+            throw new IllegalArgumentException("derivationSpec contains invalid characters");
+        }
+        try {
+            new com.fasterxml.jackson.databind.ObjectMapper().readTree(trimmed);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalArgumentException("derivationSpec must be valid JSON", e);
+        }
+        return trimmed;
+    }
+
+    static FlServerManager.RunLaunchOptions resolveLaunchOptions(
+            Project project, String strategy, int minClients, int clientsPerRound,
+            RobustAggregationSettings robust, StartProject request) {
+        if (request == null) {
+            if (project.isDpEnabled()) {
+                validateDpStrategyStart(project, strategy, minClients, clientsPerRound, robust,
+                        null, null, null, null, false);
+                if ("Robust".equals(strategy)) {
+                    return new FlServerManager.RunLaunchOptions(
+                            null, "replace_one", null, null, false, true, null, null);
+                }
+            }
+            return FlServerManager.RunLaunchOptions.NONE;
+        }
+
+        Double proximalMu = request.getProximalMu();
+        if (proximalMu != null) {
+            if (!"FedProx".equals(strategy)) {
+                throw new IllegalArgumentException("proximalMu applies only to FedProx, not " + strategy);
+            }
+            if (!Double.isFinite(proximalMu) || proximalMu < 0) {
+                throw new IllegalArgumentException("proximalMu must be >= 0");
+            }
+        }
+
+        Double serverLearningRate = request.getServerLearningRate();
+        if (serverLearningRate != null) {
+            if (!"ADFedAdam".equals(strategy)) {
+                throw new IllegalArgumentException(
+                        "serverLearningRate applies only to ADFedAdam; for FedOpt use fedOpt.serverLearningRate");
+            }
+            if (!Double.isFinite(serverLearningRate) || serverLearningRate <= 0 || serverLearningRate > 10.0) {
+                throw new IllegalArgumentException("serverLearningRate must be in (0, 10]");
+            }
+        }
+
+        String dpAccountant = request.getDpAccountant() != null && !request.getDpAccountant().isBlank()
+                ? request.getDpAccountant().trim().toLowerCase(java.util.Locale.ROOT)
+                : null;
+        String dpAdjacency = request.getDpAdjacency() != null && !request.getDpAdjacency().isBlank()
+                ? request.getDpAdjacency().trim().toLowerCase(java.util.Locale.ROOT).replace('-', '_')
+                : null;
+        Double dpNoiseMultiplier = request.getDpNoiseMultiplier();
+        Double dpSamplingRate = request.getDpSamplingRate();
+        boolean dpAllowSampledOptIn = Boolean.TRUE.equals(request.getDpAllowSampledOptIn());
+        boolean strictDpLedger = Boolean.TRUE.equals(request.getStrictDpLedger());
+
+        if (!project.isDpEnabled()) {
+            if (dpAccountant != null || dpAdjacency != null || dpNoiseMultiplier != null
+                    || dpSamplingRate != null || dpAllowSampledOptIn || strictDpLedger) {
+                throw new IllegalArgumentException(
+                        "DP runtime options apply only when differential privacy is enabled on the project");
+            }
+            if (proximalMu == null && serverLearningRate == null) {
+                return FlServerManager.RunLaunchOptions.NONE;
+            }
+            return new FlServerManager.RunLaunchOptions(
+                    null, null, null, null, false, false, proximalMu, serverLearningRate);
+        }
+
+        validateDpStrategyStart(project, strategy, minClients, clientsPerRound, robust,
+                dpAccountant, dpAdjacency, dpNoiseMultiplier, dpSamplingRate, dpAllowSampledOptIn);
+
+        boolean isRobust = "Robust".equals(strategy);
+        if (isRobust && dpAdjacency == null) {
+            dpAdjacency = "replace_one";
+        }
+        if (isRobust) {
+            strictDpLedger = true;
+        }
+        Double resolvedSamplingRate = dpSamplingRate;
+        if (dpAllowSampledOptIn && resolvedSamplingRate == null && clientsPerRound > minClients && minClients > 0) {
+            resolvedSamplingRate = (double) minClients / (double) clientsPerRound;
+        }
+        if (dpAccountant == null && dpAdjacency == null && dpNoiseMultiplier == null
+                && resolvedSamplingRate == null && !dpAllowSampledOptIn && !strictDpLedger
+                && proximalMu == null && serverLearningRate == null) {
+            return FlServerManager.RunLaunchOptions.NONE;
+        }
+        return new FlServerManager.RunLaunchOptions(
+                dpAccountant, dpAdjacency, dpNoiseMultiplier, resolvedSamplingRate,
+                dpAllowSampledOptIn, strictDpLedger, proximalMu, serverLearningRate);
+    }
+
+    private static void validateDpStrategyStart(
+            Project project, String strategy, int minClients, int clientsPerRound,
+            RobustAggregationSettings robust, String dpAccountant, String dpAdjacency,
+            Double dpNoiseMultiplier, Double dpSamplingRate, boolean dpAllowSampledOptIn) {
+        boolean isRobust = "Robust".equals(strategy);
+        boolean isStandardDp = "FedAvg".equals(strategy) || "FedLoRA".equals(strategy);
+        if (!isStandardDp && !isRobust) {
+            throw new IllegalArgumentException(
+                    "Central DP is supported only by FedAvg, FedLoRA, and Robust (trimmed_mean/centered_clip), not "
+                            + strategy);
+        }
+        if (isRobust && (robust == null
+                || (robust.method() != RobustMethod.TRIMMED_MEAN && robust.method() != RobustMethod.CENTERED_CLIP))) {
+            String ruleName = robust == null ? "MEDIAN" : robust.method().name();
+            throw new IllegalArgumentException(
+                    "Central DP with Robust strategy is supported only for TRIMMED_MEAN and CENTERED_CLIP, not "
+                            + ruleName);
+        }
+        if (dpAccountant != null && !"rdp".equals(dpAccountant) && !"gdp".equals(dpAccountant)) {
+            throw new IllegalArgumentException("dpAccountant must be 'rdp' or 'gdp'");
+        }
+        if (dpAdjacency != null && !"replace_one".equals(dpAdjacency) && !"add_remove".equals(dpAdjacency)) {
+            throw new IllegalArgumentException("dpAdjacency must be 'replace_one' or 'add_remove'");
+        }
+        if (isRobust && robust.method() == RobustMethod.TRIMMED_MEAN && "add_remove".equals(dpAdjacency)) {
+            throw new IllegalArgumentException(
+                    "Central DP with TRIMMED_MEAN requires replace_one adjacency; add_remove is unsupported");
+        }
+        if (clientsPerRound > minClients && !dpAllowSampledOptIn) {
+            throw new IllegalArgumentException(
+                    "clientsPerRound must equal minClients on a differentially private project unless dpAllowSampledOptIn is enabled");
+        }
+        if (dpAllowSampledOptIn) {
+            double q = dpSamplingRate != null
+                    ? dpSamplingRate
+                    : (clientsPerRound > minClients && minClients > 0 ? (double) minClients / clientsPerRound : -1.0);
+            if (!Double.isFinite(q) || q <= 0.0 || q > 1.0) {
+                throw new IllegalArgumentException("dpSamplingRate must be in (0, 1] when dpAllowSampledOptIn is enabled");
+            }
+            if (q < 1.0 && "gdp".equals(dpAccountant)) {
+                throw new IllegalArgumentException("GDP accountant requires q=1; use 'rdp' with sampled opt-in");
+            }
+        }
+        if (dpNoiseMultiplier != null && project.getDpTargetEpsilon() != null) {
+            throw new IllegalArgumentException("Specify either dpTargetEpsilon or dpNoiseMultiplier, not both");
+        }
+    }
+
     static RobustAggregationSettings resolveRobustSettings(String strategy, int minClients, int clientsPerRound,
                                                            StartProject request) {
         if (request == null) {
@@ -318,16 +472,23 @@ public class ProjectService {
                     "clientsPerRound applies to gradient strategies. The FoT server has no round of devices to size, "
                             + "so a clientsPerRound above minClients would be ignored.");
         }
-        if (requested > minClients && project.isDpEnabled()) {
+        if (requested > minClients && project.isDpEnabled()
+                && (request == null || !Boolean.TRUE.equals(request.getDpAllowSampledOptIn()))) {
             throw new IllegalArgumentException(String.format(
                     "clientsPerRound = %d is above minClients = %d on a differentially private project. The privacy "
                             + "accounting is computed for a fixed cohort of minClients, and fl_server.py refuses to "
-                            + "start with any other round size. Keep clientsPerRound equal to minClients.",
+                            + "start with any other round size unless dpAllowSampledOptIn is explicitly enabled.",
                     requested, minClients));
         }
         return requested;
     }
 
+    /**
+     * The effective FL strategy for a run. LLM_LORA projects ONLY work under FedLoRA
+     * (FedAvg drops lora_A from the global → server-eval uses a random A); the model
+     * type therefore dictates the strategy. Everything else honors the requested
+     * strategy (or FedAvg by default).
+     */
     static String resolveStrategy(String modelType, String requestedStrategy) {
         if ("NIH_PNEUMONIA_CNN".equalsIgnoreCase(modelType)) {
             String strategy = requestedStrategy == null || requestedStrategy.isEmpty() ? "FedAvg" : requestedStrategy;
@@ -381,6 +542,24 @@ public class ProjectService {
         dto.setStatus(projectStatusService.currentStatus(project).name());   // BA-4: derived from active run
         dto.setActiveRunId(project.getActiveRunId());
         dto.setVisibility(project.getVisibility() != null ? project.getVisibility().name() : null);
+        if (project.isRegulated()) {
+            dto.setRegulated(true);
+        }
+        if (project.isDpEnabled()) {
+            dto.setDpEnabled(true);
+            dto.setDpTargetEpsilon(project.getDpTargetEpsilon());
+            dto.setDpDelta(project.getDpDelta());
+            dto.setDpClipNorm(project.getDpClipNorm());
+        }
+        if (project.isInitFromPretrained()) {
+            dto.setInitFromPretrained(true);
+        }
+        if (project.getBaseRefSha256() != null) {
+            dto.setBaseRefSha256(project.getBaseRefSha256());
+        }
+        if (project.getDerivationSpec() != null) {
+            dto.setDerivationSpec(project.getDerivationSpec());
+        }
 
         return dto;
     }
@@ -397,6 +576,7 @@ public class ProjectService {
 
         // SE-11: a regulated or DP-enabled project must carry a complete DP config — reject before
         // anything is persisted.
+        validateCreateParameters(request);
         validateDpConfig(request);
 
         if ("XGBOOST".equals(request.getModelType()) &&
@@ -444,9 +624,11 @@ public class ProjectService {
         project.setDpClipNorm(request.getDpClipNorm());
         // DA-14 Ph3.2: optional derivation record — null-safe, so a request that omits it produces a
         // normal from-scratch project (init_from_pretrained stays false, the refs stay null).
+        String normalizedBaseRef = normalizeBaseRef(request.getBaseRef());
+        String normalizedDerivationSpec = normalizeDerivationSpec(request.getDerivationSpec());
         project.setInitFromPretrained(Boolean.TRUE.equals(request.getInitFromPretrained()));
-        project.setBaseRefSha256(request.getBaseRef());
-        project.setDerivationSpec(request.getDerivationSpec());
+        project.setBaseRefSha256(normalizedBaseRef);
+        project.setDerivationSpec(normalizedDerivationSpec);
         project.setUser(owner);
         // V5 made projects.org_id NOT NULL. Pin the project to the owner's first
         // org membership; fall back to the Default org (seeded by V5) for users
@@ -488,8 +670,16 @@ public class ProjectService {
         final String optimizer = request.getOptimizer();
         final String taskType = shell.getTaskType();
         final int pretrainEpochs = request.getPretrainEpochs();
-        Runnable dispatchInit = () -> modelInitWorker.initialize(
-                projectId, modelType, modelName, optimizer, absoluteModelPath, pretrainEpochs, taskType);
+        final boolean initFromPretrained = shell.isInitFromPretrained();
+        final String baseRefSha256 = shell.getBaseRefSha256();
+        final String derivationSpec = shell.getDerivationSpec();
+        final boolean hasDerivation = initFromPretrained || baseRefSha256 != null || derivationSpec != null;
+        Runnable dispatchInit = hasDerivation
+                ? () -> modelInitWorker.initialize(
+                        projectId, modelType, modelName, optimizer, absoluteModelPath, pretrainEpochs, taskType,
+                        initFromPretrained, baseRefSha256, derivationSpec)
+                : () -> modelInitWorker.initialize(
+                        projectId, modelType, modelName, optimizer, absoluteModelPath, pretrainEpochs, taskType);
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
@@ -572,6 +762,9 @@ public class ProjectService {
             throw new IllegalArgumentException("NIH pneumonia requires LOCAL_SNAPSHOT without DP or secure aggregation");
         }
 
+        FlServerManager.RunLaunchOptions launchOptions = resolveLaunchOptions(
+                project, strategyToUse, minClients, clientsPerRound, robustSettings, request);
+
         Integer numRoundsToUse;
         if (request != null && request.getNumRounds() != null && request.getNumRounds() > 0) {
             numRoundsToUse = request.getNumRounds();
@@ -601,17 +794,23 @@ public class ProjectService {
 
             Run run = null;
             try {
-                if ("FedOpt".equals(strategyToUse)) {
+                boolean hasLaunchOptions = !FlServerManager.RunLaunchOptions.NONE.equals(launchOptions);
+                if ("FedOpt".equals(strategyToUse) && !hasLaunchOptions) {
                     run = runService.createForStart(lockedProject, strategyToUse, numRoundsToUse, minClients, clientsPerRound,
                             robustSettings, secureAggThreshold, dataSource,
                             request != null ? request.getFedOpt() : null);
-                } else if ("ADFedAdam".equals(strategyToUse)) {
+                } else if ("ADFedAdam".equals(strategyToUse) && !hasLaunchOptions) {
                     Double tau = request != null ? request.getCenteredClipTau() : null;
                     run = runService.createForStart(lockedProject, strategyToUse, numRoundsToUse, minClients, clientsPerRound,
                             robustSettings, secureAggThreshold, dataSource, null, tau);
-                } else {
+                } else if (!hasLaunchOptions) {
                     run = runService.createForStart(lockedProject, strategyToUse, numRoundsToUse, minClients, clientsPerRound,
                             robustSettings, secureAggThreshold, dataSource);
+                } else {
+                    FedOptSettings fedOpt = "FedOpt".equals(strategyToUse) && request != null ? request.getFedOpt() : null;
+                    Double tau = "ADFedAdam".equals(strategyToUse) && request != null ? request.getCenteredClipTau() : null;
+                    run = runService.createForStart(lockedProject, strategyToUse, numRoundsToUse, minClients, clientsPerRound,
+                            robustSettings, secureAggThreshold, dataSource, fedOpt, tau, launchOptions);
                 }
                 lockedProject.setActiveRunId(run.getId());
                 projectRepository.save(lockedProject);
@@ -810,9 +1009,9 @@ public class ProjectService {
 
     public List<ProjectResponseDto> getProjectsForCurrentUser() {
         User caller = authz.currentUser();
-        // Platform admins (unrestricted scope) see all orgs via the unscoped
-        // query; everyone else is constrained to their visible orgs (which falls
-        // back to the single default org for membership-less users).
+        if (!orgScope.isUnrestricted() && orgScope.visibleOrgIds().isEmpty()) {
+            return List.of();
+        }
         List<Project> projects = orgScope.isUnrestricted()
                 ? projectRepository.findOwnedOrMemberOf(caller.getId())
                 : projectRepository.findOwnedOrMemberOfInOrgs(
@@ -868,10 +1067,6 @@ public class ProjectService {
             byProject.putIfAbsent(r.getProject().getId(), r);
         }
         return byProject;
-    }
-
-    public List<RoundResultDto> getResultsForProject(@NonNull UUID projectId) {
-        return getResultsForProject(projectId, null);
     }
 
     public List<RoundResultDto> getResultsForProject(@NonNull UUID projectId, UUID runId) {
@@ -1139,6 +1334,9 @@ public class ProjectService {
      */
     public List<InferableModelDto> listInferableModels() {
         User caller = authz.currentUser();
+        if (!orgScope.isUnrestricted() && orgScope.visibleOrgIds().isEmpty()) {
+            return List.of();
+        }
         List<Project> projects = orgScope.isUnrestricted()
                 ? projectRepository.findOwnedOrMemberOf(caller.getId())
                 : projectRepository.findOwnedOrMemberOfInOrgs(caller.getId(), orgScope.visibleOrgIds());
@@ -1198,6 +1396,9 @@ public class ProjectService {
 
     public List<DiscoverProjectDto> getDiscoverProjects() {
         User caller = authz.currentUser();
+        if (!orgScope.isUnrestricted() && orgScope.visibleOrgIds().isEmpty()) {
+            return List.of();
+        }
         List<Project> candidates = orgScope.isUnrestricted()
                 ? projectRepository.findDiscoverable(caller.getId())
                 : projectRepository.findDiscoverableInOrgs(
@@ -1218,6 +1419,39 @@ public class ProjectService {
                 })
                 .map(p -> toDiscoverDto(p, myRequests.get(p.getId())))
                 .collect(Collectors.toList());
+    }
+
+    private static final java.util.regex.Pattern SAFE_CREATE_MODEL_TYPE =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_-]*$");
+    private static final java.util.regex.Pattern SAFE_CREATE_MODEL_NAME =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._/-]*$");
+    private static final java.util.regex.Pattern SAFE_CREATE_OPTIMIZER =
+            java.util.regex.Pattern.compile("^[A-Za-z][A-Za-z0-9_-]*$");
+    private static final int MAX_PRETRAIN_EPOCHS = 100;
+
+    private static void validateCreateParameters(CreateProjectRequest request) {
+        if (request.getName() == null || request.getName().isBlank() || request.getName().length() > 128) {
+            throw new IllegalArgumentException("Project name must be between 1 and 128 characters");
+        }
+        String modelType = request.getModelType();
+        if (modelType == null || modelType.length() > 64 || !SAFE_CREATE_MODEL_TYPE.matcher(modelType).matches()) {
+            throw new IllegalArgumentException("Unsupported modelType format");
+        }
+        String modelName = request.getModelName();
+        if (modelName != null && !modelName.isEmpty()
+                && (modelName.length() > 128 || modelName.contains("..")
+                    || !SAFE_CREATE_MODEL_NAME.matcher(modelName).matches())) {
+            throw new IllegalArgumentException("Unsupported modelName format");
+        }
+        String optimizer = request.getOptimizer();
+        if (optimizer != null && !optimizer.isEmpty()
+                && (optimizer.length() > 64 || !SAFE_CREATE_OPTIMIZER.matcher(optimizer).matches())) {
+            throw new IllegalArgumentException("Unsupported optimizer format");
+        }
+        Integer pretrainEpochs = request.getPretrainEpochs();
+        if (pretrainEpochs == null || pretrainEpochs < 0 || pretrainEpochs > MAX_PRETRAIN_EPOCHS) {
+            throw new IllegalArgumentException("pretrainEpochs must be between 0 and " + MAX_PRETRAIN_EPOCHS);
+        }
     }
 
     private DiscoverProjectDto toDiscoverDto(Project p, ProjectAccessRequest myRequest) {

@@ -57,9 +57,25 @@ public class ModelInitializationWorker {
     @Async("modelInitExecutor")
     public void initialize(UUID projectId, String modelType, String modelName, String optimizer,
                            String outputPath, int pretrainEpochs, String taskType) {
+        initialize(projectId, modelType, modelName, optimizer, outputPath, pretrainEpochs, taskType,
+                false, null, null);
+    }
+
+    @Async("modelInitExecutor")
+    public void initialize(UUID projectId, String modelType, String modelName, String optimizer,
+                           String outputPath, int pretrainEpochs, String taskType,
+                           boolean initFromPretrained, String baseRefSha256, String derivationSpec) {
         try {
-            modelInitializer.initializeModelFile(
-                    modelType, modelName, optimizer, outputPath, pretrainEpochs, taskType);
+            if (initFromPretrained
+                    || (baseRefSha256 != null && !baseRefSha256.isBlank())
+                    || (derivationSpec != null && !derivationSpec.isBlank())) {
+                modelInitializer.initializeModelFile(
+                        modelType, modelName, optimizer, outputPath, pretrainEpochs, taskType,
+                        initFromPretrained, baseRefSha256, derivationSpec);
+            } else {
+                modelInitializer.initializeModelFile(
+                        modelType, modelName, optimizer, outputPath, pretrainEpochs, taskType);
+            }
             complete(projectId, ProjectInitStatus.DONE);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

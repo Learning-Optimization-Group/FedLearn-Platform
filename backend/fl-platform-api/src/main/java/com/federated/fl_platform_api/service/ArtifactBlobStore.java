@@ -1,5 +1,9 @@
 package com.federated.fl_platform_api.service;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+
 /**
  * Content-addressed, write-once blob storage — the storage half of "write-new-not-overwrite".
  *
@@ -15,6 +19,16 @@ public interface ArtifactBlobStore {
 
     /** Read the bytes stored under {@code sha256}. */
     byte[] get(String sha256);
+
+    /** Open a verified, chunk-streamed {@link InputStream} over the blob identified by {@code sha256}. */
+    default InputStream openStream(String sha256) throws IOException {
+        return new ByteArrayInputStream(get(sha256));
+    }
+
+    /** Verify blob integrity in streaming chunks without buffering the payload on heap, returning exact byte length. */
+    default long verifyAndSize(String sha256) {
+        return -1L;
+    }
 
     /** True if a blob with this key exists. */
     boolean exists(String sha256);

@@ -5,12 +5,12 @@ import com.federated.fl_platform_api.dto.MembershipDto;
 import com.federated.fl_platform_api.dto.NotificationDto;
 import com.federated.fl_platform_api.exception.ResourceNotFoundException;
 import com.federated.fl_platform_api.model.*;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -25,18 +25,16 @@ public class MembershipService {
     @Autowired private ProjectRepository projectRepository;
     @Autowired private ProjectMembershipRepository membershipRepository;
     @Autowired private UserRepository userRepository;
+    @Autowired private OrganizationMembershipRepository orgMembershipRepository;
     @Autowired private AuthorizationService authz;
     @Autowired private NotificationService notifications;
 
     public List<MembershipDto> list(UUID projectId, MembershipRole filterRole) {
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        // Org isolation (read path): out-of-scope projects are treated as 404 so
-        // cross-tenant project existence is not leaked.
-        if (!authz.isInOrgScope(project.getOrgId())) {
+        if (!authz.isInOrgScope(project.getOrgId()) || !canManageMembers(project)) {
             throw ResourceNotFoundException.project(projectId);
         }
-        authz.requireOwnerOrMemberOrAdmin(project);
 
         List<ProjectMembership> rows = (filterRole == null)
             ? membershipRepository.findByIdProjectId(projectId)
@@ -58,21 +56,16 @@ public class MembershipService {
         }
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        // Org isolation (mutation): out-of-scope projects are a hard 403.
-        authz.requireOrgScope(project.getOrgId());
-
-        // Authorization: owner & admin can add any role. Member can only add CLIENT.
-        if (authz.isPlatformAdmin() || authz.isOwner(project)) {
-            // ok
-        } else if (role == MembershipRole.CLIENT
-                   && authz.hasMembership(project, MembershipRole.MEMBER)) {
-            // ok
-        } else {
-            throw new AccessDeniedException("Not allowed to add this membership");
+        if (!authz.isInOrgScope(project.getOrgId()) || !canAssignRole(project, role)) {
+            throw ResourceNotFoundException.project(projectId);
         }
 
         User target = userRepository.findByUsername(username)
             .orElseThrow(() -> ResourceNotFoundException.forEntity("User", username));
+
+        if (!belongsToProjectOrg(target, project)) {
+            throw ResourceNotFoundException.forEntity("User", username);
+        }
 
         if (project.getUser() != null && target.getId().equals(project.getUser().getId())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
@@ -98,21 +91,16 @@ public class MembershipService {
     public void remove(UUID projectId, Long userId) {
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        // Org isolation (mutation): out-of-scope projects are a hard 403.
-        authz.requireOrgScope(project.getOrgId());
+        if (!authz.isInOrgScope(project.getOrgId()) || !canManageMembers(project)) {
+            throw ResourceNotFoundException.project(projectId);
+        }
 
         ProjectMembership existing = membershipRepository
             .findByIdProjectIdAndIdUserId(projectId, userId)
             .orElseThrow(() -> ResourceNotFoundException.forEntity("Membership", userId));
 
-        // Same authz rules as add(): owner/admin can remove any; member can remove CLIENT.
-        if (authz.isPlatformAdmin() || authz.isOwner(project)) {
-            // ok
-        } else if (existing.getRole() == MembershipRole.CLIENT
-                   && authz.hasMembership(project, MembershipRole.MEMBER)) {
-            // ok
-        } else {
-            throw new AccessDeniedException("Not allowed to remove this membership");
+        if (!canAssignRole(project, existing.getRole())) {
+            throw ResourceNotFoundException.project(projectId);
         }
 
         membershipRepository.deleteByIdProjectIdAndIdUserId(projectId, userId);
@@ -135,6 +123,26 @@ public class MembershipService {
         n.setSubjectUsername(subject.getUsername());
         n.setRole(role.name());
         notifications.notifyUser(subject.getId(), n);
+    }
+
+    private boolean canManageMembers(Project project) {
+        return authz.isPlatformAdmin()
+                || authz.isOwner(project)
+                || authz.hasMembership(project, MembershipRole.MEMBER);
+    }
+
+    private boolean canAssignRole(Project project, MembershipRole role) {
+        return authz.isPlatformAdmin()
+                || authz.isOwner(project)
+                || (role == MembershipRole.CLIENT && authz.hasMembership(project, MembershipRole.MEMBER));
+    }
+
+    private boolean belongsToProjectOrg(User target, Project project) {
+        if (project.getOrgId() == null) {
+            return false;
+        }
+        return orgMembershipRepository.findByUserId(target.getId()).stream()
+                .anyMatch(m -> project.getOrgId().equals(m.getOrgId()));
     }
 
     private MembershipDto toDto(ProjectMembership m) {

@@ -8,6 +8,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { LogOut, Copy, Check, Loader2 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { cn } from '../../lib/utils';
+import { formatDate, formatDateTime } from '../../lib/format';
+import { useCopyToClipboard } from '../../hooks/useCopyToClipboard';
 import { Button, Card, Input, FormField } from '../ui';
 import { PageHeader } from './PageHeader';
 import { SERVER_ROOT_URL } from '../../lib/serverConfig';
@@ -40,18 +42,6 @@ function validatePassword(password: string): string | null {
   return null;
 }
 
-function formatDate(iso?: string): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString();
-}
-
-function formatDateTime(iso?: string): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
-}
-
 function Row({
   label,
   value,
@@ -61,22 +51,7 @@ function Row({
   value: string;
   copyable?: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    if (!copied) return;
-    const t = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(t);
-  }, [copied]);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-    } catch {
-      /* no-op */
-    }
-  };
+  const { copied, copy } = useCopyToClipboard(1500);
 
   return (
     <div className="flex items-center justify-between gap-4 py-2.5 border-b border-hairline last:border-b-0">
@@ -87,7 +62,7 @@ function Row({
           <Button
             variant="ghost"
             size="sm"
-            onClick={handleCopy}
+            onClick={() => { void copy(value); }}
             className={cn(copied && 'text-success hover:text-success')}
             title="Copy value"
           >

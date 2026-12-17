@@ -1,20 +1,33 @@
 package com.federated.fl_platform_api.dto;
 
 
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
 
 public class CreateProjectRequest {
 
     @NotEmpty(message = "Project name cannot be empty")
+    @Size(max = 128, message = "Project name cannot exceed 128 characters")
     private String name;
 
     @NotEmpty(message = "Model type cannot be empty")
+    @Size(max = 64, message = "modelType cannot exceed 64 characters")
+    @Pattern(regexp = "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            message = "modelType must match [A-Za-z0-9][A-Za-z0-9_-]*")
     private String modelType;
 
+    @Size(max = 128, message = "modelName cannot exceed 128 characters")
+    @Pattern(regexp = "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
+            message = "modelName must match [A-Za-z0-9][A-Za-z0-9._/-]*")
     private String modelName;
 
+    @Size(max = 64, message = "optimizer cannot exceed 64 characters")
+    @Pattern(regexp = "^[A-Za-z][A-Za-z0-9_-]*$",
+            message = "optimizer must match [A-Za-z][A-Za-z0-9_-]*")
     private String optimizer;
 
     @jakarta.validation.constraints.Pattern(regexp = "SEQ_CLASSIFICATION|CAUSAL_LM",
@@ -45,6 +58,7 @@ public class CreateProjectRequest {
 
     @NotNull(message = "pretrainEpochs must be provided")
     @Min(value = 0, message = "pretrainEpochs cannot be negative")
+    @Max(value = 100, message = "pretrainEpochs cannot exceed 100")
     private Integer pretrainEpochs;
 
 
@@ -123,6 +137,7 @@ public class CreateProjectRequest {
     // DA-14 Ph3.2: optional derivation record. Absent == a from-scratch recipe project (today's
     // behavior); persisted null-safe in ProjectService.createProject.
     private Boolean initFromPretrained;   // derive from a pretrained/frozen base
+    @com.fasterxml.jackson.annotation.JsonAlias("baseRefSha256")
     private String baseRef;               // content-addressed BASE_REF sha256 to derive from
     private String derivationSpec;        // JSON: dataset / head / freeze / lora
 

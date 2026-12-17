@@ -236,6 +236,10 @@ public class Project {
     @Column(name = "dp_clip_norm")
     private Double dpClipNorm;
 
+    /** Cumulative epsilon consumed across prior DP runs of this project (V38). */
+    @Column(name = "dp_consumed_epsilon", nullable = false)
+    private double dpConsumedEpsilon = 0.0;
+
     public boolean isRegulated() { return regulated; }
     public void setRegulated(boolean regulated) { this.regulated = regulated; }
 
@@ -250,6 +254,9 @@ public class Project {
 
     public Double getDpClipNorm() { return dpClipNorm; }
     public void setDpClipNorm(Double dpClipNorm) { this.dpClipNorm = dpClipNorm; }
+
+    public double getDpConsumedEpsilon() { return dpConsumedEpsilon; }
+    public void setDpConsumedEpsilon(double dpConsumedEpsilon) { this.dpConsumedEpsilon = dpConsumedEpsilon; }
 
     // DA-14 Ph3.2: per-project derivation record (V20). A NULL/false derivation == a normal
     // from-scratch recipe project (today's behavior); nothing on the training path reads these yet.

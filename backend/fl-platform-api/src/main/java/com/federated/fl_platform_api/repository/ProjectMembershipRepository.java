@@ -19,8 +19,6 @@ public interface ProjectMembershipRepository
 
     List<ProjectMembership> findByIdProjectIdAndRole(UUID projectId, MembershipRole role);
 
-    List<ProjectMembership> findByIdUserId(Long userId);
-
     /** Membership count for the admin user DTO — avoids loading the full list. */
     long countByIdUserId(Long userId);
 
@@ -36,8 +34,6 @@ public interface ProjectMembershipRepository
     List<ProjectMembership> findByIdUserIdAndIdProjectIdIn(Long userId, Collection<UUID> projectIds);
 
     boolean existsByIdProjectIdAndIdUserIdAndRole(UUID projectId, Long userId, MembershipRole role);
-
-    long countByIdProjectId(UUID projectId);
 
     /**
      * Returns the current MAX(partition_id) for the project; -1 if the project

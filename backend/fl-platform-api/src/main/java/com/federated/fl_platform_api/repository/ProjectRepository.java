@@ -101,8 +101,8 @@ public interface ProjectRepository extends JpaRepository<Project, UUID> {
     @Query("""
         select p from Project p
         left join p.user owner
-        where (lower(p.name) like :pattern
-               or lower(owner.username) like :pattern)
+        where (lower(p.name) like :pattern escape '\\'
+               or lower(owner.username) like :pattern escape '\\')
           and (:visibility is null or p.visibility = :visibility)
         order by p.name asc
     """)

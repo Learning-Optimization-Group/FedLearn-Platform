@@ -48,12 +48,6 @@ export async function listArtifacts(projectId: string): Promise<ArtifactDto[]> {
     return Array.isArray(res.data) ? res.data : [];
 }
 
-/** Fetches a single artifact by id. */
-export async function getArtifact(id: string): Promise<ArtifactDto> {
-    const res = await api.get<ArtifactDto>(`/artifacts/${id}`);
-    return res.data;
-}
-
 /** Fetches an artifact's ancestor chain (root-most first as returned by the backend). */
 export async function getLineage(id: string): Promise<LineageNode[]> {
     const res = await api.get<LineageNode[]>(`/artifacts/${id}/lineage`);

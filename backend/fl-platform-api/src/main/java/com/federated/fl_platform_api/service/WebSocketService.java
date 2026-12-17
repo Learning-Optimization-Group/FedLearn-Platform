@@ -66,10 +66,10 @@ public class WebSocketService {
         messagingTemplate.convertAndSend(destination, result);
     }
 
-    /** Broadcasts one generation token line ({"token":"…"}) to the project's inference topic. */
-    public void sendInferenceToken(UUID projectId, String tokenJson) {
-        if (projectId == null || tokenJson == null) return;
-        messagingTemplate.convertAndSend("/topic/inference/" + projectId.toString(), tokenJson);
+    /** Streams one generation token payload to the requesting user's STOMP queue. */
+    public void sendUserInferenceToken(String username, String tokenJson) {
+        if (username == null || username.isBlank() || tokenJson == null) return;
+        messagingTemplate.convertAndSendToUser(username, "/queue/inference", tokenJson);
     }
 
     @Autowired

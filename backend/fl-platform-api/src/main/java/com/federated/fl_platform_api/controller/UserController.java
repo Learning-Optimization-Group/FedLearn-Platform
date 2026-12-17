@@ -1,7 +1,9 @@
 package com.federated.fl_platform_api.controller;
 
+import com.federated.fl_platform_api.audit.Auditable;
 import com.federated.fl_platform_api.dto.RegisterRequest;
 import com.federated.fl_platform_api.exception.ResourceNotFoundException;
+import com.federated.fl_platform_api.model.AuditAction;
 import com.federated.fl_platform_api.model.User;
 import com.federated.fl_platform_api.repository.UserRepository;
 import com.federated.fl_platform_api.service.UserService;
@@ -39,6 +41,8 @@ public class UserController {
     }
 
     @PostMapping
+    @PreAuthorize("hasRole('PLATFORM_ADMIN')")
+    @Auditable(action = AuditAction.USER_REGISTERED, targetType = "USER")
     public ResponseEntity<User> createUser(@Valid @RequestBody RegisterRequest request) {
         // UserAlreadyExistsException → 409 via GlobalExceptionHandler.
         User newUser = new User();

@@ -18,11 +18,6 @@
     color: var(--fg-muted);
   }
 
-  /* Legacy hero gradient-text class — now a plain accent ink. */
-  .text-ember {
-    color: var(--accent);
-  }
-
   /* Pill chip — quiet surface, hairline border, used for badges/tags. */
   .chip {
     display: inline-flex;
@@ -35,11 +30,6 @@
     color: var(--fg-muted);
     font-size: 12px;
     font-weight: 500;
-  }
-
-  /* Legacy halo class — now the standard card shadow. */
-  .glow-ember {
-    box-shadow: var(--shadow-card);
   }
 
   /* Icon tile for feature rows — flat fill, accent ink. */
@@ -69,19 +59,6 @@
 }
 
 @layer utilities {
-  /* Legacy ambient backgrounds — now the plain canvas. */
-  .bg-ambient {
-    background: var(--canvas);
-  }
-  .bg-ambient-soft {
-    background: var(--canvas);
-  }
-
-  /* Legacy texture — retired. */
-  .bg-grid {
-    background: transparent;
-  }
-
   /* Hairline divider. */
   .rule-fade {
     height: 1px;
@@ -106,10 +83,6 @@
 }
 .dot-pulse {
   animation: status-pulse 1.8s var(--ease-in-out) infinite;
-}
-/* Legacy decorative motion — retired. */
-.float-slow {
-  animation: none;
 }
 .flow-line {
   stroke-dasharray: 2 9;

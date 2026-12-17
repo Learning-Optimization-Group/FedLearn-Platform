@@ -2,6 +2,8 @@ package com.federated.fl_platform_api.service;
 
 import com.federated.fl_platform_api.dto.NotificationDto;
 import com.federated.fl_platform_api.dto.OwnerRequestDto;
+import com.federated.fl_platform_api.email.EmailMessage;
+import com.federated.fl_platform_api.email.EmailService;
 import com.federated.fl_platform_api.exception.ResourceNotFoundException;
 import com.federated.fl_platform_api.model.AccessRequestStatus;
 import com.federated.fl_platform_api.model.OwnerPromotionRequest;
@@ -9,14 +11,18 @@ import com.federated.fl_platform_api.model.PlatformRole;
 import com.federated.fl_platform_api.model.User;
 import com.federated.fl_platform_api.repository.OwnerPromotionRequestRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.util.HtmlUtils;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -29,10 +35,13 @@ import java.util.stream.Collectors;
 @Service
 public class OwnerPromotionService {
 
+    private static final Logger log = LoggerFactory.getLogger(OwnerPromotionService.class);
+
     @Autowired private OwnerPromotionRequestRepository requestRepository;
     @Autowired private UserRepository userRepository;
     @Autowired private AuthorizationService authz;
     @Autowired private NotificationService notifications;
+    @Autowired(required = false) private EmailService emailService;
 
     @Transactional
     public OwnerRequestDto submit(String message) {
@@ -65,6 +74,7 @@ public class OwnerPromotionService {
         n.setSubjectId(caller.getId());
         n.setSubjectUsername(caller.getUsername());
         notifications.notifyPlatformAdmins(n);
+        notifyAdminsByEmail(caller);
 
         return toDto(saved);
     }
@@ -121,8 +131,60 @@ public class OwnerPromotionService {
         n.setSubjectUsername(req.getUser().getUsername());
         n.setDecision(decision.name());
         notifications.notifyUser(req.getUser().getId(), n);
+        sendDecisionEmail(req.getUser(), decision);
 
         return toDto(saved);
+    }
+
+    private void notifyAdminsByEmail(User requester) {
+        if (emailService == null) {
+            return;
+        }
+        String username = requester.getUsername() == null ? "a user" : requester.getUsername();
+        String safeName = HtmlUtils.htmlEscape(username);
+        for (User admin : userRepository.findByPlatformRole(PlatformRole.PLATFORM_ADMIN)) {
+            sendEmailSafely(
+                    admin.getEmail(),
+                    "FedLearn: New owner promotion request from " + username,
+                    "<p>User <strong>" + safeName + "</strong> requested project owner access on FedLearn.</p>",
+                    "User " + username + " requested project owner access on FedLearn.",
+                    "owner-promotion-requested");
+        }
+    }
+
+    private void sendDecisionEmail(User target, AccessRequestStatus decision) {
+        if (emailService == null || target == null) {
+            return;
+        }
+        boolean approved = decision == AccessRequestStatus.APPROVED;
+        String username = target.getUsername() == null ? "there" : target.getUsername();
+        String safeName = HtmlUtils.htmlEscape(username);
+        String subject = approved
+                ? "FedLearn: Your project owner request was approved"
+                : "FedLearn: Your project owner request was denied";
+        String html = approved
+                ? "<p>Hi " + safeName + ",</p><p>Your request for project owner permissions has been approved. You can now create and manage federated learning projects.</p>"
+                : "<p>Hi " + safeName + ",</p><p>Your request for project owner permissions was denied by a platform administrator.</p>";
+        String text = approved
+                ? "Hi " + username + ",\n\nYour request for project owner permissions has been approved. You can now create and manage federated learning projects."
+                : "Hi " + username + ",\n\nYour request for project owner permissions was denied by a platform administrator.";
+        sendEmailSafely(target.getEmail(), subject, html, text, "owner-promotion-decided");
+    }
+
+    private void sendEmailSafely(String to, String subject, String htmlBody, String textBody, String category) {
+        if (emailService == null || to == null || to.isBlank()) {
+            return;
+        }
+        try {
+            emailService.send(new EmailMessage(
+                    to.trim(),
+                    subject,
+                    htmlBody,
+                    textBody,
+                    Map.of("X-FedLearn-Category", category)));
+        } catch (RuntimeException e) {
+            log.warn("Failed to deliver {} email to {}: {}", category, to, e.getMessage());
+        }
     }
 
     private OwnerRequestDto toDto(OwnerPromotionRequest r) {

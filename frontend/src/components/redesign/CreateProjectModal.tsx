@@ -4,7 +4,14 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
-import { fetchModelRecipes, fetchProject, errorMessage, type ModelRecipe, type Project } from '../../services/apiServices';
+import {
+  fetchModelRecipes,
+  fetchProject,
+  errorMessage,
+  type ModelRecipe,
+  type Project,
+  type ProjectData,
+} from '../../services/apiServices';
 import { Modal, Input, Select, Button, FormField } from '../ui';
 
 // BA-1: a freshly created project comes back INITIALIZING while the backend prepares its weights on an
@@ -37,15 +44,7 @@ const FALLBACK_RECIPES: ModelRecipe[] = [
 interface CreateProjectModalProps {
   isOpen: boolean;
   /** Creates the project and resolves with it. The returned project may be INITIALIZING (BA-1). */
-  onSubmit: (data: {
-    name: string;
-    modelType: string;
-    modelName: string;
-    optimizer: string;
-    pretrainEpochs: number;
-    taskType?: string;
-    trainingArm?: string;
-  }) => Promise<Project>;
+  onSubmit: (data: ProjectData) => Promise<Project>;
   /** Called once the created project is persisted (ready or failed) so the parent can refresh its list. */
   onCreated: () => void;
   onClose: () => void;
@@ -64,6 +63,13 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
   // Frozen-head vs full fine-tune. FULL is the default so a user who does not engage with the
   // choice gets exactly the pre-P1 behaviour.
   const [trainingArm, setTrainingArm] = useState('FULL');
+  const [regulated, setRegulated] = useState(false);
+  const [dpEnabled, setDpEnabled] = useState(false);
+  const [dpTargetEpsilon, setDpTargetEpsilon] = useState(6);
+  const [dpDelta, setDpDelta] = useState(0.00001);
+  const [dpClipNorm, setDpClipNorm] = useState(1.5);
+  const [initFromPretrained, setInitFromPretrained] = useState(false);
+  const [baseRefSha256, setBaseRefSha256] = useState('');
   const [error, setError] = useState('');
   // 'form' shows the inputs; 'preparing' shows the spinner while init is polled (BA-1).
   const [phase, setPhase] = useState<'form' | 'preparing'>('form');
@@ -103,6 +109,7 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
   const offersArmChoice = (selectedRecipe?.supportedArms?.length ?? 0) > 1;
   const tradeoff = offersArmChoice ? selectedRecipe?.armTradeoff : undefined;
   const armFacts = tradeoff?.arms?.[trainingArm];
+  const supportsPolicyAndDerivation = !['XGBOOST', 'NIH_PNEUMONIA_CNN'].includes(modelType);
 
   // When the selected type changes, reset base model + optimizer to its first.
   useEffect(() => {
@@ -113,6 +120,12 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
     // could submit an arm this recipe never declared.
     setTrainingArm('FULL');
     setTaskType('SEQ_CLASSIFICATION');
+    if (['XGBOOST', 'NIH_PNEUMONIA_CNN'].includes(selectedRecipe.key)) {
+      setRegulated(false);
+      setDpEnabled(false);
+      setInitFromPretrained(false);
+      setBaseRefSha256('');
+    }
   }, [modelType, selectedRecipe]);
 
   // Reset on close; also cancel any in-flight init poll so it stops updating state.
@@ -126,6 +139,13 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
       setName('');
       setModelType('');
       setPretrainEpochs(0);
+      setRegulated(false);
+      setDpEnabled(false);
+      setDpTargetEpsilon(6);
+      setDpDelta(0.00001);
+      setDpClipNorm(1.5);
+      setInitFromPretrained(false);
+      setBaseRefSha256('');
       setError('');
       setPhase('form');
     }
@@ -151,16 +171,49 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (phase !== 'form' || isSubmitting || isSubmittingRef.current) return;
+    setError('');
+    const privacyActive = supportsPolicyAndDerivation && (regulated || dpEnabled);
+    if (privacyActive) {
+      if (!(Number(dpTargetEpsilon) > 0) || !(Number(dpDelta) > 0 && Number(dpDelta) < 1) || !(Number(dpClipNorm) > 0)) {
+        setError('Differential privacy requires target epsilon > 0, delta in (0, 1), and clip norm > 0.');
+        return;
+      }
+    }
+    const trimmedSha = baseRefSha256.trim().toLowerCase();
+    if (supportsPolicyAndDerivation && initFromPretrained && trimmedSha && !/^[0-9a-f]{64}$/.test(trimmedSha)) {
+      setError('Base artifact SHA-256 must be a 64-character hex digest.');
+      return;
+    }
     isSubmittingRef.current = true;
     setIsSubmitting(true);
-    setError('');
     try {
-      const created = await onSubmit({ name, modelType, modelName, optimizer,
-                       pretrainEpochs: ['XGBOOST', 'NIH_PNEUMONIA_CNN'].includes(modelType) ? 0 : pretrainEpochs,
-                       ...(modelType === 'LLM_LORA' ? { taskType } : {}),
-                       // Sent only when the recipe actually offers a choice — otherwise the field
-                       // would assert an arm the recipe never declared.
-                       ...(offersArmChoice ? { trainingArm } : {}) });
+      const payload: ProjectData = {
+        name,
+        modelType,
+        modelName,
+        optimizer,
+        pretrainEpochs: ['XGBOOST', 'NIH_PNEUMONIA_CNN'].includes(modelType) ? 0 : pretrainEpochs,
+        ...(modelType === 'LLM_LORA' ? { taskType } : {}),
+        // Sent only when the recipe actually offers a choice — otherwise the field
+        // would assert an arm the recipe never declared.
+        ...(offersArmChoice ? { trainingArm } : {}),
+        ...(privacyActive
+          ? {
+              regulated,
+              dpEnabled: true,
+              dpTargetEpsilon: Number(dpTargetEpsilon),
+              dpDelta: Number(dpDelta),
+              dpClipNorm: Number(dpClipNorm),
+            }
+          : {}),
+        ...(supportsPolicyAndDerivation && initFromPretrained
+          ? {
+              initFromPretrained: true,
+              ...(trimmedSha ? { baseRef: trimmedSha, baseRefSha256: trimmedSha } : {}),
+            }
+          : {}),
+      };
+      const created = await onSubmit(payload);
 
       // BA-1: model init runs on an async worker, so the project comes back INITIALIZING. Show a
       // "Preparing" state and poll until it's ready (CREATED) or failed before we close — don't drop
@@ -378,6 +431,97 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
             min="0"
           />
         </FormField>}
+
+        {supportsPolicyAndDerivation && (
+          <div className="flex flex-col gap-3 rounded-lg border border-hairline bg-surface-2 p-3.5">
+            <p className="text-label font-medium text-fg">Privacy &amp; derivation policy</p>
+            <label className="flex items-start gap-2.5 text-body text-fg cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-1 h-4 w-4 accent-accent"
+                checked={regulated}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setRegulated(checked);
+                  if (checked) setDpEnabled(true);
+                }}
+              />
+              <span>
+                Regulated workload (enforces Differential Privacy before training)
+              </span>
+            </label>
+            <label className="flex items-start gap-2.5 text-body text-fg cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-1 h-4 w-4 accent-accent"
+                checked={regulated || dpEnabled}
+                disabled={regulated}
+                onChange={(e) => setDpEnabled(e.target.checked)}
+              />
+              <span>Enable Central Differential Privacy</span>
+            </label>
+
+            {(regulated || dpEnabled) && (
+              <div className="grid grid-cols-3 gap-3 pt-1">
+                <FormField label="Target epsilon (ε)" help="Guidance: 4–8 for regulated data.">
+                  <Input
+                    type="number"
+                    min="0.0001"
+                    step="any"
+                    value={dpTargetEpsilon}
+                    onChange={(e) => setDpTargetEpsilon(Number(e.target.value))}
+                    required
+                  />
+                </FormField>
+                <FormField label="Delta (δ)" help="Failure probability in (0, 1).">
+                  <Input
+                    type="number"
+                    min="0.000000000001"
+                    max="0.999999"
+                    step="any"
+                    value={dpDelta}
+                    onChange={(e) => setDpDelta(Number(e.target.value))}
+                    required
+                  />
+                </FormField>
+                <FormField label="Clip norm (C)" help="Per-client L2 update bound.">
+                  <Input
+                    type="number"
+                    min="0.0001"
+                    step="any"
+                    value={dpClipNorm}
+                    onChange={(e) => setDpClipNorm(Number(e.target.value))}
+                    required
+                  />
+                </FormField>
+              </div>
+            )}
+
+            <label className="flex items-start gap-2.5 text-body text-fg cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                className="mt-1 h-4 w-4 accent-accent"
+                checked={initFromPretrained}
+                onChange={(e) => setInitFromPretrained(e.target.checked)}
+              />
+              <span>Derive from pretrained base (V20)</span>
+            </label>
+
+            {initFromPretrained && (
+              <FormField
+                label="Base artifact SHA-256 (optional)"
+                help="Content address of the frozen base artifact to record in lineage."
+              >
+                <Input
+                  type="text"
+                  value={baseRefSha256}
+                  onChange={(e) => setBaseRefSha256(e.target.value)}
+                  placeholder="64-character lowercase hex sha256"
+                />
+              </FormField>
+            )}
+          </div>
+        )}
       </form>
         </>
       )}
