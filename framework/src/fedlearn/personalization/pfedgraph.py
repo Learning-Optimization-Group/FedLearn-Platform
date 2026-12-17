@@ -98,6 +98,12 @@ class PFedGraphStrategy(PersonalizedStrategy):
         ]
         if not valid:
             raise ValueError("No valid client updates with positive sample counts.")
+        for cid, params, _n in valid:
+            for key, tensor in params.items():
+                if not torch.isfinite(tensor).all():
+                    raise ValueError(
+                        f"Client {cid!r} update contains non-finite values in parameter {key!r}"
+                    )
 
         counts = torch.tensor([float(n) for _cid, _p, n in valid], dtype=torch.float32)
         p = counts / counts.sum()

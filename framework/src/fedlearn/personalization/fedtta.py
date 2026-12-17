@@ -56,8 +56,11 @@ class TTAClientAdapter:
         self._t3a_supports: Dict[int, list[Tuple[float, torch.Tensor]]] = {}
 
         self._head_module = _resolve_head_module(self.model, head_attr)
-        if self._head_module is not None:
+        self._hook_handle = (
             self._head_module.register_forward_pre_hook(self._capture_features)
+            if self._head_module is not None
+            else None
+        )
 
         self.global_head = global_head
         self.e_logit: Optional[nn.Parameter] = None
@@ -77,23 +80,30 @@ class TTAClientAdapter:
         if inputs and isinstance(inputs[0], torch.Tensor):
             self._last_features = inputs[0]
 
+    def close(self) -> None:
+        """Detach registered forward pre-hook from the adapted model."""
+        if self._hook_handle is not None:
+            self._hook_handle.remove()
+            self._hook_handle = None
+
     @property
     def e(self) -> float:
         return 0.0 if self.e_logit is None else float(torch.sigmoid(self.e_logit).item())
 
     def _configure_bn_train(self) -> list[nn.Parameter]:
-        bn_params: list[nn.Parameter] = []
+        norm_params: list[nn.Parameter] = []
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
         for mod in self.model.modules():
-            if isinstance(mod, nn.modules.batchnorm._BatchNorm):
-                mod.train()
-                mod.momentum = self.bn_momentum
+            if isinstance(mod, (nn.modules.batchnorm._BatchNorm, nn.LayerNorm, nn.GroupNorm)):
+                if isinstance(mod, nn.modules.batchnorm._BatchNorm):
+                    mod.train()
+                    mod.momentum = self.bn_momentum
                 for p in mod.parameters():
                     p.requires_grad_(True)
-                    bn_params.append(p)
-        return bn_params
+                    norm_params.append(p)
+        return norm_params
 
     def _build_optimizer(self) -> Optional[torch.optim.Optimizer]:
         if self.mode == "bn":
@@ -160,9 +170,12 @@ class TTAClientAdapter:
                 if feat is not None:
                     batch_feat = feat.mean(dim=0)
                     if self._ema_feature is not None:
-                        loss = loss + self.fa_weight * F.mse_loss(batch_feat, self._ema_feature)
+                        ema_ref = self._ema_feature.to(
+                            device=batch_feat.device, dtype=batch_feat.dtype
+                        )
+                        loss = loss + self.fa_weight * F.mse_loss(batch_feat, ema_ref)
                         self._ema_feature = (
-                            self.ema_alpha * self._ema_feature
+                            self.ema_alpha * ema_ref
                             + (1.0 - self.ema_alpha) * batch_feat.detach()
                         )
                     else:
@@ -172,6 +185,8 @@ class TTAClientAdapter:
                 log_p = F.log_softmax(logits, dim=-1)
                 loss = -(F.softmax(logits, dim=-1) * log_p).sum(dim=-1).mean()
 
+            if not torch.isfinite(loss):
+                raise ValueError("TTAClientAdapter encountered non-finite adaptation loss")
             if self._optimizer is not None and loss.requires_grad:
                 self._optimizer.zero_grad()
                 loss.backward()
@@ -274,6 +289,9 @@ class FedCTTAStrategy(PersonalizedStrategy):
             else list(probes) if probes is not None else []
         )
         if len(raw_probes) == len(valid):
+            for idx, probe in enumerate(raw_probes):
+                if not torch.isfinite(probe).all():
+                    raise ValueError(f"Non-finite probe logits recorded for client index {idx}")
             mus = torch.stack([
                 t.detach().float().cpu().mean(dim=0)
                 if t.ndim >= 2

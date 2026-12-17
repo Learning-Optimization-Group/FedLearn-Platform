@@ -191,7 +191,8 @@ class DittoClient(LocalTrainer):
                 if lam > 0.0:
                     for name, param in self.model.named_parameters():
                         if param.grad is not None and name in w_anchor:
-                            param.grad.add_(param.detach() - w_anchor[name], alpha=lam)
+                            anchor_t = w_anchor[name].to(device=param.device, dtype=param.dtype)
+                            param.grad.add_(param.detach() - anchor_t, alpha=lam)
                 optimizer.step()
 
         self.personalized_state = OrderedDict(
