@@ -220,7 +220,7 @@ def run_track(*, mode: str = "smoke", seed: int = 42) -> Dict[str, Any]:
     t0 = time.perf_counter()
     set_seed(seed)
 
-    from fedlearn.privacy.audit import canary_audit, gdp_epsilon_for_mu
+    from fedlearn.privacy.audit import canary_audit
     from fedlearn.privacy.dp_accountant import RDPAccountant
     from fedlearn.privacy.gdp_accountant import gdp_epsilon
 

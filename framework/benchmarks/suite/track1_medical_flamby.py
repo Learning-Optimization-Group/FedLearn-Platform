@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import time
 from collections import OrderedDict
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -321,7 +321,10 @@ def run_track(*, mode: str = "smoke", seed: int = 42) -> Dict[str, Any]:
 
     for ds_name in workloads:
         splits, test_pair, in_dim, num_classes, data_source = _load_flamby_adapter(ds_name, seed, mode)
-        model_fn = lambda d=in_dim, c=num_classes: _LinearClassifier(d, c)
+
+        def model_fn(d: int = in_dim, c: int = num_classes) -> nn.Module:
+            return _LinearClassifier(d, c)
+
         set_seed(seed)
         init_params = clone_state(model_fn().state_dict())
 

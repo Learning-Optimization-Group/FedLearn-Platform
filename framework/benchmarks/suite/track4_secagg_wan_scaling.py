@@ -33,7 +33,6 @@ from . import (
 def _run_live_lightsecagg(n_clients: int, dropout_rate: float, length: int, seed: int) -> Dict[str, Any]:
     """Execute real Shamir LightSecAgg end-to-end with simulated post-upload dropout."""
     from fedlearn.security.lightsecagg import (
-        PRIME,
         aggregate_shares,
         client_mask,
         mask_values,

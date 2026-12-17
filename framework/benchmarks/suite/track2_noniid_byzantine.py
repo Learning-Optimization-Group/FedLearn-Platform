@@ -10,10 +10,9 @@ four adversarial regimes:
 """
 from __future__ import annotations
 
-import math
 import time
 from collections import OrderedDict
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -41,6 +40,13 @@ class _CifarProxyNet(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
+
+
+def _make_model_fn(in_dim: int, num_classes: int) -> Callable[[], nn.Module]:
+    def _build() -> nn.Module:
+        return _CifarProxyNet(in_dim=in_dim, num_classes=num_classes)
+
+    return _build
 
 
 def _build_niid_cifar_proxy(
@@ -187,9 +193,7 @@ def _run_sim_defense(
     from fedlearn.simulation.federation import SimulatedFederation
 
     splits = dataset["splits"]
-    in_dim = dataset["in_dim"]
-    num_classes = dataset["num_classes"]
-    model_fn = lambda: _CifarProxyNet(in_dim=in_dim, num_classes=num_classes)
+    model_fn = _make_model_fn(dataset["in_dim"], dataset["num_classes"])
 
     def _client_factory(cid: int, client_rng: Any) -> Any:
         base_factory = make_torch_client_factory(model_fn, splits, lr=lr, local_epochs=1, batch_size=32)
@@ -250,7 +254,7 @@ def _run_dp_brem_or_arc(
 
     set_seed(seed)
     splits = dataset["splits"]
-    model_fn = lambda: _CifarProxyNet(in_dim=dataset["in_dim"], num_classes=dataset["num_classes"])
+    model_fn = _make_model_fn(dataset["in_dim"], dataset["num_classes"])
     global_params = clone_state(init_params)
     keys = list(global_params.keys())
     momentum = OrderedDict((k, torch.zeros_like(v)) for k, v in global_params.items())
@@ -350,7 +354,7 @@ def run_track(*, mode: str = "smoke", seed: int = 42) -> Dict[str, Any]:
 
     for alpha in alphas:
         dataset = _build_niid_cifar_proxy(num_clients=num_clients, alpha=alpha, seed=seed, mode=mode)
-        model_fn = lambda: _CifarProxyNet(in_dim=dataset["in_dim"], num_classes=dataset["num_classes"])
+        model_fn = _make_model_fn(dataset["in_dim"], dataset["num_classes"])
         set_seed(seed)
         init_params = clone_state(model_fn().state_dict())
 

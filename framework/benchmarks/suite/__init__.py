@@ -11,14 +11,13 @@ import datetime as _dt
 import importlib
 import inspect
 import math
-import os
 import platform
 import socket
 import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
