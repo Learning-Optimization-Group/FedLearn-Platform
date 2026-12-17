@@ -3,14 +3,8 @@ if __name__ == "__main__":
     dispatch_tree_cli("init")
 
 import argparse
-import numpy as np
-import torch
-from torch import nn
-import torch.nn.functional as F
-from torch.utils.data import DataLoader, Subset
-from torchvision.datasets import CIFAR10
-import torchvision.transforms as transforms
 import os
+import numpy as np
 
 # ECG/MLP dims now live in the recipe registry (recipes.get_recipe('MLP').build_model); the ECG
 # CSV path lives in recipes._ecg_default_csv_path — this script no longer hardcodes them.
@@ -18,26 +12,6 @@ import os
 # ==============================================================================
 # --- Model Definitions ---
 # ==============================================================================
-class CnnNet(nn.Module):
-    """A simple CNN for CIFAR-10, identical to the one in client.py."""
-    def __init__(self) -> None:
-        super(CnnNet, self).__init__()
-        self.conv1 = nn.Conv2d(3, 6, 5)
-        self.pool = nn.MaxPool2d(2, 2)
-        self.conv2 = nn.Conv2d(6, 16, 5)
-        self.fc1 = nn.Linear(16 * 5 * 5, 120)
-        self.fc2 = nn.Linear(120, 84)
-        self.fc3 = nn.Linear(84, 10)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.pool(F.relu(self.conv1(x)))
-        x = self.pool(F.relu(self.conv2(x)))
-        x = x.view(-1, 16 * 5 * 5)
-        x = F.relu(self.fc1(x))
-        x = F.relu(self.fc2(x))
-        x = self.fc3(x)
-        return x
-
 def get_model(model_type: str, model_name: str, device: str, aggregation: str = "FFA_LORA",
               task_type: str = "SEQ_CLASSIFICATION"):
     """Returns a model instance based on the user's selection.
@@ -61,6 +35,8 @@ def get_model(model_type: str, model_name: str, device: str, aggregation: str = 
 # ==============================================================================
 def get_optimizer(optimizer_name: str, model_parameters):
     """Returns a PyTorch optimizer instance based on its name."""
+    import torch
+
     print(f"Using optimizer: {optimizer_name}")
     optimizer_name = optimizer_name.lower()
     if optimizer_name == 'adamw':
@@ -76,6 +52,8 @@ def get_optimizer(optimizer_name: str, model_parameters):
 
 def train(net, trainloader, epochs: int, optimizer_name: str, device: str):
     """Train the network on the training set with a specified optimizer."""
+    import torch
+
     print(f"Starting CNN pre-training on device: {device}...")
     criterion = torch.nn.CrossEntropyLoss()
     optimizer = get_optimizer(optimizer_name, net.parameters())
@@ -108,7 +86,14 @@ def main():
                         choices=["SEQ_CLASSIFICATION", "CAUSAL_LM"], help="LLM_LORA task type (generative vs classification)")
     args = parser.parse_args()
 
-    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+    import torch
+
+    if torch.cuda.is_available():
+        DEVICE = "cuda"
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        DEVICE = "mps"
+    else:
+        DEVICE = "cpu"
     print(f"Using device: {DEVICE}")
 
     net = get_model(args.model_type, args.model_name, DEVICE, aggregation=args.aggregation,
@@ -137,6 +122,10 @@ def main():
 
     elif args.model_type.upper() == "CNN":
         if args.pretrain_epochs > 0:
+            from torch.utils.data import DataLoader, Subset
+            from torchvision.datasets import CIFAR10
+            import torchvision.transforms as transforms
+
             print(f"--- Starting server-side pre-training for CNN for {args.pretrain_epochs} epochs... ---")
             pytorch_transforms = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
             full_trainset = CIFAR10(root="./data", train=True, download=True, transform=pytorch_transforms)

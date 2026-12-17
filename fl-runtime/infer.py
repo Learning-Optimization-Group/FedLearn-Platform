@@ -26,6 +26,8 @@ Input file (JSON, written by the backend), one of:
   {"kind": "text",   "text": "The movie was surprisingly good."}
 """
 
+from __future__ import annotations
+
 if __name__ == "__main__":
     from workload_dispatch import dispatch_tree_cli
     dispatch_tree_cli("infer")
@@ -34,10 +36,12 @@ import argparse
 import json
 import sys
 import traceback
+from typing import TYPE_CHECKING
 
 import numpy as np
-import torch
-import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    import torch
 
 
 class InputError(ValueError):
@@ -80,6 +84,8 @@ def build_model(model_type: str, model_name: str, task_type: str = "SEQ_CLASSIFI
 
 def decode_npz(model_path: str) -> dict:
     """Decode the aggregated state from the .npz (keys use __DOT__ for '.')."""
+    import torch
+
     state = {}
     with np.load(model_path, allow_pickle=False) as npz:
         for key in npz.files:
@@ -125,6 +131,8 @@ def build_image_tensor(image_path: str, transform=None) -> torch.Tensor:
 
 
 def build_vector_tensor(values, expected_dim: int) -> torch.Tensor:
+    import torch
+
     if not isinstance(values, list):
         raise InputError("vector input requires a 'values' list")
     if len(values) != expected_dim:
@@ -157,6 +165,7 @@ def generate_text(net, tokenizer, prompt, max_new_tokens, temperature, device="c
     channel the backend rebroadcasts) and returns the final structured result.
     """
     from threading import Thread
+    import torch
     from transformers import TextIteratorStreamer
 
     ctx = getattr(net.config, "max_position_embeddings", 2048) or 2048
@@ -231,6 +240,9 @@ def main() -> int:
             json.dump(obj, f)
 
     try:
+        import torch
+        import torch.nn.functional as F
+
         device = "cpu"  # inference is single-sample; CPU is plenty and avoids CUDA surprises
         log(f"loading {args.model_type}/{args.model_name} from {args.model_path}")
 
