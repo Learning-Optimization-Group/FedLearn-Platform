@@ -522,9 +522,13 @@ class RunResultIdempotencyIntegrationTest {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
             jdbc.execute("SELECT pg_stat_clear_snapshot()");
-            Boolean waiting = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                    + "WHERE datname = current_database() AND wait_event_type = 'Lock' "
-                    + "AND (lower(query) LIKE '%runs%' OR lower(query) LIKE '%projects%'))", Boolean.class);
+            Boolean waiting = jdbc.queryForObject("SELECT EXISTS ("
+                    + "SELECT 1 FROM pg_stat_activity a "
+                    + "JOIN pg_locks l ON l.pid = a.pid "
+                    + "WHERE a.datname = current_database() "
+                    + "AND a.pid <> pg_backend_pid() "
+                    + "AND a.wait_event_type = 'Lock' "
+                    + "AND NOT l.granted)", Boolean.class);
             if (Boolean.TRUE.equals(waiting)) return;
             try {
                 Thread.sleep(10);
