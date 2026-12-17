@@ -34,3 +34,12 @@ framework/.coverage
 **/*.so
 **/*.log
 **/.DS_Store
+
+# Never bake local secrets or nested virtualenvs into an image.
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/.venv*/
+**/venv/
