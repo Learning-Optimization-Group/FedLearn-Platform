@@ -94,10 +94,20 @@ class OortSelector:
             if len(candidates) < k_exploit:
                 candidates = scored[:k_exploit]
             weights = np.array([max(s, 0.0) for s, _ in candidates], dtype=np.float64)
-            total = float(weights.sum())
-            probs = (weights / total) if total > 0.0 else None
-            idx = self._rng.choice(len(candidates), size=k_exploit, replace=False, p=probs)
-            chosen.extend(candidates[int(i)][1] for i in idx)
+            pos_indices = np.flatnonzero(weights > 0.0)
+            if len(pos_indices) >= k_exploit:
+                probs = weights / float(weights.sum())
+                idx = self._rng.choice(len(candidates), size=k_exploit, replace=False, p=probs)
+                chosen.extend(candidates[int(i)][1] for i in idx)
+            elif len(pos_indices) > 0:
+                chosen.extend(candidates[int(i)][1] for i in pos_indices)
+                zero_indices = np.flatnonzero(weights <= 0.0)
+                rem = k_exploit - len(pos_indices)
+                pick = self._rng.choice(zero_indices, size=rem, replace=False)
+                chosen.extend(candidates[int(i)][1] for i in pick)
+            else:
+                idx = self._rng.choice(len(candidates), size=k_exploit, replace=False)
+                chosen.extend(candidates[int(i)][1] for i in idx)
 
         if k_explore > 0:
             idx = self._rng.choice(len(unexplored), size=k_explore, replace=False)
@@ -111,7 +121,7 @@ class OortSelector:
         for cid, telem in tmap.items():
             self._telemetry[cid] = telem
         round_tag = max(1, int(outcome.round_num))
-        for cid in outcome.selected_ids:
+        for cid in dict.fromkeys((*outcome.selected_ids, *outcome.participated_ids)):
             self._last_selected_round[cid] = round_tag
 
         if self.target_duration_s is None and tmap:

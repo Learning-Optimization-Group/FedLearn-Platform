@@ -80,6 +80,20 @@ def _is_missing(val: Any) -> bool:
     return val is None or (isinstance(val, (float, np.floating)) and math.isnan(float(val)))
 
 
+def _hashable_cell(val: Any) -> Any:
+    if _is_missing(val):
+        return _MISSING_SENTINEL
+    if isinstance(val, np.ndarray):
+        return tuple(_hashable_cell(item) for item in val.tolist())
+    if isinstance(val, np.generic):
+        return val.item()
+    if isinstance(val, list):
+        return tuple(_hashable_cell(item) for item in val)
+    if isinstance(val, dict):
+        return tuple(sorted((str(k), _hashable_cell(v)) for k, v in val.items()))
+    return val
+
+
 def _dtype_compatible(spec: FeatureSpec, values: Sequence[Any]) -> bool:
     if spec.dtype.strip().lower() not in _NUMERIC_DTYPES:
         return True
@@ -154,10 +168,7 @@ def profile_local_dataset(
     dup_rate = 0.0
     if n_samples > 0 and specs:
         seen = {
-            tuple(
-                _MISSING_SENTINEL if _is_missing(columns[s.name][i]) else columns[s.name][i]
-                for s in specs
-            )
+            tuple(_hashable_cell(columns[s.name][i]) for s in specs)
             for i in range(n_samples)
         }
         dup_rate = (n_samples - len(seen)) / n_samples
