@@ -91,10 +91,17 @@ public class AdminController {
         // Dispatch to a dedicated service method per transition so each carries
         // its own @Auditable action (USER_SUSPENDED / USER_REACTIVATED) and the
         // aspect fires through the Spring proxy (self-invocation would bypass it).
-        UserStatus requested = UserStatus.valueOf(body.getStatus());
-        AdminUserDto dto = requested == UserStatus.SUSPENDED
-            ? adminService.suspendUser(id)
-            : adminService.reactivateUser(id);
+        UserStatus requested = parseUserStatus(body.getStatus());
+        AdminUserDto dto;
+        if (requested == UserStatus.SUSPENDED) {
+            dto = adminService.suspendUser(id);
+        } else if (requested == UserStatus.ACTIVE) {
+            dto = adminService.reactivateUser(id);
+        } else {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST,
+                    "Unsupported target user status: " + requested);
+        }
         return ResponseEntity.ok(dto);
     }
 
@@ -118,7 +125,7 @@ public class AdminController {
     @GetMapping("/owner-requests")
     public ResponseEntity<List<OwnerRequestDto>> ownerRequests(
             @RequestParam(value = "status", required = false) String status) {
-        AccessRequestStatus filter = status == null ? null : AccessRequestStatus.valueOf(status);
+        AccessRequestStatus filter = status == null ? null : parseAccessRequestStatus(status);
         return ResponseEntity.ok(ownerPromotionService.listForAdmin(filter));
     }
 
@@ -127,7 +134,7 @@ public class AdminController {
             @PathVariable Long id,
             @Valid @RequestBody DecideAccessRequestRequest body) {
         return ResponseEntity.ok(ownerPromotionService.decide(id,
-            AccessRequestStatus.valueOf(body.getDecision())));
+            parseAccessRequestStatus(body.getDecision())));
     }
 
     // ─── Project-deletion queue ──────────────────────────────────────────────
@@ -135,7 +142,7 @@ public class AdminController {
     @GetMapping("/deletion-requests")
     public ResponseEntity<List<DeletionRequestDto>> deletionRequests(
             @RequestParam(value = "status", required = false) String status) {
-        AccessRequestStatus filter = status == null ? null : AccessRequestStatus.valueOf(status);
+        AccessRequestStatus filter = status == null ? null : parseAccessRequestStatus(status);
         return ResponseEntity.ok(projectDeletionService.listForAdmin(filter));
     }
 
@@ -144,7 +151,25 @@ public class AdminController {
             @PathVariable Long id,
             @Valid @RequestBody DecideAccessRequestRequest body) {
         return ResponseEntity.ok(projectDeletionService.decide(id,
-            AccessRequestStatus.valueOf(body.getDecision())));
+            parseAccessRequestStatus(body.getDecision())));
+    }
+
+    private static UserStatus parseUserStatus(String raw) {
+        try {
+            return UserStatus.valueOf(raw);
+        } catch (IllegalArgumentException | NullPointerException ex) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST, "Invalid user status: " + raw);
+        }
+    }
+
+    private static AccessRequestStatus parseAccessRequestStatus(String raw) {
+        try {
+            return AccessRequestStatus.valueOf(raw);
+        } catch (IllegalArgumentException | NullPointerException ex) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST, "Invalid request status: " + raw);
+        }
     }
 
     // ─── Artifact blob garbage collection (BA-11 Chunk C) ────────────────────

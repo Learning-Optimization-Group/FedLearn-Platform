@@ -30,7 +30,7 @@ public class AccessRequestController {
     public ResponseEntity<List<AccessRequestDto>> list(
             @PathVariable UUID projectId,
             @RequestParam(value = "status", required = false) String status) {
-        AccessRequestStatus filter = status == null ? null : AccessRequestStatus.valueOf(status);
+        AccessRequestStatus filter = status == null ? null : parseStatus(status);
         return ResponseEntity.ok(service.listForProject(projectId, filter));
     }
 
@@ -39,7 +39,15 @@ public class AccessRequestController {
             @PathVariable UUID projectId,
             @PathVariable Long requestId,
             @Valid @RequestBody DecideAccessRequestRequest body) {
-        return ResponseEntity.ok(service.decide(projectId, requestId,
-            AccessRequestStatus.valueOf(body.getDecision())));
+        return ResponseEntity.ok(service.decide(projectId, requestId, parseStatus(body.getDecision())));
+    }
+
+    private static AccessRequestStatus parseStatus(String raw) {
+        try {
+            return AccessRequestStatus.valueOf(raw);
+        } catch (IllegalArgumentException | NullPointerException ex) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST, "Invalid status: " + raw);
+        }
     }
 }
