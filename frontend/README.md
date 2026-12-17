@@ -85,7 +85,7 @@ Vite modes mirror the backend's Spring profiles 1:1:
 | Mode | Spring profile | Script | Notes |
 |---|---|---|---|
 | `development` | `dev` | `npm run dev` | Full-local. Backend on `localhost:8081`, no proxy. CORS in `application-dev.properties` allows `http://localhost:*`. |
-| `ec2demo` | `ec2demo` | `npm run dev:ec2demo` | Vite proxies `/api` and `/ws-logs` to `VITE_PROXY_TARGET` (committed default: `https://fedlearn.duckdns.org`). |
+| `ec2demo` | `ec2demo` | `npm run dev:ec2demo` | Vite proxies `/api` and `/ws-logs` to `VITE_PROXY_TARGET` (committed default: `https://api.example.com`). |
 | `production` | `production` | `npm run build` | Static bundle. `VITE_FEDLEARN_API_URL` must be injected out-of-band; the `prebuild` guard fails the build while it is still the committed placeholder. |
 
 `npm run build:ec2demo` also produces a bundle, in `ec2demo` mode — useful for shipping a build that talks to the demo host.
@@ -98,10 +98,10 @@ Vite env precedence (highest wins): `.env.[mode].local` > `.env.local` > `.env.[
 
 ### Production env is injected, never committed
 
-`.env.production` ships a **placeholder** host (`REPLACE_WITH_YOUR_API_HOST`) on purpose. Two guards enforce that a real origin is supplied out-of-band — a gitignored `.env.local`, or exported `VITE_FEDLEARN_API_URL` / `VITE_SERVER_ROOT_URL` in CI (both override the committed file via Vite's precedence):
+`.env.production` ships a **placeholder** host (`REPLACE_WITH_YOUR_API_HOST`) on purpose. Origins can be supplied at runtime via `public/env-config.js` (`window.__FEDLEARN_CONFIG__`) or at build time via a gitignored `.env.local` / exported `VITE_FEDLEARN_API_URL` / `VITE_SERVER_ROOT_URL` in CI (both override the committed file via Vite's precedence):
 
-- **`prebuild`** (`scripts/check-prod-env.mjs`) aborts `npm run build` while either var still contains the placeholder.
-- **`axiosConfig.ts`** throws at module load in a `PROD` bundle if `VITE_FEDLEARN_API_URL` is missing, is still the placeholder, or is not an `https://` origin (an `http://` backend is blocked as mixed content once the SPA is served over HTTPS).
+- **`prebuild`** (`scripts/check-prod-env.mjs`) aborts `npm run build` if either var is empty, contains the placeholder, or is invalid (`VITE_FEDLEARN_API_URL` must start with `https://` or `/`; `VITE_SERVER_ROOT_URL` must start with `https://` or equal `__SAME_ORIGIN__`).
+- **`axiosConfig.ts`** and **`serverConfig.ts`** read `window.__FEDLEARN_CONFIG__` first, then `import.meta.env`, and throw at module load in a `PROD` bundle if the resolved origin is missing, is still the placeholder, or is not HTTPS / same-origin.
 
 ## Scripts
 
