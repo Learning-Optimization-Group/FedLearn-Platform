@@ -18,8 +18,6 @@ public interface RunRepository extends JpaRepository<Run, UUID> {
     @Query("select r from Run r where r.id = :id")
     Optional<Run> lockById(@Param("id") UUID id);
 
-    Optional<Run> findFirstByProjectIdAndStatusOrderByStartedAtDesc(UUID projectId, RunStatus status);
-
     List<Run> findByProjectId(UUID projectId);
 
     // BA-3: the still-in-flight runs a StartupReconciler must reconcile against live OS processes.

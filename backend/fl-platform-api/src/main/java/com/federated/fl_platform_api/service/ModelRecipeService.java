@@ -112,6 +112,7 @@ public class ModelRecipeService {
         command.add("--describe");
 
         ProcessBuilder pb = new ProcessBuilder(command);
+        com.federated.fl_platform_api.orchestration.FlServerManager.scrubChildEnv(pb.environment());
         pb.directory(new File("."));
         // Keep stderr separate: any wrapper/torch log noise must not corrupt the
         // JSON we read off stdout.

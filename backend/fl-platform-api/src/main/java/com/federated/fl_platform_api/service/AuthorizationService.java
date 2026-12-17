@@ -17,7 +17,6 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.stereotype.Service;
 
-import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -153,10 +152,8 @@ public class AuthorizationService {
 
     /**
      * Off-request-thread equivalent of the {@code orgScope.allows(orgId)} gate.
-     * Mirrors {@code OrgScopeFilter}: platform admins are unrestricted; a user
-     * with no org memberships falls back to the transitional bootstrap org so the
-     * single-org deployment keeps working, and multi-org isolation becomes real
-     * once memberships exist.
+     * Platform admins are unrestricted; every other user must hold an explicit
+     * membership in the project's organization (empty memberships fail closed).
      */
     private void requireOrgVisible(Project project) {
         if (isPlatformAdmin()) {
@@ -165,11 +162,8 @@ public class AuthorizationService {
         User self = currentUser();
         Set<UUID> visibleOrgIds = orgMembershipRepository.findByUserId(self.getId()).stream()
                 .map(OrganizationMembership::getOrgId)
-                .collect(Collectors.toCollection(HashSet::new));
-        if (visibleOrgIds.isEmpty()) {
-            visibleOrgIds.add(ProjectService.DEFAULT_ORG_ID);
-        }
-        if (!visibleOrgIds.contains(project.getOrgId())) {
+                .collect(Collectors.toSet());
+        if (visibleOrgIds.isEmpty() || !visibleOrgIds.contains(project.getOrgId())) {
             throw new AccessDeniedException("Project is outside your organization scope");
         }
     }

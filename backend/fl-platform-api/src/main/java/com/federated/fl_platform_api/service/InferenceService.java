@@ -11,10 +11,15 @@ import com.federated.fl_platform_api.dto.InferenceResultDto;
 import com.federated.fl_platform_api.exception.InferenceBusyException;
 import com.federated.fl_platform_api.exception.ProjectStateException;
 import com.federated.fl_platform_api.exception.ServerProcessException;
+import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.orchestration.FlServerManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.lang.NonNull;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 
 import java.io.BufferedReader;
@@ -65,10 +70,17 @@ public class InferenceService {
     private final Semaphore inferenceSlots;
     private final long generationTimeoutSeconds;
 
-    /** Live generation subprocesses, keyed by projectId — enables Stop. Mirrors FlServerManager.runningServers. */
-    final Map<UUID, Process> runningGenerations = new ConcurrentHashMap<>();
-    /** Projects whose in-flight generation was user-stopped (so runGenerationScript returns a "stopped" result, not a 502). */
-    final Set<UUID> stoppedGenerations = ConcurrentHashMap.newKeySet();
+    @Autowired(required = false)
+    private AuthorizationService authz;
+
+    record GenerationKey(Long userId, String requestId) {}
+    record RunningGeneration(Process process, UUID projectId) {}
+    private record CallerIdentity(Long userId, String username) {}
+
+    /** Live generation subprocesses, keyed by (userId, requestId) so callers cannot collide or cancel each other. */
+    final Map<GenerationKey, RunningGeneration> runningGenerations = new ConcurrentHashMap<>();
+    /** Generations explicitly stopped by their owning caller. */
+    final Set<GenerationKey> stoppedGenerations = ConcurrentHashMap.newKeySet();
 
     @Value("${python.script.infer.path:../../fl-runtime/run_infer.sh}")
     private String inferWrapperPath;
@@ -226,6 +238,7 @@ public class InferenceService {
         command.add("--out"); command.add(outputFile.toAbsolutePath().toString());
 
         ProcessBuilder pb = new ProcessBuilder(command);
+        FlServerManager.scrubChildEnv(pb.environment());
         pb.directory(new File("."));
         pb.redirectErrorStream(true);
 
@@ -323,14 +336,24 @@ public class InferenceService {
     // ─── streaming text generation ───────────────────────────────────────────
 
     /**
-     * If the stdout line is a {"token":…} JSON object, rebroadcast it to the
-     * inference topic. Package-private for unit testability.
+     * If the stdout line is a {"token":…} JSON object, route it strictly to the
+     * requesting user's STOMP queue. Package-private for unit testability.
      */
-    boolean broadcastIfToken(UUID projectId, String line) {
+    boolean broadcastIfToken(String username, UUID projectId, String requestId, String line) {
         try {
             JsonNode n = objectMapper.readTree(line);
             if (n.isObject() && n.has("token")) {
-                webSocketService.sendInferenceToken(projectId, line);
+                if (username != null && !username.isBlank()) {
+                    com.fasterxml.jackson.databind.node.ObjectNode enriched =
+                            ((com.fasterxml.jackson.databind.node.ObjectNode) n).deepCopy();
+                    if (projectId != null) {
+                        enriched.put("projectId", projectId.toString());
+                    }
+                    if (requestId != null && !requestId.isBlank()) {
+                        enriched.put("requestId", requestId);
+                    }
+                    webSocketService.sendUserInferenceToken(username, objectMapper.writeValueAsString(enriched));
+                }
                 return true;
             }
         } catch (IOException ignored) {
@@ -341,7 +364,7 @@ public class InferenceService {
 
     /**
      * Spawn {@code infer.py} in generation mode, stream each token chunk to
-     * {@code /topic/inference/{projectId}}, and return the final result.
+     * {@code /user/{username}/queue/inference}, and return the final result.
      *
      * @throws ProjectStateException  project model type does not support generation (409)
      * @throws IllegalArgumentException blank prompt (400)
@@ -358,6 +381,15 @@ public class InferenceService {
         if (request.getPrompt() == null || request.getPrompt().isBlank()) {
             throw new IllegalArgumentException("A non-empty prompt is required.");
         }
+        CallerIdentity caller = resolveCallerIdentity();
+        String requestId = (request.getRequestId() != null && !request.getRequestId().isBlank())
+                ? request.getRequestId().trim()
+                : UUID.randomUUID().toString();
+        GenerationKey key = new GenerationKey(caller.userId(), requestId);
+        if (runningGenerations.containsKey(key)) {
+            throw new ProjectStateException("Generation request '" + requestId + "' is already running.");
+        }
+
         Path inputFile = null, outputFile = null;
         try {
             outputFile = Files.createTempFile("fedlearn-gen-out", ".json");
@@ -371,11 +403,11 @@ public class InferenceService {
             JsonNode result;
             try {
                 result = runGenerationScript(target, inputFile, outputFile, projectId,
-                        request.getMaxNewTokens(), request.getTemperature());
+                        caller.username(), key, request.getMaxNewTokens(), request.getTemperature());
             } finally {
                 inferenceSlots.release();
             }
-            return toGenerationDto(result, target.modelType());
+            return toGenerationDto(result, target.modelType(), requestId);
         } catch (IOException e) {
             throw new ServerProcessException("Generation I/O failure", e);
         } finally {
@@ -385,7 +417,8 @@ public class InferenceService {
     }
 
     private JsonNode runGenerationScript(ProjectService.InferenceTarget target, Path inputFile, Path outputFile,
-                                         UUID projectId, int maxNewTokens, double temperature) {
+                                         UUID projectId, String username, GenerationKey key,
+                                         int maxNewTokens, double temperature) {
         File wrapper = new File(inferWrapperPath);
         List<String> command = new ArrayList<>();
         if (!System.getProperty("os.name").toLowerCase().contains("win")) command.add("bash");
@@ -400,6 +433,7 @@ public class InferenceService {
         command.add("--out"); command.add(outputFile.toAbsolutePath().toString());
 
         ProcessBuilder pb = new ProcessBuilder(command);
+        FlServerManager.scrubChildEnv(pb.environment());
         pb.directory(new File("."));
         pb.redirectErrorStream(true);
         StringBuilder diag = new StringBuilder();
@@ -409,7 +443,11 @@ public class InferenceService {
         } catch (IOException e) {
             throw new ServerProcessException("Failed to start generation process", e);
         }
-        runningGenerations.put(projectId, process);
+        RunningGeneration entry = new RunningGeneration(process, projectId);
+        if (runningGenerations.putIfAbsent(key, entry) != null) {
+            ProcessTrees.destroyForcibly(process);
+            throw new ProjectStateException("Generation request '" + key.requestId() + "' is already running.");
+        }
         try {
             // The read loop ends only at EOF, which a hung script never sends; the watchdog bounds it. A user stop
             // also closes the pipe, and is reported as a stop rather than a timeout.
@@ -417,17 +455,17 @@ public class InferenceService {
                  BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
-                    if (!broadcastIfToken(projectId, line)) {
+                    if (!broadcastIfToken(username, projectId, key.requestId(), line)) {
                         diag.append(line).append('\n');
                     }
                 }
                 boolean finished = process.waitFor(generationTimeoutSeconds, TimeUnit.SECONDS);
-                if (!finished || (watchdog.fired() && !stoppedGenerations.contains(projectId))) {
+                if (!finished || (watchdog.fired() && !stoppedGenerations.contains(key))) {
                     ProcessTrees.destroyForcibly(process);
                     throw new ServerProcessException("Generation timed out after " + generationTimeoutSeconds + "s");
                 }
             } catch (IOException e) {
-                if (stoppedGenerations.contains(projectId)) return stoppedResult(target.modelType());
+                if (stoppedGenerations.contains(key)) return stoppedResult(target.modelType());
                 throw new ServerProcessException("Generation process I/O error", e);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -438,7 +476,7 @@ public class InferenceService {
             if (result == null) {
                 // A user-stop kills infer.py before it writes the out-file — return a clean "stopped"
                 // result (the client keeps its streamed partial), not a 502.
-                if (stoppedGenerations.contains(projectId)) return stoppedResult(target.modelType());
+                if (stoppedGenerations.contains(key)) return stoppedResult(target.modelType());
                 log.warn("Generation produced no result file. Output:\n{}", diag);
                 throw new ServerProcessException("Generation produced no result (exit=" + process.exitValue() + ")");
             }
@@ -452,24 +490,56 @@ public class InferenceService {
             }
             return result;
         } finally {
-            runningGenerations.remove(projectId, process);
-            stoppedGenerations.remove(projectId);
+            runningGenerations.remove(key, entry);
+            stoppedGenerations.remove(key);
         }
     }
 
-    /** Cancel the in-flight generation for a project (authz-gated). Returns true if one was running. */
+    /** Cancel in-flight generation(s) for the current caller on a project. */
     public boolean stopGeneration(@NonNull UUID projectId) {
+        return stopGeneration(projectId, null);
+    }
+
+    /** Cancel the caller's in-flight generation identified by {@code requestId} (or all of caller's on project). */
+    public boolean stopGeneration(@NonNull UUID projectId, String requestId) {
         projectService.resolveInferenceTarget(projectId); // same participant/org authz as generate (404/403)
-        return stopTrackedGeneration(projectId);
+        CallerIdentity caller = resolveCallerIdentity();
+        if (requestId != null && !requestId.isBlank()) {
+            return stopTrackedGeneration(new GenerationKey(caller.userId(), requestId.trim()), projectId);
+        }
+        boolean stoppedAny = false;
+        for (Map.Entry<GenerationKey, RunningGeneration> entry : runningGenerations.entrySet()) {
+            if (caller.userId().equals(entry.getKey().userId())
+                    && projectId.equals(entry.getValue().projectId())) {
+                if (stopTrackedGeneration(entry.getKey(), projectId)) {
+                    stoppedAny = true;
+                }
+            }
+        }
+        return stoppedAny;
     }
 
     /** Mark stopped + destroy the tracked process. Package-private for unit testing. */
-    boolean stopTrackedGeneration(UUID projectId) {
-        Process p = runningGenerations.get(projectId);
-        if (p == null) return false;          // nothing running → harmless no-op (flag NOT set)
-        stoppedGenerations.add(projectId);
-        ProcessTrees.destroyForcibly(p);   // the script forks python; stopping only bash would leave it generating
+    boolean stopTrackedGeneration(GenerationKey key, UUID expectedProjectId) {
+        RunningGeneration entry = runningGenerations.get(key);
+        if (entry == null || (expectedProjectId != null && !expectedProjectId.equals(entry.projectId()))) {
+            return false;
+        }
+        stoppedGenerations.add(key);
+        ProcessTrees.destroyForcibly(entry.process());
         return true;
+    }
+
+    private CallerIdentity resolveCallerIdentity() {
+        if (authz != null) {
+            User caller = authz.currentUser();
+            return new CallerIdentity(caller.getId(), caller.getUsername());
+        }
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.isAuthenticated() && auth.getName() != null) {
+            return new CallerIdentity(0L, auth.getName());
+        }
+        return new CallerIdentity(0L, null);
     }
 
     /** Synthetic result for a user-stopped generation; the client keeps its streamed partial. */
@@ -484,13 +554,14 @@ public class InferenceService {
         return n;
     }
 
-    private GenerationResultDto toGenerationDto(JsonNode r, String modelType) {
+    private GenerationResultDto toGenerationDto(JsonNode r, String modelType, String requestId) {
         GenerationResultDto dto = new GenerationResultDto();
         dto.setModelType(r.path("modelType").asText(modelType));
         dto.setPrompt(r.path("prompt").asText(""));
         dto.setGeneratedText(r.path("generatedText").asText(""));
         dto.setTokenCount(r.path("tokenCount").asInt());
         dto.setFinishReason(r.path("finishReason").asText("stop"));
+        dto.setRequestId(requestId);
         return dto;
     }
 

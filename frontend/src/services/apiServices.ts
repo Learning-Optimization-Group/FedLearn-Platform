@@ -48,6 +48,16 @@ export interface ProjectData {
     pretrainEpochs: number;
     /** "SEQ_CLASSIFICATION" (default) | "CAUSAL_LM". Only meaningful for LLM_LORA. */
     taskType?: string;
+    trainingArm?: string;
+    regulated?: boolean;
+    dpEnabled?: boolean;
+    dpTargetEpsilon?: number;
+    dpDelta?: number;
+    dpClipNorm?: number;
+    initFromPretrained?: boolean;
+    baseRef?: string;
+    baseRefSha256?: string;
+    derivationSpec?: string;
 }
 
 export interface StartServerData {
@@ -72,6 +82,22 @@ export interface StartServerData {
     clientsPerRound?: number;
     /** Where participants' training data comes from; the server default is the recipe's fixture data. */
     dataSource?: 'FIXTURE' | 'LOCAL_SNAPSHOT';
+    /** Privacy accountant for DP runs ('rdp' | 'gdp'). */
+    dpAccountant?: 'rdp' | 'gdp';
+    /** Adjacency relation for DP runs ('replace_one' | 'add_remove'). */
+    dpAdjacency?: 'replace_one' | 'add_remove';
+    /** Raw DP Gaussian noise multiplier z (mutually exclusive with target epsilon). */
+    dpNoiseMultiplier?: number;
+    /** Subsampling rate q in (0, 1] when sampled opt-in is enabled. */
+    dpSamplingRate?: number;
+    /** Explicit staging opt-in allowing clientsPerRound != minClients under DP. */
+    dpAllowSampledOptIn?: boolean;
+    /** Enforce strict DP release ledger on Robust + DP runs. */
+    strictDpLedger?: boolean;
+    /** FedProx proximal regularization term mu >= 0. */
+    proximalMu?: number;
+    /** ADFedAdam server learning rate in (0, 10]. */
+    serverLearningRate?: number;
 }
 
 export interface Project {
@@ -82,10 +108,14 @@ export interface Project {
     optimizer: string;
     /** Which parameters this project federates. Always present from the backend (defaults FULL). */
     trainingArm?: 'FULL' | 'FROZEN_HEAD';
+    regulated?: boolean;
     dpEnabled?: boolean;
     dpTargetEpsilon?: number;
     dpDelta?: number;
     dpClipNorm?: number;
+    initFromPretrained?: boolean;
+    baseRefSha256?: string;
+    derivationSpec?: string;
     // INITIALIZING: the one-time model-init worker is still preparing the weights (BA-1); CREATED: no
     // active run yet. Both were previously absent here though the backend always sent CREATED.
     status: 'INITIALIZING' | 'CREATED' | 'RUNNING' | 'STOPPED' | 'COMPLETED' | 'FAILED';
@@ -207,6 +237,28 @@ export const fetchModelRecipes = (): Promise<AxiosResponse<ModelRecipe[]>> => {
     return api.get<ModelRecipe[]>('/model-recipes');
 };
 
+export interface StrategyCapability {
+    key: string;
+    label: string;
+    description: string;
+    supportsDP: boolean;
+    robustMethods: string[];
+    robustMethodsAllowedForDp: string[];
+    dpAccountants: string[];
+    dpAdjacencies: string[];
+    supportsSecAgg: boolean;
+    supportsClientsPerRound: boolean;
+    asynchronous: boolean;
+    userSelectable: boolean;
+    requiredModelTypes: string[];
+    hyperparameters: string[];
+}
+
+/** Lists supported aggregation strategies and their runtime capability constraints. */
+export const fetchStrategies = (): Promise<AxiosResponse<StrategyCapability[]>> => {
+    return api.get<StrategyCapability[]>('/strategies');
+};
+
 // Project Management Endpoints
 export const fetchProjects = async (): Promise<AxiosResponse<Project[]>> => {
     return api.get<Project[]>('/projects');
@@ -266,6 +318,30 @@ export const startProjectServer = (projectId: string, startData: StartServerData
     if (startData?.dataSource) {
         body.dataSource = startData.dataSource;
     }
+    if (startData?.dpAccountant) {
+        body.dpAccountant = startData.dpAccountant;
+    }
+    if (startData?.dpAdjacency) {
+        body.dpAdjacency = startData.dpAdjacency;
+    }
+    if (startData?.dpNoiseMultiplier !== undefined) {
+        body.dpNoiseMultiplier = startData.dpNoiseMultiplier;
+    }
+    if (startData?.dpSamplingRate !== undefined) {
+        body.dpSamplingRate = startData.dpSamplingRate;
+    }
+    if (startData?.dpAllowSampledOptIn !== undefined) {
+        body.dpAllowSampledOptIn = startData.dpAllowSampledOptIn;
+    }
+    if (startData?.strictDpLedger !== undefined) {
+        body.strictDpLedger = startData.strictDpLedger;
+    }
+    if (startData?.proximalMu !== undefined) {
+        body.proximalMu = startData.proximalMu;
+    }
+    if (startData?.serverLearningRate !== undefined) {
+        body.serverLearningRate = startData.serverLearningRate;
+    }
     return api.post<Project>(`/projects/${projectId}/start`, body);
 };
 
@@ -289,7 +365,7 @@ export const resumeRun = (runId: string): Promise<AxiosResponse<RunStatusDto>> =
 };
 
 export const updateProject = (projectId: string, updateData: Partial<Project>): Promise<AxiosResponse<Project>> => {
-    return api.put<Project>(`/projects/${projectId}`, updateData);
+    return api.patch<Project>(`/projects/${projectId}`, updateData);
 };
 
 export const fetchProjectResults = (projectId: string): Promise<AxiosResponse<ProjectResult[]>> => {
@@ -309,8 +385,6 @@ export const fetchProjectLogs = (projectId: string): Promise<AxiosResponse<LogEn
 };
 
 export const deleteProject = (projectId: string): Promise<AxiosResponse<{ projectId: string; message: string }>> => {
-    // Canonical DELETE; the backend keeps POST /projects/{id}/delete around
-    // as a deprecated alias for older Electron builds.
     return api.delete<{ projectId: string; message: string }>(`/projects/${projectId}`);
 };
 
@@ -363,9 +437,10 @@ export interface GenerationResult {
     generatedText: string;
     tokenCount: number;
     finishReason: string;
+    requestId?: string;
 }
 
-/** Runs streaming generation; tokens arrive over /topic/inference/{projectId}, this resolves with the final text. */
+/** Runs streaming generation; tokens arrive over /user/queue/inference, this resolves with the final text. */
 export const runGeneration = (
     projectId: string,
     payload: {
@@ -373,16 +448,22 @@ export const runGeneration = (
         maxNewTokens: number;
         temperature: number;
         history?: { role: 'user' | 'assistant'; content: string }[];
+        requestId?: string;
     },
 ): Promise<AxiosResponse<GenerationResult>> => {
     return api.post<GenerationResult>(`/inference/${projectId}/generate`, payload);
 };
 
-/** Cancels an in-flight generation for the project. */
+/** Cancels an in-flight generation owned by the current user on the project. */
 export const stopGeneration = (
     projectId: string,
+    requestId?: string,
 ): Promise<AxiosResponse<{ stopped: boolean }>> => {
-    return api.post<{ stopped: boolean }>(`/inference/${projectId}/generate/stop`);
+    return api.post<{ stopped: boolean }>(
+        `/inference/${projectId}/generate/stop`,
+        undefined,
+        requestId ? { params: { requestId } } : undefined,
+    );
 };
 
 /** Lists the current user's trained models that can be run interactively. */
@@ -406,15 +487,6 @@ export interface User {
     role?: Role;
     createdAt?: string;
 }
-
-/**
- * Lists every user. Admin-only on the backend — non-admins receive 403,
- * which callers should display as "permission denied" rather than a hard
- * logout (the axios interceptor already enforces this distinction).
- */
-export const fetchUsers = (): Promise<AxiosResponse<User[]>> => {
-    return api.get<User[]>('/users');
-};
 
 export const createUser = (userData: RegisterData): Promise<AxiosResponse<User>> => {
     return api.post<User>('/users', userData);
@@ -511,11 +583,6 @@ export interface DeletionRequest {
 /** Platform-wide counts for the admin overview tiles. */
 export const fetchAdminOverview = (): Promise<AxiosResponse<AdminOverview>> => {
     return api.get<AdminOverview>('/admin/overview');
-};
-
-/** Every user with role + counts (admin users table). */
-export const fetchAdminUsers = (): Promise<AxiosResponse<AdminUser[]>> => {
-    return api.get<AdminUser[]>('/admin/users');
 };
 
 /**
@@ -673,6 +740,15 @@ export interface OwnedProject {
     name: string;
     modelType: string;
     modelName: string;
+    trainingArm?: Project['trainingArm'];
+    regulated?: boolean;
+    dpEnabled?: boolean;
+    dpTargetEpsilon?: number;
+    dpDelta?: number;
+    dpClipNorm?: number;
+    initFromPretrained?: boolean;
+    baseRefSha256?: string;
+    derivationSpec?: string;
     status: Project['status'];
     visibility: Visibility;
     myRelationship: string;

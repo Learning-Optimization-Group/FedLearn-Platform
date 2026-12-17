@@ -8,6 +8,7 @@ import { ResponsiveContainer, LineChart, Line, YAxis } from 'recharts';
 import { Trash2, Copy, Check, MoreHorizontal, Edit3, Play, Square, Settings2, Clock } from 'lucide-react';
 import { Card, Button, Input, Modal, FormField, MetricTile, StatusPill, ConfirmDialog, toStatusKind } from '../ui';
 import { useAuth } from '../../context/AuthContext';
+import { useCopyToClipboard } from '../../hooks/useCopyToClipboard';
 import type { Project, ProjectResult } from '../../services/apiServices';
 
 interface ProjectCardProps {
@@ -57,22 +58,12 @@ function statusLabel(status: Project['status']): string {
 }
 
 function CopyButton({ text, label }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch (err) {
-      console.error('Failed to copy:', err);
-    }
-  };
+  const { copied, copy } = useCopyToClipboard(2000);
 
   return (
     <button
       type="button"
-      onClick={handleCopy}
+      onClick={() => { void copy(text); }}
       aria-label={`Copy ${label || text}`}
       className="inline-flex items-center gap-1.5 text-fg-muted hover:text-fg transition-colors group/copy rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface-1"
       title={`Copy ${label || text}`}

@@ -22,12 +22,18 @@ public class GenerationRequest {
     @DecimalMax("2.0")
     private double temperature = 0.7;
 
+    @Size(max = 128)
+    private String requestId;
+
     public String getPrompt() { return prompt; }
     public void setPrompt(String prompt) { this.prompt = prompt; }
     public int getMaxNewTokens() { return maxNewTokens; }
     public void setMaxNewTokens(int maxNewTokens) { this.maxNewTokens = maxNewTokens; }
     public double getTemperature() { return temperature; }
     public void setTemperature(double temperature) { this.temperature = temperature; }
+
+    public String getRequestId() { return requestId; }
+    public void setRequestId(String requestId) { this.requestId = requestId; }
 
     @jakarta.validation.Valid
     @Size(max = 100)

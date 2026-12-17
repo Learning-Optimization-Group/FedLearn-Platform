@@ -18,8 +18,4 @@ public interface RunExecutionAttemptRepository extends JpaRepository<RunExecutio
     Optional<RunExecutionAttempt> lockById(@Param("id") UUID id);
 
     List<RunExecutionAttempt> findByRunIdOrderByAttemptNumberAsc(UUID runId);
-
-    Optional<RunExecutionAttempt> findByRunIdAndAttemptNumber(UUID runId, int attemptNumber);
-
-    Optional<RunExecutionAttempt> findFirstByRunIdOrderByAttemptNumberDesc(UUID runId);
 }

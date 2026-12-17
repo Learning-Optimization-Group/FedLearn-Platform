@@ -78,6 +78,7 @@ export function PlaygroundView() {
     // StompClient instance without needing a live socket outside a send.
     const [streaming, setStreaming] = useState(false);
     const streamingRef = useRef('');
+    const activeRequestIdRef = useRef<string | null>(null);
     // True once the STOMP subscription actually went live (onConnect fired), as
     // opposed to the promise resolving via onStompError / onWebSocketError / timeout.
     // Lets the finish step tell a real live preview apart from a dead stream.
@@ -118,13 +119,30 @@ export function PlaygroundView() {
     const inferenceSubscriptions: StompSubscriptionSpec[] = streamingProjectId
         ? [
               {
-                  topic: `/topic/inference/${streamingProjectId}`,
+                  topic: '/user/queue/inference',
                   onMessage: (msg) => {
                       try {
-                          const { token } = JSON.parse(msg.body);
-                          if (typeof token === 'string') {
-                              streamingRef.current += token;
-                              setStreamingText((p) => p + token);
+                          const payload = JSON.parse(msg.body) as {
+                              token?: unknown;
+                              requestId?: unknown;
+                              projectId?: unknown;
+                          };
+                          if (
+                              typeof payload.requestId === 'string' &&
+                              activeRequestIdRef.current &&
+                              payload.requestId !== activeRequestIdRef.current
+                          ) {
+                              return;
+                          }
+                          if (
+                              typeof payload.projectId === 'string' &&
+                              payload.projectId !== streamingProjectId
+                          ) {
+                              return;
+                          }
+                          if (typeof payload.token === 'string') {
+                              streamingRef.current += payload.token;
+                              setStreamingText((p) => p + payload.token);
                           }
                       } catch {
                           /* ignore non-token frames */
@@ -257,6 +275,10 @@ export function PlaygroundView() {
         if (!selected || !prompt.trim()) return;
         const userMsg = prompt.trim();
         const history = messages;
+        const requestId =
+            globalThis.crypto?.randomUUID?.() ??
+            `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        activeRequestIdRef.current = requestId;
         setMessages((m) => [...m, { role: 'user', content: userMsg }]);
         setPrompt('');
         setRunning(true);
@@ -270,7 +292,7 @@ export function PlaygroundView() {
         await waitForStreamSettle();
         try {
             const res = await api.runGeneration(selected.projectId, {
-                prompt: userMsg, history, maxNewTokens, temperature,
+                prompt: userMsg, history, maxNewTokens, temperature, requestId,
             });
             // The REST response carries the full, authoritative generation; the WS
             // stream is only a live preview. If the subscription never went live
@@ -290,6 +312,7 @@ export function PlaygroundView() {
                 || 'Generation failed. Please try again.';
             setError(msg);
         } finally {
+            activeRequestIdRef.current = null;
             setStreaming(false);
             setRunning(false);
         }
@@ -298,7 +321,11 @@ export function PlaygroundView() {
     const handleStop = async () => {
         if (!selected) return;
         setStopped(true);                         // instant UI feedback
-        try { await api.stopGeneration(selected.projectId); } catch { /* best-effort */ }
+        try {
+            await api.stopGeneration(selected.projectId, activeRequestIdRef.current ?? undefined);
+        } catch {
+            /* best-effort */
+        }
     };
 
     const modelOptions = models.map((m) => (

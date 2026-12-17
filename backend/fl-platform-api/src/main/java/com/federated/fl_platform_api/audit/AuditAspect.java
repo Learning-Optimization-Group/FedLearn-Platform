@@ -20,10 +20,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
-import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
 import java.util.Map;
-import java.util.UUID;
 
 /**
  * Persists an {@link AuditEvent} after every successful invocation of a method
@@ -74,10 +72,8 @@ public class AuditAspect {
 
         Object[] args = pjp.getArgs();
         String[] paramNames = sig.getParameterNames();
-        Annotation[][] paramAnnotations = method.getParameterAnnotations();
 
         String targetId = resolveTargetId(a.targetIdParam(), paramNames, args);
-        UUID orgId      = resolveOrgId(paramAnnotations, args);
         Long actor      = resolveActor();
         String ip       = resolveIp();
         String ua       = resolveUserAgent();
@@ -86,7 +82,6 @@ public class AuditAspect {
         AuditEvent.Builder b = AuditEvent.builder()
                 .action(a.action())
                 .actorUserId(actor)
-                .orgId(orgId)
                 .targetType(a.targetType().isBlank() ? null : a.targetType())
                 .targetId(targetId)
                 .metadata(meta)
@@ -101,15 +96,6 @@ public class AuditAspect {
         if (paramName == null || paramName.isBlank() || names == null) return null;
         for (int i = 0; i < names.length; i++) {
             if (paramName.equals(names[i]) && args[i] != null) return args[i].toString();
-        }
-        return null;
-    }
-
-    private static UUID resolveOrgId(Annotation[][] paramAnnotations, Object[] args) {
-        for (int i = 0; i < paramAnnotations.length; i++) {
-            for (Annotation an : paramAnnotations[i]) {
-                if (an.annotationType() == CurrentOrg.class && args[i] instanceof UUID u) return u;
-            }
         }
         return null;
     }

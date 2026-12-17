@@ -73,6 +73,7 @@ public class AdminService {
     }
 
     @Transactional
+    @Auditable(action = AuditAction.USER_PLATFORM_ROLE_CHANGED, targetIdParam = "id", targetType = "USER")
     public AdminUserDto updateRole(Long id, String newRole) {
         User target = userRepository.findById(id)
             .orElseThrow(() -> ResourceNotFoundException.forEntity("User", id));
@@ -355,12 +356,19 @@ public class AdminService {
     }
 
     /**
-     * Builds the non-null, pre-lowercased LIKE pattern the search queries
-     * require ({@code "%"} = match-all when no q was given).
+     * Builds the non-null, pre-lowercased LIKE pattern with SQL wildcards escaped
+     * ({@code "%"} = match-all when no q was given).
      */
     private static String likePattern(String q) {
-        return (q == null || q.isBlank()) ? "%"
-            : "%" + q.trim().toLowerCase(java.util.Locale.ROOT) + "%";
+        if (q == null || q.isBlank()) {
+            return "%";
+        }
+        String escaped = q.trim()
+                .toLowerCase(java.util.Locale.ROOT)
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+        return "%" + escaped + "%";
     }
 
     private static boolean isCurrentUser(User target) {

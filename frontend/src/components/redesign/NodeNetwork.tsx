@@ -33,6 +33,7 @@ import {
   type StatusKind,
 } from '../ui';
 import { useAuth } from '../../context/AuthContext';
+import { formatDate } from '../../lib/format';
 import { PageHeader } from './PageHeader';
 
 const PAGE_SIZE = 25;
@@ -75,14 +76,6 @@ function relativeTime(iso?: string): string {
   if (diff < day) return `${Math.floor(diff / hour)}h ago`;
   if (diff < 30 * day) return `${Math.floor(diff / day)}d ago`;
   return new Date(t).toLocaleDateString();
-}
-
-/** Absolute date for the identity block ("Member since"). */
-function formatDate(iso?: string): string {
-  if (!iso) return '—';
-  const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return '—';
-  return new Date(t).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
 /** Quiet, non-interactive role chip — deliberately NOT a live select (FE). */
@@ -595,7 +588,10 @@ export function NodeNetwork() {
                   )
                 }
               />
-              <IdentityField label="Member since" value={formatDate(managed.createdAt)} />
+              <IdentityField
+                label="Member since"
+                value={formatDate(managed.createdAt, { year: 'numeric', month: 'short', day: 'numeric' }, '—')}
+              />
               <IdentityField label="Last login" value={relativeTime(managed.lastLoginAt)} />
             </div>
 

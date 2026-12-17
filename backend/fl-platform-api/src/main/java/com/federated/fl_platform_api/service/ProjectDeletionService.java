@@ -45,8 +45,9 @@ public class ProjectDeletionService {
     public DeletionRequestDto request(UUID projectId, String reason) {
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        authz.requireOrgScope(project.getOrgId());
-        authz.requireOwnerOrAdmin(project);
+        if (!authz.isInOrgScope(project.getOrgId()) || (!authz.isPlatformAdmin() && !authz.isOwner(project))) {
+            throw ResourceNotFoundException.project(projectId);
+        }
 
         Optional<ProjectDeletionRequest> existing = requestRepository.findByProjectId(projectId);
         if (existing.isPresent() && existing.get().getStatus() == AccessRequestStatus.PENDING) {
@@ -89,10 +90,9 @@ public class ProjectDeletionService {
     public Optional<DeletionRequestDto> getForProject(UUID projectId) {
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        if (!authz.isInOrgScope(project.getOrgId())) {
+        if (!authz.isInOrgScope(project.getOrgId()) || (!authz.isPlatformAdmin() && !authz.isOwner(project))) {
             throw ResourceNotFoundException.project(projectId);
         }
-        authz.requireOwnerOrAdmin(project);
         return requestRepository.findByProjectId(projectId).map(this::toDto);
     }
 

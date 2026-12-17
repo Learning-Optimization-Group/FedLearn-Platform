@@ -9,5 +9,4 @@ import java.util.UUID;
 /** Provenance DAG edges. findByChildId walks toward parents (base/predecessor). */
 public interface ArtifactLineageRepository extends JpaRepository<ArtifactLineage, UUID> {
     List<ArtifactLineage> findByChildId(UUID childId);
-    List<ArtifactLineage> findByParentId(UUID parentId);
 }

@@ -14,7 +14,6 @@ import java.util.UUID;
 
 /** Per-org provenance rows. Queries are org-scoped by the caller (OrgScopeFilter). */
 public interface ModelArtifactRepository extends JpaRepository<ModelArtifact, UUID> {
-    List<ModelArtifact> findByOrgId(UUID orgId);
     List<ModelArtifact> findByProjectId(UUID projectId);
     List<ModelArtifact> findByRunId(UUID runId);
     List<ModelArtifact> findByBlobSha256(String blobSha256);
@@ -54,4 +53,8 @@ public interface ModelArtifactRepository extends JpaRepository<ModelArtifact, UU
 
     /** FE-12 marketplace discovery for a platform admin (unrestricted org scope). */
     List<ModelArtifact> findByKindAndPublishedIsTrueOrderByPublishedAtDesc(ArtifactKind kind);
+
+    /** BA-11 Chunk C: distinct content addresses still referenced by at least one provenance row. */
+    @Query("SELECT DISTINCT a.blobSha256 FROM ModelArtifact a")
+    java.util.Set<String> findAllReferencedBlobSha256s();
 }

@@ -13,6 +13,7 @@ import com.federated.fl_platform_api.dto.UpdateUserStatusRequest;
 import com.federated.fl_platform_api.model.AccessRequestStatus;
 import com.federated.fl_platform_api.model.UserStatus;
 import com.federated.fl_platform_api.service.AdminService;
+import com.federated.fl_platform_api.service.LocalFsArtifactBlobStore;
 import com.federated.fl_platform_api.service.OwnerPromotionService;
 import com.federated.fl_platform_api.service.ProjectDeletionService;
 import jakarta.validation.Valid;
@@ -32,6 +33,7 @@ public class AdminController {
     @Autowired private AdminService adminService;
     @Autowired private OwnerPromotionService ownerPromotionService;
     @Autowired private ProjectDeletionService projectDeletionService;
+    @Autowired(required = false) private LocalFsArtifactBlobStore artifactBlobStore;
 
     @GetMapping("/overview")
     public ResponseEntity<AdminOverviewDto> overview() {
@@ -143,5 +145,16 @@ public class AdminController {
             @Valid @RequestBody DecideAccessRequestRequest body) {
         return ResponseEntity.ok(projectDeletionService.decide(id,
             AccessRequestStatus.valueOf(body.getDecision())));
+    }
+
+    // ─── Artifact blob garbage collection (BA-11 Chunk C) ────────────────────
+
+    @PostMapping("/artifacts/gc")
+    public ResponseEntity<LocalFsArtifactBlobStore.GcResult> purgeOrphanArtifactBlobs(
+            @RequestParam(name = "dryRun", defaultValue = "false") boolean dryRun) {
+        if (artifactBlobStore == null) {
+            return ResponseEntity.status(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE).build();
+        }
+        return ResponseEntity.ok(artifactBlobStore.purgeUnreferencedBlobs(dryRun));
     }
 }

@@ -1,17 +1,23 @@
 package com.federated.fl_platform_api.service;
 
 import com.federated.fl_platform_api.dto.*;
+import com.federated.fl_platform_api.email.EmailMessage;
+import com.federated.fl_platform_api.email.EmailService;
 import com.federated.fl_platform_api.exception.ResourceNotFoundException;
 import com.federated.fl_platform_api.model.*;
 import com.federated.fl_platform_api.repository.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.util.HtmlUtils;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -19,18 +25,22 @@ import java.util.stream.Collectors;
 @Service
 public class AccessRequestService {
 
+    private static final Logger log = LoggerFactory.getLogger(AccessRequestService.class);
+
     @Autowired private ProjectRepository projectRepository;
     @Autowired private ProjectAccessRequestRepository requestRepository;
     @Autowired private ProjectMembershipRepository membershipRepository;
     @Autowired private AuthorizationService authz;
     @Autowired private NotificationService notifications;
+    @Autowired(required = false) private EmailService emailService;
 
     @Transactional
     public DecideAccessRequestResponse submit(UUID projectId, String message) {
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        // Org isolation (mutation): out-of-scope projects are a hard 403.
-        authz.requireOrgScope(project.getOrgId());
+        if (!authz.isInOrgScope(project.getOrgId())) {
+            throw ResourceNotFoundException.project(projectId);
+        }
 
         User caller = authz.currentUser();
 
@@ -82,6 +92,7 @@ public class AccessRequestService {
             project, caller, caller);
         Long ownerId = project.getUser() != null ? project.getUser().getId() : null;
         notifications.notifyOwnerAndMembers(project.getId(), ownerId, n);
+        notifyOwnerOfRequestEmail(project, caller);
 
         response.setRequest(toDto(saved));
         return response;
@@ -90,23 +101,14 @@ public class AccessRequestService {
     public List<AccessRequestDto> listForProject(UUID projectId, AccessRequestStatus filter) {
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        // Org isolation (read path): out-of-scope projects are treated as 404 so
-        // cross-tenant project existence is not leaked.
-        if (!authz.isInOrgScope(project.getOrgId())) {
+        if (!authz.isInOrgScope(project.getOrgId()) || !canManageRequests(project)) {
             throw ResourceNotFoundException.project(projectId);
         }
-        authz.requireOwnerOrMemberOrAdmin(project);
 
         List<ProjectAccessRequest> rows = (filter != null)
             ? requestRepository.findByProjectIdAndStatus(projectId, filter)
             : requestRepository.findByProjectId(projectId);
         return rows.stream().map(this::toDto).collect(Collectors.toList());
-    }
-
-    public List<AccessRequestDto> listMine() {
-        User caller = authz.currentUser();
-        return requestRepository.findByUserId(caller.getId())
-            .stream().map(this::toDto).collect(Collectors.toList());
     }
 
     @Transactional
@@ -117,15 +119,14 @@ public class AccessRequestService {
         }
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        // Org isolation (mutation): out-of-scope projects are a hard 403.
-        authz.requireOrgScope(project.getOrgId());
-        authz.requireOwnerOrMemberOrAdmin(project);
+        if (!authz.isInOrgScope(project.getOrgId()) || !canManageRequests(project)) {
+            throw ResourceNotFoundException.project(projectId);
+        }
 
         ProjectAccessRequest req = requestRepository.findById(requestId)
             .orElseThrow(() -> ResourceNotFoundException.forEntity("AccessRequest", requestId));
         if (!req.getProject().getId().equals(projectId)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
-                "Request does not belong to this project");
+            throw ResourceNotFoundException.forEntity("AccessRequest", requestId);
         }
         if (req.getStatus() != AccessRequestStatus.PENDING) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
@@ -149,8 +150,65 @@ public class AccessRequestService {
             project, actor, req.getUser());
         n.setDecision(decision.name());
         notifications.notifyUser(req.getUser().getId(), n);
+        notifyRequesterDecisionEmail(project, req.getUser(), decision);
 
         return toDto(saved);
+    }
+
+    private void notifyOwnerOfRequestEmail(Project project, User requester) {
+        if (emailService == null || project.getUser() == null) {
+            return;
+        }
+        String projectName = project.getName() == null ? "your project" : project.getName();
+        String requesterName = requester.getUsername() == null ? "A user" : requester.getUsername();
+        sendEmailSafely(
+                project.getUser().getEmail(),
+                "FedLearn: Access request for " + projectName,
+                "<p><strong>" + HtmlUtils.htmlEscape(requesterName)
+                        + "</strong> requested access to join project <strong>"
+                        + HtmlUtils.htmlEscape(projectName) + "</strong>.</p>",
+                requesterName + " requested access to join project " + projectName + ".",
+                "access-request-created");
+    }
+
+    private void notifyRequesterDecisionEmail(Project project, User requester, AccessRequestStatus decision) {
+        if (emailService == null || requester == null) {
+            return;
+        }
+        boolean approved = decision == AccessRequestStatus.APPROVED;
+        String username = requester.getUsername() == null ? "there" : requester.getUsername();
+        String projectName = project.getName() == null ? "the project" : project.getName();
+        String safeUser = HtmlUtils.htmlEscape(username);
+        String safeProject = HtmlUtils.htmlEscape(projectName);
+        String subject = approved
+                ? "FedLearn: Access approved for " + projectName
+                : "FedLearn: Access denied for " + projectName;
+        String html = approved
+                ? "<p>Hi " + safeUser + ",</p><p>Your access request for project <strong>" + safeProject
+                        + "</strong> was approved. You can now participate as a client.</p>"
+                : "<p>Hi " + safeUser + ",</p><p>Your access request for project <strong>" + safeProject
+                        + "</strong> was denied.</p>";
+        String text = approved
+                ? "Hi " + username + ",\n\nYour access request for project " + projectName
+                        + " was approved. You can now participate as a client."
+                : "Hi " + username + ",\n\nYour access request for project " + projectName + " was denied.";
+        sendEmailSafely(requester.getEmail(), subject, html, text, "access-request-decided");
+    }
+
+    private void sendEmailSafely(String to, String subject, String htmlBody, String textBody, String category) {
+        if (emailService == null || to == null || to.isBlank()) {
+            return;
+        }
+        try {
+            emailService.send(new EmailMessage(
+                    to.trim(),
+                    subject,
+                    htmlBody,
+                    textBody,
+                    Map.of("X-FedLearn-Category", category)));
+        } catch (RuntimeException e) {
+            log.warn("Failed to deliver {} email to {}: {}", category, to, e.getMessage());
+        }
     }
 
     private NotificationDto baseNotification(NotificationDto.Type type,
@@ -164,6 +222,12 @@ public class AccessRequestService {
         n.setSubjectId(subject.getId());
         n.setSubjectUsername(subject.getUsername());
         return n;
+    }
+
+    private boolean canManageRequests(Project project) {
+        return authz.isPlatformAdmin()
+                || authz.isOwner(project)
+                || authz.hasMembership(project, MembershipRole.MEMBER);
     }
 
     private AccessRequestDto toDto(ProjectAccessRequest r) {

@@ -1,8 +1,6 @@
 interface BrandMarkProps {
     /** Rendered px size (square). */
     size?: number;
-    /** Deprecated — the mark is flat now; accepted so call sites keep compiling. */
-    glow?: boolean;
     className?: string;
     title?: string;
 }
@@ -12,7 +10,7 @@ interface BrandMarkProps {
  * model. Flat single-ink rendering via currentColor (defaults to the accent
  * ink through the `text-accent` class at call sites); crisp at any size.
  */
-export function BrandMark({ size = 32, glow: _glow, className, title = 'FedLearn' }: BrandMarkProps) {
+export function BrandMark({ size = 32, className, title = 'FedLearn' }: BrandMarkProps) {
     return (
         <svg
             width={size}
@@ -48,15 +46,14 @@ export function BrandMark({ size = 32, glow: _glow, className, title = 'FedLearn
 interface WordmarkProps {
     /** Mark size in px; the wordmark text scales with it. */
     size?: number;
-    glow?: boolean;
     className?: string;
 }
 
 /** Mark + "FedLearn" lockup — navy mark, single-ink wordmark. */
-export function Wordmark({ size = 30, glow, className }: WordmarkProps) {
+export function Wordmark({ size = 30, className }: WordmarkProps) {
     return (
         <span className={`inline-flex items-center gap-2.5 ${className ?? ''}`}>
-            <BrandMark size={size} glow={glow} className="text-accent" />
+            <BrandMark size={size} className="text-accent" />
             <span
                 className="font-semibold tracking-tight text-fg"
                 style={{ fontSize: `${Math.round(size * 0.62)}px`, lineHeight: 1 }}

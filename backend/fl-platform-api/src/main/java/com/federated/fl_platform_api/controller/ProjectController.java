@@ -169,15 +169,4 @@ public class ProjectController {
                 "message", "Project deleted successfully"
         ));
     }
-
-    /**
-     * Legacy POST endpoint kept temporarily for clients that have not migrated
-     * to the canonical DELETE /{projectId} route. Remove once the desktop and
-     * web clients no longer call it.
-     */
-    @PostMapping("/{projectId}/delete")
-    @Deprecated
-    public ResponseEntity<Map<String, Object>> deleteProjectLegacy(@PathVariable @NonNull UUID projectId) {
-        return deleteProject(projectId);
-    }
 }

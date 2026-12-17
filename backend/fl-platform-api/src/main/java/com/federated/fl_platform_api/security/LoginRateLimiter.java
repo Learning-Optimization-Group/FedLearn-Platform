@@ -49,8 +49,11 @@ public class LoginRateLimiter {
         return window != null && window.size() >= MAX_FAILURES;
     }
 
-    /** Record a failed attempt for {@code key}. */
+    /** Record a failed attempt for {@code key}. Sweeps expired entries when over capacity. */
     public void recordFailure(String key) {
+        if (failures.size() >= MAX_ENTRIES && !failures.containsKey(key)) {
+            evictExpired();
+        }
         failures.compute(key, (k, w) -> {
             if (w == null && failures.size() >= MAX_ENTRIES) {
                 return null;
@@ -59,6 +62,17 @@ public class LoginRateLimiter {
             prune(window);
             window.addLast(clock.instant());
             return window;
+        });
+    }
+
+    /** Remove keys whose lockout window has completely expired. Package-private for testing. */
+    void evictExpired() {
+        failures.entrySet().removeIf(entry -> {
+            Deque<Instant> window = entry.getValue();
+            synchronized (window) {
+                prune(window);
+                return window.isEmpty();
+            }
         });
     }
 
@@ -101,8 +115,10 @@ public class LoginRateLimiter {
 
     private void prune(Deque<Instant> window) {
         Instant cutoff = clock.instant().minus(LOCKOUT);
-        while (!window.isEmpty() && window.peekFirst().isBefore(cutoff)) {
-            window.pollFirst();
+        synchronized (window) {
+            while (!window.isEmpty() && window.peekFirst().isBefore(cutoff)) {
+                window.pollFirst();
+            }
         }
     }
 }

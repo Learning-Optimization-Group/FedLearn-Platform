@@ -26,6 +26,7 @@ import {
 import { Card, Button, StatusPill, StatGroup, ConfirmDialog, SectionLabel, toStatusKind } from '../ui';
 import { PageHeader } from './PageHeader';
 import { createLogger } from '../../lib/logger';
+import { formatDate } from '../../lib/format';
 
 const log = createLogger('AdminDashboard');
 
@@ -33,13 +34,6 @@ const log = createLogger('AdminDashboard');
 const QUEUE_CAP = 5;
 // Page size the compact directory cards request from the search endpoints.
 const RECENT_CAP = 5;
-
-function formatDate(iso?: string): string {
-    if (!iso) return '—';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso;
-    return d.toLocaleDateString();
-}
 
 const sectionTitle = 'text-h4 font-semibold text-fg';
 
