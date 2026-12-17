@@ -21,11 +21,13 @@ permissions:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       framework: ${{ steps.filter.outputs.framework }}
       backend: ${{ steps.filter.outputs.backend }}
       backend_scripts: ${{ steps.filter.outputs.backend_scripts }}
       frontend: ${{ steps.filter.outputs.frontend }}
+      design_tokens: ${{ steps.filter.outputs.design_tokens }}
       desktop: ${{ steps.filter.outputs.desktop }}
       mobile: ${{ steps.filter.outputs.mobile }}
       client_docker: ${{ steps.filter.outputs.client_docker }}
@@ -54,6 +56,13 @@ jobs:
               - 'framework/tests/fixtures/execution_contract_v1/**'
             frontend:
               - 'frontend/**'
+            design_tokens:
+              - 'design/**'
+              - 'scripts/check_design_tokens.sh'
+              - 'frontend/src/styles/tokens.css'
+              - 'fedlearn-desktop/src/renderer/tokens.css'
+              - 'mobile_client/src/theme/tokens.generated.ts'
+              - 'mobile_client/src/theme/global.css'
             desktop:
               - 'fedlearn-desktop/**'
               # Driven by fedlearn-desktop/src/__tests__/executionContractLaunch.test.ts.
@@ -75,6 +84,7 @@ jobs:
     # Java<->Python compat must trip this gate, not just a framework-side edit.
     if: ${{ needs.changes.outputs.framework == 'true' || needs.changes.outputs.backend == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -112,6 +122,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.framework == 'true' || needs.changes.outputs.backend == 'true' || needs.changes.outputs.backend_scripts == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -130,6 +141,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.backend == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -151,6 +163,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.backend_scripts == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -187,6 +200,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.frontend == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -209,10 +223,12 @@ jobs:
 
   design-tokens:
     # The per-platform token outputs (frontend/desktop CSS, mobile TS) must stay byte-in-sync with
-    # design/tokens.json — the design-system analogue of proto-mirror. Fast + pure-node, so it runs
-    # unconditionally (no path filter): a hand-edit of a generated file, or a tokens.json change without
-    # regenerating, fails here instead of silently drifting.
+    # design/tokens.json — the design-system analogue of proto-mirror. Gated behind the changes filter
+    # on design/**, scripts/check_design_tokens.sh, and the generated token files so docs-only PRs skip cleanly.
+    needs: changes
+    if: ${{ needs.changes.outputs.design_tokens == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -225,6 +241,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.desktop == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -250,6 +267,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.mobile == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -292,6 +310,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.client_docker == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -331,6 +350,7 @@ jobs:
     needs: [framework, tree-workload, backend, backend-scripts, frontend, design-tokens, desktop, mobile-js, client-docker]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require every unit job to have succeeded (or been skipped by the paths-filter)
         run: |

@@ -4,7 +4,6 @@ import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.User;
 import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
-import com.federated.fl_platform_api.service.ProjectService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -17,7 +16,6 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -28,14 +26,9 @@ import java.util.stream.Collectors;
  * {@code SecurityConfig}) so the {@code SecurityContext} is already set when we
  * resolve the user's org memberships.
  *
- * <p>Transitional-safety rule (critical): regular registered users are NOT
- * auto-added to {@code organization_memberships} — only the bootstrap admin is
- * seeded. A naive {@code org_id IN (visibleOrgIds)} filter would therefore make
- * {@code visibleOrgIds} empty for normal users and return ZERO projects on their
- * dashboard. So when a user has no memberships we fall back to the single
- * bootstrap org ({@link ProjectService#DEFAULT_ORG_ID}), preserving today's
- * single-org behaviour while making multi-org isolation real once memberships
- * exist. Platform admins are marked {@code unrestricted} and see every org.
+ * <p>Users with no explicit {@code organization_memberships} rows receive an
+ * empty visible org set (fail-closed tenant isolation). Platform admins are
+ * marked {@code unrestricted} and see every org.
  */
 @Component
 public class OrgScopeFilter extends OncePerRequestFilter {
@@ -82,17 +75,11 @@ public class OrgScopeFilter extends OncePerRequestFilter {
     }
 
     /**
-     * The org ids the user belongs to, or {@code {DEFAULT_ORG_ID}} when the user
-     * has no memberships (the transitional fallback that keeps the
-     * single-org dashboard working — see class javadoc).
+     * The organization IDs the user explicitly belongs to (empty when unassociated, failing closed).
      */
     private Set<UUID> resolveVisibleOrgIds(User user) {
-        Set<UUID> orgIds = orgMembershipRepository.findByUserId(user.getId()).stream()
+        return orgMembershipRepository.findByUserId(user.getId()).stream()
                 .map(OrganizationMembership::getOrgId)
-                .collect(Collectors.toCollection(HashSet::new));
-        if (orgIds.isEmpty()) {
-            orgIds.add(ProjectService.DEFAULT_ORG_ID);
-        }
-        return orgIds;
+                .collect(Collectors.toUnmodifiableSet());
     }
 }

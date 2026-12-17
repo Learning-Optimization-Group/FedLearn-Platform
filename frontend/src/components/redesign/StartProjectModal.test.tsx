@@ -1,11 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import { StartProjectModal } from './StartProjectModal';
-import { fetchModelRecipes, type ModelRecipe, type Project } from '../../services/apiServices';
+import {
+  fetchModelRecipes,
+  fetchStrategies,
+  type ModelRecipe,
+  type Project,
+  type StrategyCapability,
+} from '../../services/apiServices';
 
 vi.mock('../../services/apiServices', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../services/apiServices')>()),
   fetchModelRecipes: vi.fn(),
+  fetchStrategies: vi.fn(),
 }));
 
 const TINYNET: ModelRecipe = {
@@ -19,6 +26,7 @@ const CNN: ModelRecipe = {
 
 beforeEach(() => {
   vi.mocked(fetchModelRecipes).mockReset().mockResolvedValue({ data: [CNN, TINYNET] } as never);
+  vi.mocked(fetchStrategies).mockReset().mockResolvedValue({ data: [] } as never);
 });
 
 const PROJECT: Project = {
@@ -415,14 +423,195 @@ it('submits adaptive server settings and drops them after switching methods', as
   expect(onSubmit.mock.calls[1][1]).not.toHaveProperty('fedOpt');
 });
 
-it('submits ADFedAdam with centered clipping tau', async () => {
+it('submits ADFedAdam with centered clipping tau and serverLearningRate', async () => {
   const onSubmit = vi.fn().mockResolvedValue(undefined);
   render(<StartProjectModal isOpen project={PROJECT} onClose={vi.fn()} onSubmit={onSubmit} />);
   fireEvent.change(screen.getByRole('combobox'), {target:{value:'ADFedAdam'}});
   fireEvent.change(screen.getByLabelText('Clipping radius (τ)'), {target:{value:'0.5'}});
+  fireEvent.change(screen.getByLabelText('Server learning rate'), {target:{value:'0.25'}});
   fireEvent.click(screen.getByRole('button', {name:/start training/i}));
   await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('p1', expect.objectContaining({
     strategy: 'ADFedAdam',
     centeredClipTau: 0.5,
+    serverLearningRate: 0.25,
   })));
+});
+
+describe('StartProjectModal — /api/strategies catalog and Robust+DP gating (M5)', () => {
+  const DP_PROJECT: Project = {
+    ...PROJECT,
+    regulated: true,
+    dpEnabled: true,
+    dpTargetEpsilon: 6,
+    dpDelta: 0.00001,
+    dpClipNorm: 1.5,
+  };
+
+  const CATALOG: StrategyCapability[] = [
+    {
+      key: 'FedAvg',
+      label: 'FedAvg (from catalog)',
+      description: 'Averaging',
+      supportsDP: true,
+      robustMethods: [],
+      robustMethodsAllowedForDp: [],
+      dpAccountants: ['rdp', 'gdp'],
+      dpAdjacencies: ['replace_one', 'add_remove'],
+      supportsSecAgg: false,
+      supportsClientsPerRound: true,
+      asynchronous: false,
+      userSelectable: true,
+      requiredModelTypes: [],
+      hyperparameters: [],
+    },
+    {
+      key: 'FedProx',
+      label: 'FedProx (from catalog)',
+      description: 'Proximal',
+      supportsDP: false,
+      robustMethods: [],
+      robustMethodsAllowedForDp: [],
+      dpAccountants: [],
+      dpAdjacencies: [],
+      supportsSecAgg: false,
+      supportsClientsPerRound: true,
+      asynchronous: false,
+      userSelectable: true,
+      requiredModelTypes: [],
+      hyperparameters: ['proximalMu'],
+    },
+    {
+      key: 'Robust',
+      label: 'Robust (from catalog)',
+      description: 'Byzantine robust',
+      supportsDP: true,
+      robustMethods: ['MEDIAN', 'TRIMMED_MEAN', 'CENTERED_CLIP'],
+      robustMethodsAllowedForDp: ['TRIMMED_MEAN', 'CENTERED_CLIP'],
+      dpAccountants: ['rdp', 'gdp'],
+      dpAdjacencies: ['replace_one', 'add_remove'],
+      supportsSecAgg: false,
+      supportsClientsPerRound: true,
+      asynchronous: false,
+      userSelectable: true,
+      requiredModelTypes: [],
+      hyperparameters: ['robustMethod', 'trimRatio', 'centeredClipTau'],
+    },
+    {
+      key: 'FedLoRA',
+      label: 'FedLoRA hidden',
+      description: 'LoRA only',
+      supportsDP: true,
+      robustMethods: [],
+      robustMethodsAllowedForDp: [],
+      dpAccountants: ['rdp', 'gdp'],
+      dpAdjacencies: ['replace_one', 'add_remove'],
+      supportsSecAgg: false,
+      supportsClientsPerRound: true,
+      asynchronous: false,
+      userSelectable: false,
+      requiredModelTypes: ['LLM_LORA'],
+      hyperparameters: [],
+    },
+  ];
+
+  it('loads userSelectable strategies from /api/strategies and hides non-selectable entries', async () => {
+    vi.mocked(fetchStrategies).mockResolvedValue({ data: CATALOG } as never);
+    render(<StartProjectModal isOpen project={PROJECT} onClose={vi.fn()} onSubmit={vi.fn()} />);
+
+    expect(await screen.findByRole('option', { name: 'FedAvg (from catalog)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Robust (from catalog)' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'FedLoRA hidden' })).not.toBeInTheDocument();
+  });
+
+  it('falls back to static strategies when /api/strategies rejects', async () => {
+    vi.mocked(fetchStrategies).mockRejectedValue(new Error('catalog offline'));
+    render(<StartProjectModal isOpen project={PROJECT} onClose={vi.fn()} onSubmit={vi.fn()} />);
+
+    await waitFor(() => expect(fetchStrategies).toHaveBeenCalled());
+    expect(screen.getByRole('option', { name: /Standard — averages everyone/i })).toBeInTheDocument();
+  });
+
+  it('blocks non-DP strategies and unapproved Robust rules under Central DP, while allowing TRIMMED_MEAN and CENTERED_CLIP', async () => {
+    vi.mocked(fetchStrategies).mockResolvedValue({ data: CATALOG } as never);
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(<StartProjectModal isOpen project={DP_PROJECT} onClose={vi.fn()} onSubmit={onSubmit} />);
+
+    await screen.findByRole('option', { name: 'Robust (from catalog)' });
+    const startBtn = screen.getByRole('button', { name: /start training/i });
+
+    // Non-DP strategy (FedProx) shows refusal and disables submit.
+    fireEvent.change(screen.getByLabelText('Training method'), { target: { value: 'FedProx' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/Central DP is not supported for FedProx/i);
+    expect(startBtn).toBeDisabled();
+
+    // Robust defaults to MEDIAN, which is refused for Central DP.
+    fireEvent.change(screen.getByLabelText('Training method'), { target: { value: 'Robust' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/Central DP is refused for MEDIAN/i);
+    expect(startBtn).toBeDisabled();
+
+    // CENTERED_CLIP supports both replace_one and add_remove adjacency.
+    fireEvent.change(screen.getByLabelText('Aggregation rule'), { target: { value: 'CENTERED_CLIP' } });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(startBtn).toBeEnabled();
+    expect(screen.getByLabelText('DP adjacency')).toHaveValue('replace_one');
+    expect(within(screen.getByLabelText('DP adjacency')).getByRole('option', { name: 'add_remove' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('DP adjacency'), { target: { value: 'add_remove' } });
+
+    // Switching from CENTERED_CLIP (add_remove) to TRIMMED_MEAN resets dpAdjacency to replace_one and hides add_remove.
+    fireEvent.change(screen.getByLabelText('Aggregation rule'), { target: { value: 'TRIMMED_MEAN' } });
+    expect(screen.getByLabelText('DP adjacency')).toHaveValue('replace_one');
+    expect(within(screen.getByLabelText('DP adjacency')).queryByRole('option', { name: 'add_remove' })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Share trimmed from each end'), { target: { value: '0.15' } });
+    fireEvent.change(screen.getByLabelText('DP accountant'), { target: { value: 'rdp' } });
+    fireEvent.change(screen.getByLabelText('Devices needed to start'), { target: { value: '3' } });
+    fireEvent.click(startBtn);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('p1', {
+      strategy: 'Robust',
+      numRounds: 5,
+      minClients: 3,
+      robustMethod: 'TRIMMED_MEAN',
+      trimRatio: 0.15,
+      dpAccountant: 'rdp',
+      dpAdjacency: 'replace_one',
+      strictDpLedger: true,
+    }));
+  });
+
+  it('submits CENTERED_CLIP with add_remove adjacency and warns/refuses on sampled or tiny DP cohorts', async () => {
+    vi.mocked(fetchStrategies).mockResolvedValue({ data: CATALOG } as never);
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(<StartProjectModal isOpen project={DP_PROJECT} onClose={vi.fn()} onSubmit={onSubmit} />);
+
+    await screen.findByRole('option', { name: 'Robust (from catalog)' });
+    // Default minClients = 2 shows small cohort warning under DP.
+    expect(screen.getByText(/Small cohort size \(2 devices\) under Differential Privacy/i)).toBeInTheDocument();
+
+    // Increasing clientsPerRound > minClients triggers refusal under DP.
+    fireEvent.change(screen.getByLabelText('Devices per round'), { target: { value: '4' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/must equal Devices needed to start/i);
+    expect(screen.getByRole('button', { name: /start training/i })).toBeDisabled();
+
+    // Re-align minClients = 4 (clears refusal and small cohort warning), then submit CENTERED_CLIP + add_remove.
+    fireEvent.change(screen.getByLabelText('Devices needed to start'), { target: { value: '4' } });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Training method'), { target: { value: 'Robust' } });
+    fireEvent.change(screen.getByLabelText('Aggregation rule'), { target: { value: 'CENTERED_CLIP' } });
+    fireEvent.change(screen.getByLabelText('DP adjacency'), { target: { value: 'add_remove' } });
+    fireEvent.change(screen.getByLabelText('Clipping radius'), { target: { value: '1.25' } });
+    fireEvent.click(screen.getByRole('button', { name: /start training/i }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('p1', {
+      strategy: 'Robust',
+      numRounds: 5,
+      minClients: 4,
+      robustMethod: 'CENTERED_CLIP',
+      centeredClipTau: 1.25,
+      dpAccountant: 'gdp',
+      dpAdjacency: 'add_remove',
+      strictDpLedger: true,
+    }));
+  });
 });

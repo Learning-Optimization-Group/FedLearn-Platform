@@ -56,6 +56,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from fedlearn.server._update_normalize import normalize_updates
+from fedlearn.server.robust_aggregation import _safe_l2_norm
 from fedlearn.server.strategy import Strategy
 
 log = logging.getLogger(__name__)
@@ -74,6 +75,8 @@ def ad_fedadam_step(
     beta1: float = 0.9,
     beta2: float = 0.99,
     eps: float = 1e-4,
+    anchor_reset_window: Optional[int] = None,
+    anchor_max_norm: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Execute one round of Anchor-Decoupled FedAdam.
 
@@ -97,7 +100,7 @@ def ad_fedadam_step(
         raise ValueError("ad_fedadam_step requires at least one client update.")
     if tau is None or not math.isfinite(tau) or tau <= 0.0:
         raise ValueError(f"tau must be positive and finite, got {tau}")
-    if isinstance(round_idx, bool) or not isinstance(round_idx, int) or not math.isfinite(round_idx) or round_idx < 1:
+    if isinstance(round_idx, bool) or not isinstance(round_idx, int) or round_idx < 1:
         raise ValueError(f"round_idx must be a finite positive integer >= 1, got {round_idx}")
     if not (0.0 <= beta1 < 1.0):
         raise ValueError(f"beta1 must be in [0.0, 1.0), got {beta1}")
@@ -107,6 +110,10 @@ def ad_fedadam_step(
         raise ValueError(f"eps must be positive and finite, got {eps}")
     if eta_g is None or not math.isfinite(eta_g) or eta_g <= 0.0:
         raise ValueError(f"eta_g must be positive and finite, got {eta_g}")
+    if anchor_reset_window is not None and (isinstance(anchor_reset_window, bool) or anchor_reset_window < 1):
+        raise ValueError(f"anchor_reset_window must be an int >= 1 or None, got {anchor_reset_window!r}")
+    if anchor_max_norm is not None and (not math.isfinite(anchor_max_norm) or anchor_max_norm <= 0.0):
+        raise ValueError(f"anchor_max_norm must be positive and finite or None, got {anchor_max_norm!r}")
 
     # Validate tensor finiteness
     if not torch.isfinite(stacked_deltas).all():
@@ -118,17 +125,44 @@ def ad_fedadam_step(
     if not torch.isfinite(server_v).all():
         raise ValueError("server_v contains NaN or Inf values.")
 
+    effective_centre = torch.zeros_like(centre) if (
+        anchor_reset_window is not None and round_idx > 1 and ((round_idx - 1) % anchor_reset_window == 0)
+    ) else centre
+
     # 1. Compute instantaneous clipped residual innovation
     orig_dtype = stacked_deltas.dtype
-    comp_dtype = torch.float64 if stacked_deltas.device.type not in ("mps",) else torch.float32
-    residuals_comp = stacked_deltas.to(comp_dtype) - centre.to(comp_dtype)
-    res_norms = torch.linalg.vector_norm(residuals_comp, dim=1, keepdim=True)
-    factors = torch.clamp(tau / torch.clamp(res_norms, min=_NORM_EPS), max=1.0)
-    # After clipping, each row has norm <= tau, safe to downcast
-    residual_mean = (residuals_comp * factors).mean(dim=0).to(orig_dtype)
+    if stacked_deltas.device.type == "mps":
+        residuals_comp = stacked_deltas.to(torch.float32) - effective_centre.to(torch.float32)
+        res_norms = torch.linalg.vector_norm(residuals_comp, dim=1, keepdim=True)
+        if not (torch.isfinite(residuals_comp).all() and torch.isfinite(res_norms).all()):
+            residuals_f64 = (
+                stacked_deltas.detach().cpu().to(torch.float64)
+                - effective_centre.detach().cpu().to(torch.float64)
+            )
+            res_norms_f64 = torch.linalg.vector_norm(residuals_f64, dim=1, keepdim=True)
+            factors_f64 = torch.clamp(tau / torch.clamp(res_norms_f64, min=_NORM_EPS), max=1.0)
+            residual_mean = (
+                (residuals_f64 * factors_f64)
+                .mean(dim=0)
+                .to(device=stacked_deltas.device, dtype=orig_dtype)
+            )
+        else:
+            factors = torch.clamp(tau / torch.clamp(res_norms, min=_NORM_EPS), max=1.0)
+            # After clipping, each row has norm <= tau, safe to downcast
+            residual_mean = (residuals_comp * factors).mean(dim=0).to(orig_dtype)
+    else:
+        residuals_comp = stacked_deltas.to(torch.float64) - effective_centre.to(torch.float64)
+        res_norms = torch.linalg.vector_norm(residuals_comp, dim=1, keepdim=True)
+        factors = torch.clamp(tau / torch.clamp(res_norms, min=_NORM_EPS), max=1.0)
+        # After clipping, each row has norm <= tau, safe to downcast
+        residual_mean = (residuals_comp * factors).mean(dim=0).to(orig_dtype)
 
-    # 2. Update anchor center
-    next_centre = centre + residual_mean
+    # 2. Update anchor center (optionally bounded to defeat history exploitation)
+    next_centre = effective_centre + residual_mean
+    if anchor_max_norm is not None:
+        c_norm = _safe_l2_norm(next_centre)
+        if c_norm > anchor_max_norm:
+            next_centre = next_centre * (float(anchor_max_norm) / (c_norm + _NORM_EPS))
 
     # 3. Update decoupled moments on residual innovation r_t
     next_m = beta1 * server_m + (1.0 - beta1) * residual_mean
@@ -171,6 +205,8 @@ class ADFedAdam(Strategy):
         tau: float = 0.5,
         eps: float = 1e-4,
         buffer_names: Optional[Sequence[str]] = None,
+        anchor_reset_window: Optional[int] = None,
+        anchor_max_norm: Optional[float] = None,
     ):
         if not isinstance(initial_parameters, OrderedDict) or len(initial_parameters) == 0:
             raise ValueError("initial_parameters must be a non-empty OrderedDict")
@@ -188,6 +224,10 @@ class ADFedAdam(Strategy):
             raise ValueError(f"beta2 must be in [0, 1), got {beta2}")
         if eps is None or not math.isfinite(eps) or eps <= 0.0:
             raise ValueError(f"eps must be positive and finite, got {eps}")
+        if anchor_reset_window is not None and (isinstance(anchor_reset_window, bool) or anchor_reset_window < 1):
+            raise ValueError(f"anchor_reset_window must be an int >= 1 or None, got {anchor_reset_window!r}")
+        if anchor_max_norm is not None and (not math.isfinite(anchor_max_norm) or anchor_max_norm <= 0.0):
+            raise ValueError(f"anchor_max_norm must be positive and finite or None, got {anchor_max_norm!r}")
 
         self.initial_parameters = initial_parameters
         self.evaluate_fn = evaluate_fn
@@ -200,6 +240,8 @@ class ADFedAdam(Strategy):
         self.tau = float(tau)
         self.eps = float(eps)
         self.buffer_names = frozenset(buffer_names) if buffer_names else frozenset()
+        self.anchor_reset_window = None if anchor_reset_window is None else int(anchor_reset_window)
+        self.anchor_max_norm = None if anchor_max_norm is None else float(anchor_max_norm)
 
         self._global = OrderedDict(
             (k, v.detach().clone().to(torch.float32)) for k, v in initial_parameters.items()
@@ -288,6 +330,8 @@ class ADFedAdam(Strategy):
                 beta1=self.beta1,
                 beta2=self.beta2,
                 eps=self.eps,
+                anchor_reset_window=self.anchor_reset_window,
+                anchor_max_norm=self.anchor_max_norm,
             )
 
             # Apply step to global parameters with fail-closed overflow validation

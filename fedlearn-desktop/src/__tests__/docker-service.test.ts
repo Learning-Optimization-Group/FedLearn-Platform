@@ -546,58 +546,93 @@ describe('DockerService Jetson Docker start path (TE-13)', () => {
     return { ping, createContainer, getContainer, start };
   }
 
-  it('pings the daemon, then creates + starts the Jetson container with device mounts and no nvidia runtime', async () => {
-    const { ping, createContainer, start } = makeDocker();
-    const { window } = makeWindow();
-    const service = new DockerService(window);
+  it('pings the daemon, then creates + starts the Jetson container with --runtime nvidia, read-only Mounts, and capability hardening', async () => {
+    const prevLegacy = process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS;
+    delete process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS;
+    try {
+      const { ping, createContainer, start } = makeDocker();
+      const { window } = makeWindow();
+      const service = new DockerService(window);
 
-    await service.startTraining({ ...baseConfig, connectionToken: 'tok-abc' } as never);
+      await service.startTraining({ ...baseConfig, connectionToken: 'tok-abc' } as never);
 
-    expect(ping).toHaveBeenCalledTimes(1);
-    expect(createContainer).toHaveBeenCalledTimes(1);
-    const opts = createContainer.mock.calls[0][0] as Docker.ContainerCreateOptions;
+      expect(ping).toHaveBeenCalledTimes(1);
+      expect(createContainer).toHaveBeenCalledTimes(1);
+      const opts = createContainer.mock.calls[0][0] as Docker.ContainerCreateOptions;
 
-    expect(opts.Image).toBe(process.env.FEDLEARN_CLIENT_IMAGE || 'fedlearn-client:latest');
-    expect(opts.name).toBe('fedlearn-training-client');
-    expect(opts.Tty).toBe(false);
-    expect(opts.AttachStdout).toBe(true);
-    expect(opts.AttachStderr).toBe(true);
+      expect(opts.Image).toBe(process.env.FEDLEARN_CLIENT_IMAGE || 'fedlearn-client:latest');
+      expect(opts.name).toBe('fedlearn-training-client');
+      expect(opts.Tty).toBe(false);
+      expect(opts.AttachStdout).toBe(true);
+      expect(opts.AttachStderr).toBe(true);
 
-    // Least privilege: dataset bind to /data, never AutoRemove, no host socket mount.
-    expect(opts.HostConfig?.Binds).toEqual(['/mnt/scans:/data']);
-    expect(opts.HostConfig?.AutoRemove).toBe(false);
+      // Least privilege: structured ReadOnly Mounts instead of legacy colon Binds, CapDrop ALL, no-new-privileges, bounded Memory/PidsLimit.
+      expect(opts.HostConfig?.Binds).toBeUndefined();
+      expect(opts.HostConfig?.Mounts).toEqual([
+        { Type: 'bind', Source: '/mnt/scans', Target: '/data', ReadOnly: true },
+      ]);
+      expect(opts.HostConfig?.CapDrop).toEqual(['ALL']);
+      expect(opts.HostConfig?.SecurityOpt).toEqual(['no-new-privileges:true']);
+      expect(opts.HostConfig?.Memory).toBe(16384 * 1024 * 1024);
+      expect(opts.HostConfig?.PidsLimit).toBe(512);
+      expect(opts.HostConfig?.AutoRemove).toBe(false);
 
-    // Jetson device mounts: the exact 6 /dev/nvhost-* + /dev/nvmap nodes, host==container, rwm.
-    const devices = (opts.HostConfig?.Devices ?? []) as Docker.DeviceMapping[];
-    expect(devices.map((d) => d.PathOnHost)).toEqual([
-      '/dev/nvhost-ctrl',
-      '/dev/nvhost-ctrl-gpu',
-      '/dev/nvhost-dbg-gpu',
-      '/dev/nvhost-prof-gpu',
-      '/dev/nvmap',
-      '/dev/nvhost-gpu',
-    ]);
-    expect(devices.every((d) => d.PathInContainer === d.PathOnHost)).toBe(true);
-    expect(devices.every((d) => d.CgroupPermissions === 'rwm')).toBe(true);
+      // JetPack 6+ / L4T R36+: defaults to --runtime nvidia with no legacy /dev/nvhost-* device list or Privileged.
+      expect(opts.HostConfig?.Runtime).toBe('nvidia');
+      expect(opts.HostConfig?.Devices).toBeUndefined();
+      expect(opts.HostConfig?.Privileged).toBeUndefined();
 
-    // The Jetson rule: NEVER --runtime nvidia (it hangs on Jetson) and never Privileged.
-    expect(opts.HostConfig?.Runtime).toBeUndefined();
-    expect(opts.HostConfig?.Privileged).toBeUndefined();
+      // Env carries the training vars, DATASET_PATH pinned to /data, and the token.
+      expect(opts.Env).toEqual(
+        expect.arrayContaining([
+          'PROJECT_ID=proj-7',
+          'SERVER_ADDRESS=jetson-host:50000',
+          'PARTITION_ID=2',
+          'MODEL_TYPE=PNEUMONIA_CNN',
+          'DATASET_PATH=/data',
+          'FEDLEARN_CONNECTION_TOKEN=tok-abc',
+        ]),
+      );
 
-    // Env carries the training vars, DATASET_PATH pinned to the /data bind, and the token.
-    expect(opts.Env).toEqual(
-      expect.arrayContaining([
-        'PROJECT_ID=proj-7',
-        'SERVER_ADDRESS=jetson-host:50000',
-        'PARTITION_ID=2',
-        'MODEL_TYPE=PNEUMONIA_CNN',
-        'DATASET_PATH=/data',
-        'FEDLEARN_CONNECTION_TOKEN=tok-abc',
-      ]),
-    );
+      expect(start).toHaveBeenCalledTimes(1);
+      expect((service as unknown as Privates).activeContainerId).toBe('container-xyz');
+    } finally {
+      if (prevLegacy === undefined) delete process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS;
+      else process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS = prevLegacy;
+    }
+  });
 
-    expect(start).toHaveBeenCalledTimes(1);
-    expect((service as unknown as Privates).activeContainerId).toBe('container-xyz');
+  it('uses legacy /dev/nvhost-* device mounts without nvidia runtime only when FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1', async () => {
+    const prevLegacy = process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS;
+    process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS = '1';
+    try {
+      const { createContainer } = makeDocker();
+      const { window } = makeWindow();
+      const service = new DockerService(window);
+
+      await service.startTraining({ ...baseConfig } as never);
+
+      const opts = createContainer.mock.calls[0][0] as Docker.ContainerCreateOptions;
+      const devices = (opts.HostConfig?.Devices ?? []) as Docker.DeviceMapping[];
+      expect(devices.map((d) => d.PathOnHost)).toEqual([
+        '/dev/nvhost-ctrl',
+        '/dev/nvhost-ctrl-gpu',
+        '/dev/nvhost-dbg-gpu',
+        '/dev/nvhost-prof-gpu',
+        '/dev/nvmap',
+        '/dev/nvhost-gpu',
+      ]);
+      expect(devices.every((d) => d.PathInContainer === d.PathOnHost)).toBe(true);
+      expect(devices.every((d) => d.CgroupPermissions === 'rwm')).toBe(true);
+      expect(opts.HostConfig?.Runtime).toBeUndefined();
+      expect(opts.HostConfig?.CapDrop).toEqual(['ALL']);
+      expect(opts.HostConfig?.Mounts).toEqual([
+        { Type: 'bind', Source: '/mnt/scans', Target: '/data', ReadOnly: true },
+      ]);
+    } finally {
+      if (prevLegacy === undefined) delete process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS;
+      else process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS = prevLegacy;
+    }
   });
 
   it('omits FEDLEARN_CONNECTION_TOKEN from the container Env when no token is set', async () => {

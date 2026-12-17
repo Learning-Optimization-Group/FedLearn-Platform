@@ -255,7 +255,7 @@ Two authorities, deliberately split:
 
 ### EC2 demo (`ec2demo`)
 
-The demo host defaults to `fedlearn.duckdns.org` (`FEDLEARN_DOMAIN` in [`scripts/deploy-to-aws.sh`](../../scripts/deploy-to-aws.sh) and [`scripts/ec2-bootstrap.sh`](../../scripts/ec2-bootstrap.sh)). TLS / reverse-proxy setup: [`deploy/TLS.md`](../../deploy/TLS.md) and [`deploy/nginx/fedlearn.conf`](../../deploy/nginx/fedlearn.conf).
+The deploy host has no default: set `FEDLEARN_DOMAIN` (for example `fl.example.com`) before running [`scripts/deploy-to-aws.sh`](../../scripts/deploy-to-aws.sh) and [`scripts/ec2-bootstrap.sh`](../../scripts/ec2-bootstrap.sh). TLS / reverse-proxy setup: [`deploy/TLS.md`](../../deploy/TLS.md) and [`deploy/nginx/fedlearn.conf`](../../deploy/nginx/fedlearn.conf).
 
 `ec2-bootstrap.sh` installs a `fedlearn.service` systemd unit. **Secrets are never inline in the unit** — unit files are world-readable, so they live in a `0600 root:root` env file loaded by systemd:
 

@@ -14,9 +14,12 @@ import {
   evaluateServerUrl,
   sanitizeDatasetPath,
   validateHardwareProfile,
+  validateModelName,
+  validateModelType,
   validateProjectId,
   validatePartitionId,
   validateServerAddress,
+  validateStrategy,
   validateStringInput,
 } from './validators';
 import { recordConsentedDatasetPath, isDatasetPathConsented } from './dataset-consent';
@@ -29,6 +32,7 @@ import { ClientProjectService } from './client-projects.service';
 import { InferenceStreamService } from './inference-stream.service';
 import { detectHardware } from './hardware.probe';
 import { collectDeviceCapabilities } from './deviceCapabilities.collector';
+import { isTrustedPackagedBuild } from './updater';
 
 const MAX_IMAGE_BASE64_LEN = 14 * 1024 * 1024; // ~10 MB decoded
 const MAX_VECTOR_LEN = 100_000;
@@ -145,12 +149,12 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
         return { success: false, error: 'Invalid partition ID' };
       }
 
-      if (typeof cfg.modelType !== 'string' || !/^[a-zA-Z0-9_\-.]{1,128}$/.test(cfg.modelType)) {
+      if (!validateModelType(cfg.modelType)) {
         log.error(`[IPC:docker:start-training] Rejected invalid model type: ${String(cfg.modelType)}`);
         return { success: false, error: 'Invalid model type' };
       }
 
-      if (cfg.modelName !== undefined && (typeof cfg.modelName !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(cfg.modelName))) {
+      if (cfg.modelName !== undefined && !validateModelName(cfg.modelName)) {
         return { success: false, error: 'Invalid model name' };
       }
       const safeDatasetPath = sanitizeDatasetPath(cfg.datasetPath);
@@ -183,10 +187,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
       // defensively against a bounded token pattern). Forwarded to the client as --strategy so a
       // non-MLP DeComFL project runs the DeComFL client path. Absent/malformed => undefined => the
       // client defaults to FedAvg (the legacy behaviour), never a rejected start.
-      const strategy =
-        typeof cfg.strategy === 'string' && /^[a-zA-Z0-9_\-.]{1,64}$/.test(cfg.strategy)
-          ? cfg.strategy
-          : undefined;
+      const strategy = validateStrategy(cfg.strategy) ? cfg.strategy : undefined;
 
       // The arm is validated STRICTLY, unlike strategy above. Strategy falls back to undefined
       // because the strategy strings are mostly no-ops on the client, so a bad one costs nothing.
@@ -313,8 +314,8 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('auth:logout', async () => {
     try {
-      authService.logout();
-      log.info('[IPC:auth:logout] User logged out, JWT cleared');
+      await authService.logoutFromServer();
+      log.info('[IPC:auth:logout] User logged out, session cleared');
       return { success: true };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unknown error';
@@ -407,10 +408,21 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
       if (!creds) {
         return { success: false };
       }
-      return { success: true, username: creds.username, password: creds.password };
+      // Never cross the IPC boundary with a plaintext password; expose only non-secret metadata.
+      return { success: true, username: creds.username, hasSavedPassword: true };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unknown error';
       log.error(`[IPC:auth:get-credentials] Failed: ${message}`);
+      return { success: false };
+    }
+  });
+
+  ipcMain.handle('auth:login-saved', async () => {
+    try {
+      return await authService.loginWithSavedCredentials();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      log.error(`[IPC:auth:login-saved] Failed: ${message}`);
       return { success: false };
     }
   });
@@ -540,6 +552,13 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
   // ===================== Auto Updater =====================
   ipcMain.handle('updater:install', async () => {
     try {
+      if (!isTrustedPackagedBuild()) {
+        log.warn('[IPC:updater:install] Refused update install on untrusted or unpackaged build');
+        return {
+          success: false,
+          error: 'Auto-update installation is disabled on unpackaged or unsigned builds.',
+        };
+      }
       log.info('[IPC:updater:install] User requested restart to install update');
       autoUpdater.quitAndInstall();
       return { success: true };

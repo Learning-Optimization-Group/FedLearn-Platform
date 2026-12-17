@@ -150,28 +150,32 @@ class SubspaceProjector:
         self._cached_round = round_key
         self._cached_basis = basis
         return basis
-        return basis
 
     def project_vector(self, flat_vector: torch.Tensor, server_round: int = 0) -> torch.Tensor:
         """Project flat update delta in R^d to coordinate vector z in R^k: z = P_t^T * x.
 
-        Uses double-precision dot products to avoid intermediate float32 overflow on large inputs.
+        Uses double-precision dot products on ``basis.device`` (CPU) to avoid intermediate
+        float32 overflow and MPS/CUDA device-dtype mismatches, returning float32 on
+        ``flat_vector.device``.
         """
         basis = self.get_basis(server_round)
-        v = flat_vector.double().reshape(-1)
+        orig_device = flat_vector.device
+        # Move to CPU before casting to float64 because MPS does not support float64.
+        v = flat_vector.detach().to(device=basis.device).to(dtype=torch.float64).reshape(-1)
         if v.numel() != self.in_dim:
             raise ValueError(f"Expected vector of length {self.in_dim}, got {v.numel()}")
-        z = basis.double().T @ v
-        return z.float()
+        z = basis.to(dtype=torch.float64).T @ v
+        return z.to(dtype=torch.float32).to(device=orig_device)
 
     def reconstruct_vector(self, z: torch.Tensor, server_round: int = 0) -> torch.Tensor:
         """Reconstruct update delta in R^d from subspace coordinate vector z in R^k: x_recon = P_t * z."""
         basis = self.get_basis(server_round)
-        coord = z.double().reshape(-1)
+        orig_device = z.device
+        coord = z.detach().to(device=basis.device).to(dtype=torch.float64).reshape(-1)
         if coord.numel() != self.subspace_dim:
             raise ValueError(f"Expected coordinate vector of length {self.subspace_dim}, got {coord.numel()}")
-        recon = basis.double() @ coord
-        return recon.float()
+        recon = basis.to(dtype=torch.float64) @ coord
+        return recon.to(dtype=torch.float32).to(device=orig_device)
 
     @staticmethod
     def flatten_dict(

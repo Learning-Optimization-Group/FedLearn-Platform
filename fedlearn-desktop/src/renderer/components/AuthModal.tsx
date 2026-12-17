@@ -30,6 +30,8 @@ const AuthModal: React.FC<AuthModalProps> = ({ onLoginSuccess }) => {
   // Show/hide password (eye toggle) and the "Save password" opt-in.
   const [showPassword, setShowPassword] = useState(false);
   const [savePassword, setSavePassword] = useState(false);
+  const [savedUsername, setSavedUsername] = useState<string | null>(null);
+  const [hasSavedPassword, setHasSavedPassword] = useState(false);
 
   // Load saved server URL on mount
   useEffect(() => {
@@ -48,14 +50,15 @@ const AuthModal: React.FC<AuthModalProps> = ({ onLoginSuccess }) => {
     loadUrl();
   }, []);
 
-  // Pre-fill from saved credentials ("Save password" opt-in) on mount.
+  // Pre-fill saved username metadata ("Save password" opt-in) on mount without transferring passwords over IPC.
   useEffect(() => {
     const loadCreds = async () => {
       try {
         const result = await window.fedLearnAPI.getSavedCredentials();
-        if (result.success && result.username && result.password) {
+        if (result.success && result.username && result.hasSavedPassword) {
           setUsername(result.username);
-          setPassword(result.password);
+          setSavedUsername(result.username);
+          setHasSavedPassword(true);
           setSavePassword(true);
         }
       } catch {
@@ -119,7 +122,10 @@ const AuthModal: React.FC<AuthModalProps> = ({ onLoginSuccess }) => {
       e.preventDefault();
       setError('');
 
-      if (!username.trim() || !password.trim()) {
+      const usingSavedPassword =
+        hasSavedPassword && !password && username.trim() === (savedUsername ?? '');
+
+      if (!username.trim() || (!password.trim() && !usingSavedPassword)) {
         setError('Please enter both username and password.');
         return;
       }
@@ -145,17 +151,29 @@ const AuthModal: React.FC<AuthModalProps> = ({ onLoginSuccess }) => {
         }
         setInsecureWarning(urlResult.warning ?? '');
 
-        const result = await window.fedLearnAPI.login(username, password);
+        const result = usingSavedPassword
+          ? await window.fedLearnAPI.loginWithSavedCredentials()
+          : await window.fedLearnAPI.login(username, password);
 
         if (result.success) {
-          // Persist or forget the password per the opt-in — only after a successful sign-in.
-          if (savePassword) {
+          if (usingSavedPassword) {
+            if (!savePassword) {
+              await window.fedLearnAPI.clearSavedCredentials();
+              setHasSavedPassword(false);
+              setSavedUsername(null);
+            }
+          } else if (savePassword) {
             await window.fedLearnAPI.saveCredentials(username, password);
           } else {
             await window.fedLearnAPI.clearSavedCredentials();
+            setHasSavedPassword(false);
+            setSavedUsername(null);
           }
           onLoginSuccess();
         } else {
+          if (usingSavedPassword) {
+            setHasSavedPassword(false);
+          }
           setError('Invalid credentials. Please try again.');
         }
       } catch (err) {
@@ -166,7 +184,7 @@ const AuthModal: React.FC<AuthModalProps> = ({ onLoginSuccess }) => {
         setIsLoading(false);
       }
     },
-    [username, password, serverUrl, allowInsecure, savePassword, onLoginSuccess],
+    [username, password, serverUrl, allowInsecure, savePassword, hasSavedPassword, savedUsername, onLoginSuccess],
   );
 
   return (
@@ -282,8 +300,13 @@ const AuthModal: React.FC<AuthModalProps> = ({ onLoginSuccess }) => {
                   style={{ paddingRight: 40, width: '100%' }}
                   type={showPassword ? 'text' : 'password'}
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (e.target.value) setHasSavedPassword(false);
+                  }}
+                  placeholder={hasSavedPassword && username.trim() === (savedUsername ?? '')
+                    ? 'Saved in OS keychain (leave blank to reuse)'
+                    : 'Enter your password'}
                   autoComplete="current-password"
                   disabled={isLoading}
                   maxLength={256}

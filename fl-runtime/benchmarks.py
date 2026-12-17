@@ -37,24 +37,40 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
-# scikit-learn is present in the scripts env (client.py pre-imports it for the
-# ARM64 TLS fix). Guard anyway: a missing install must not break a live run —
-# we fall back to numpy implementations of the core metrics.
-try:
-    from sklearn.metrics import (
-        accuracy_score,
-        balanced_accuracy_score,
-        cohen_kappa_score,
-        confusion_matrix,
-        log_loss,
-        matthews_corrcoef,
-        precision_recall_fscore_support,
-        roc_auc_score,
-    )
+_SKLEARN_METRICS_CACHE: Optional[dict[str, Any]] = None
+_SKLEARN_LOAD_ATTEMPTED = False
 
-    _SKLEARN = True
-except Exception:  # pragma: no cover - exercised only when sklearn is absent
-    _SKLEARN = False
+
+def _sklearn_metrics() -> Optional[dict[str, Any]]:
+    """Lazily import and cache sklearn.metrics on first classification call."""
+    global _SKLEARN_METRICS_CACHE, _SKLEARN_LOAD_ATTEMPTED
+    if _SKLEARN_LOAD_ATTEMPTED:
+        return _SKLEARN_METRICS_CACHE
+    _SKLEARN_LOAD_ATTEMPTED = True
+    try:
+        from sklearn.metrics import (
+            accuracy_score,
+            balanced_accuracy_score,
+            cohen_kappa_score,
+            confusion_matrix,
+            log_loss,
+            matthews_corrcoef,
+            precision_recall_fscore_support,
+            roc_auc_score,
+        )
+        _SKLEARN_METRICS_CACHE = {
+            "accuracy_score": accuracy_score,
+            "balanced_accuracy_score": balanced_accuracy_score,
+            "cohen_kappa_score": cohen_kappa_score,
+            "confusion_matrix": confusion_matrix,
+            "log_loss": log_loss,
+            "matthews_corrcoef": matthews_corrcoef,
+            "precision_recall_fscore_support": precision_recall_fscore_support,
+            "roc_auc_score": roc_auc_score,
+        }
+    except Exception:  # pragma: no cover - exercised only when sklearn is absent
+        _SKLEARN_METRICS_CACHE = None
+    return _SKLEARN_METRICS_CACHE
 
 
 # ---------------------------------------------------------------------------
@@ -175,15 +191,16 @@ def classification_metrics(
         names = [str(int(c)) for c in labels]
 
     out: dict[str, Any] = {"samplesEvaluated": n, "numClasses": int(num_classes)}
+    sk = _sklearn_metrics()
 
-    if _SKLEARN:
-        out["accuracy"] = _round(accuracy_score(yt, yp))
+    if sk is not None:
+        out["accuracy"] = _round(sk["accuracy_score"](yt, yp))
         try:
-            out["balancedAccuracy"] = _round(balanced_accuracy_score(yt, yp))
+            out["balancedAccuracy"] = _round(sk["balanced_accuracy_score"](yt, yp))
         except Exception:
             out["balancedAccuracy"] = None
         for avg in ("macro", "micro", "weighted"):
-            p, r, f, _ = precision_recall_fscore_support(
+            p, r, f, _ = sk["precision_recall_fscore_support"](
                 yt, yp, labels=labels, average=avg, zero_division=0
             )
             cap = avg.capitalize()
@@ -191,17 +208,17 @@ def classification_metrics(
             out[f"recall{cap}"] = _round(r)
             out[f"f1{cap}"] = _round(f)
         try:
-            out["mcc"] = _round(matthews_corrcoef(yt, yp))
+            out["mcc"] = _round(sk["matthews_corrcoef"](yt, yp))
         except Exception:
             out["mcc"] = None
         try:
-            out["cohenKappa"] = _round(cohen_kappa_score(yt, yp))
+            out["cohenKappa"] = _round(sk["cohen_kappa_score"](yt, yp))
         except Exception:
             out["cohenKappa"] = None
-        pc_p, pc_r, pc_f, pc_s = precision_recall_fscore_support(
+        pc_p, pc_r, pc_f, pc_s = sk["precision_recall_fscore_support"](
             yt, yp, labels=labels, average=None, zero_division=0
         )
-        cm = confusion_matrix(yt, yp, labels=labels)
+        cm = sk["confusion_matrix"](yt, yp, labels=labels)
     else:  # numpy fallback
         out["accuracy"] = _round(float(np.mean(yt == yp)))
         pc_p, pc_r, pc_f, pc_s = _prf_numpy(yt, yp, labels)
@@ -231,17 +248,19 @@ def classification_metrics(
         if score.ndim == 2 and score.shape[1] == num_classes and score.shape[0] == n:
             out["ece"] = _round(_expected_calibration_error(yt, score))
             out["brier"] = _round(_brier_score(yt, score, int(num_classes)))
-            if _SKLEARN:
+            if sk is not None:
                 try:
-                    out["logLoss"] = _round(log_loss(yt, score, labels=labels))
+                    out["logLoss"] = _round(sk["log_loss"](yt, score, labels=labels))
                 except Exception:
                     pass
                 try:
                     if num_classes == 2:
-                        out["rocAuc"] = _round(roc_auc_score(yt, score[:, 1]))
+                        out["rocAuc"] = _round(sk["roc_auc_score"](yt, score[:, 1]))
                     else:
                         out["rocAuc"] = _round(
-                            roc_auc_score(yt, score, multi_class="ovr", average="macro", labels=labels)
+                            sk["roc_auc_score"](
+                                yt, score, multi_class="ovr", average="macro", labels=labels
+                            )
                         )
                 except Exception:
                     pass

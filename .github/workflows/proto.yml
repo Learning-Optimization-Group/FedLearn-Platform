@@ -33,6 +33,7 @@ permissions:
 jobs:
   buf:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       # fetch-depth: 0 — `buf breaking` below compares against origin/main, which a shallow
       # (depth-1) checkout does not include.
@@ -100,6 +101,7 @@ jobs:
 
   mirror:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       # The framework (Python) and mobile (C++) copies of the proto must stay byte-identical to

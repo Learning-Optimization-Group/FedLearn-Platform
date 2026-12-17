@@ -30,6 +30,23 @@ public class ProjectResponseDto {
     private String ownerUsername;
     private Integer participantCount;
 
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean regulated;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean dpEnabled;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Double dpTargetEpsilon;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Double dpDelta;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Double dpClipNorm;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean initFromPretrained;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String baseRefSha256;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String derivationSpec;
+
     public UUID getId() {
         return id;
     }
@@ -125,4 +142,28 @@ public class ProjectResponseDto {
     public void setParticipantCount(Integer participantCount) {
         this.participantCount = participantCount;
     }
+
+    public Boolean getRegulated() { return regulated; }
+    public void setRegulated(Boolean regulated) { this.regulated = regulated; }
+
+    public Boolean getDpEnabled() { return dpEnabled; }
+    public void setDpEnabled(Boolean dpEnabled) { this.dpEnabled = dpEnabled; }
+
+    public Double getDpTargetEpsilon() { return dpTargetEpsilon; }
+    public void setDpTargetEpsilon(Double dpTargetEpsilon) { this.dpTargetEpsilon = dpTargetEpsilon; }
+
+    public Double getDpDelta() { return dpDelta; }
+    public void setDpDelta(Double dpDelta) { this.dpDelta = dpDelta; }
+
+    public Double getDpClipNorm() { return dpClipNorm; }
+    public void setDpClipNorm(Double dpClipNorm) { this.dpClipNorm = dpClipNorm; }
+
+    public Boolean getInitFromPretrained() { return initFromPretrained; }
+    public void setInitFromPretrained(Boolean initFromPretrained) { this.initFromPretrained = initFromPretrained; }
+
+    public String getBaseRefSha256() { return baseRefSha256; }
+    public void setBaseRefSha256(String baseRefSha256) { this.baseRefSha256 = baseRefSha256; }
+
+    public String getDerivationSpec() { return derivationSpec; }
+    public void setDerivationSpec(String derivationSpec) { this.derivationSpec = derivationSpec; }
 }

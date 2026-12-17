@@ -1,4 +1,6 @@
-import os, sys, math
+import os
+import sys
+import math
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import fl_server  # noqa: E402
 

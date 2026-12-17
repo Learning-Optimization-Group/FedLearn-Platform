@@ -10,7 +10,6 @@ import com.federated.fl_platform_api.repository.ProjectMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.RunRepository;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -32,6 +31,9 @@ public class ClientApiService {
 
     public List<ClientProjectDto> listForCurrentUser() {
         User self = authz.currentUser();
+        if (!orgScope.isUnrestricted() && orgScope.visibleOrgIds().isEmpty()) {
+            return List.of();
+        }
         List<Project> mine = orgScope.isUnrestricted()
             ? projectRepository.findOwnedOrMemberOf(self.getId())
             : projectRepository.findOwnedOrMemberOfInOrgs(self.getId(), orgScope.visibleOrgIds());
@@ -97,8 +99,6 @@ public class ClientApiService {
                 }
                 return toDto(project, true);
             }
-            case RESTRICTED -> throw new AccessDeniedException(
-                "This project requires an approved access request. Request access from the web app.");
             default -> throw ResourceNotFoundException.project(projectId);
         }
     }
@@ -107,7 +107,9 @@ public class ClientApiService {
     public ClientConnectionDto getConnection(UUID projectId) {
         Project project = projectRepository.findById(projectId)
             .orElseThrow(() -> ResourceNotFoundException.project(projectId));
-        authz.requireOrgScope(project.getOrgId());
+        if (!orgScope.allows(project.getOrgId())) {
+            throw ResourceNotFoundException.project(projectId);
+        }
         if (project.getActiveRunId() == null) {
             throw new ProjectStateException(
                 "Project is not currently running (status=" + project.getStatus() + ")");

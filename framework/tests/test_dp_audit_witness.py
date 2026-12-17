@@ -75,7 +75,7 @@ def test_analytic_privacy_witness_shows_massive_delta_breach():
 
 def test_empirical_distinguisher_achieves_perfect_accuracy_on_unnoised_adaptive_query():
     """Empirical distinguisher: 100 trials distinguishing D vs D' from observable noisy aggregates."""
-    # Construct Codex counterexample datasets (N=20, d=1)
+    # Construct adaptive-clip counterexample datasets (N=20, d=1)
     D = torch.cat([torch.zeros(9, 1), torch.full((11, 1), 2.0)], dim=0)
     D_prime = torch.cat([torch.zeros(10, 1), torch.full((10, 1), 2.0)], dim=0)
     centre = torch.zeros(1)

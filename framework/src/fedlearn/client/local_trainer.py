@@ -112,10 +112,20 @@ class LocalTrainer(Client):
                 loss.backward()
 
                 # FedProx: add the proximal gradient mu*(w - w_global) in-place before stepping.
-                if mu > 0.0:
+                if mu > 0.0 and global_anchor is not None:
+                    grads, p_det, w0s = [], [], []
                     for p, w0 in zip(self.model.parameters(), global_anchor):
                         if p.grad is not None:
-                            p.grad.add_(p.detach() - w0, alpha=mu)
+                            grads.append(p.grad)
+                            p_det.append(p.detach())
+                            w0s.append(w0)
+                    if grads:
+                        if len({t.device for t in grads}) == 1 and len({t.device for t in w0s}) == 1 and grads[0].device == w0s[0].device:
+                            diffs = torch._foreach_sub(p_det, w0s)
+                            torch._foreach_add_(grads, diffs, alpha=mu)
+                        else:
+                            for g, pd, w0 in zip(grads, p_det, w0s):
+                                g.add_(pd - w0, alpha=mu)
 
                 optimizer.step()
 

@@ -15,14 +15,14 @@ export function SimulationCompare({ runs }: { runs: SimulationRun[] }) {
     ['Final AUROC', r => metric(finalRound(r)?.auc)], ['Final loss', r => metric(finalRound(r)?.loss)],
     ['Final accuracy', r => metric(finalRound(r)?.accuracy)], ['Calibration ECE', r => metric(finalRound(r)?.ece)],
     ['Privacy', r => r.recipe.privacy ?? '—'], ['Epsilon target', r => r.recipe.privacy === 'central' ? metric(r.recipe.epsilon) : 'Not applied'],
-    ['Modeled upload (MB)', r => { const n = sumRounds(r, x => x.comm.up_bytes); return n === null ? '—' : metric(n / 1e6); }],
-    ['Modeled download (MB)', r => { const n = sumRounds(r, x => x.comm.down_bytes); return n === null ? '—' : metric(n / 1e6); }],
+    ['Modeled upload (MB)', r => { const n = sumRounds(r, x => x.comm?.up_bytes); return n === null ? '—' : metric(n / 1e6); }],
+    ['Modeled download (MB)', r => { const n = sumRounds(r, x => x.comm?.down_bytes); return n === null ? '—' : metric(n / 1e6); }],
     ['Measured CPU time (s)', r => metric(sumRounds(r, x => x.cpuSeconds))],
     ['Modeled deployment time (s)', r => metric(sumRounds(r, x => x.simulatedRoundSeconds))],
   ];
   const keys = [...new Set(runs.flatMap(r => Object.keys(r.recipe)))].filter(key => new Set(runs.map(r => JSON.stringify(r.recipe[key as keyof typeof r.recipe]))).size > 1);
-  const curve: ({ round: number } & Record<string, number | null>)[] = [...new Set(runs.flatMap(r => r.rounds.map(value => value.round)))].sort((a, b) => a - b).map(number => ({
-    round: number, ...Object.fromEntries(runs.map(run => [run.id, finiteMetric(run.rounds.find(value => value.round === number)?.auc)])),
+  const curve: ({ round: number } & Record<string, number | null>)[] = [...new Set(runs.flatMap(r => (r.rounds ?? []).map(value => value.round)))].sort((a, b) => a - b).map(number => ({
+    round: number, ...Object.fromEntries(runs.map(run => [run.id, finiteMetric((run.rounds ?? []).find(value => value.round === number)?.auc)])),
   }));
   return <Card padding="lg" className="space-y-4"><h2 className="text-h3 font-semibold">Exploratory comparison</h2>
     <p className="max-w-prose text-label text-fg-muted">Final observed rounds, including partial outcomes. These validation runs do not establish a statistical ranking. Different settings and missing measurements stay visible. Missing or nonfinite curve values appear as gaps.</p>

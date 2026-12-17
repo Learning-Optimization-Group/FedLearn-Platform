@@ -5,6 +5,7 @@ import com.federated.fl_platform_api.exception.ProjectStateException;
 import com.federated.fl_platform_api.model.*;
 import com.federated.fl_platform_api.orchestration.FlServerManager;
 import com.federated.fl_platform_api.orchestration.RunProcessIdentityStore;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.RunExecutionAttemptRepository;
 import com.federated.fl_platform_api.repository.RunRepository;
@@ -52,6 +53,7 @@ class ExecutionAttemptContinuationIntegrationTest {
     @Autowired private RunRepository runRepository;
     @Autowired private RunExecutionAttemptRepository attemptRepository;
     @Autowired private UserRepository userRepository;
+    @Autowired private OrganizationMembershipRepository orgMembershipRepository;
     @Autowired private PasswordEncoder passwordEncoder;
     @Autowired private ProjectService projectService;
     @Autowired private RunService runService;
@@ -110,6 +112,7 @@ class ExecutionAttemptContinuationIntegrationTest {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         testUser = userRepository.save(new User("owner-" + suffix, "owner-" + suffix + "@example.com",
                 passwordEncoder.encode("Password1!")));
+        orgMembershipRepository.save(new OrganizationMembership(DEFAULT_ORG_ID, testUser.getId(), OrgRole.OWNER));
         authAndScope(testUser);
 
         testProject = new Project();

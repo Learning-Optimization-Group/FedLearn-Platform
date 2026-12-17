@@ -1,10 +1,13 @@
 package com.federated.fl_platform_api;
 
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.ProjectVisibility;
 import com.federated.fl_platform_api.model.Run;
 import com.federated.fl_platform_api.model.RunStatus;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.RoundResultRepository;
 import com.federated.fl_platform_api.repository.RunRepository;
@@ -50,6 +53,7 @@ class RunResultIdempotencyIntegrationTest {
     @Autowired ProjectRepository projects;
     @Autowired RunRepository runs;
     @Autowired UserRepository users;
+    @Autowired OrganizationMembershipRepository orgMemberships;
     @Autowired RoundResultRepository results;
     @Autowired RunTokenRegistry tokens;
     @SpyBean RunService lifecycle;
@@ -65,14 +69,16 @@ class RunResultIdempotencyIntegrationTest {
 
     private ActiveRun activeRun() {
         String suffix = UUID.randomUUID().toString();
+        UUID defaultOrg = UUID.fromString("00000000-0000-0000-0000-000000000001");
         User owner = users.save(new User("result-" + suffix, suffix + "@example.com", "test-only-hash"));
+        orgMemberships.save(new OrganizationMembership(defaultOrg, owner.getId(), OrgRole.OWNER));
         Project project = new Project();
         project.setName("result-" + suffix);
         project.setUser(owner);
         project.setModelType("CNN");
         project.setModelName("net");
         project.setStatus("RUNNING");
-        project.setOrgId(UUID.fromString("00000000-0000-0000-0000-000000000001"));
+        project.setOrgId(defaultOrg);
         project.setVisibility(ProjectVisibility.PRIVATE);
         return newRun(projects.saveAndFlush(project));
     }
@@ -516,9 +522,13 @@ class RunResultIdempotencyIntegrationTest {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
             jdbc.execute("SELECT pg_stat_clear_snapshot()");
-            Boolean waiting = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                    + "WHERE datname = current_database() AND wait_event_type = 'Lock' "
-                    + "AND (lower(query) LIKE '%runs%' OR lower(query) LIKE '%projects%'))", Boolean.class);
+            Boolean waiting = jdbc.queryForObject("SELECT EXISTS ("
+                    + "SELECT 1 FROM pg_stat_activity a "
+                    + "JOIN pg_locks l ON l.pid = a.pid "
+                    + "WHERE a.datname = current_database() "
+                    + "AND a.pid <> pg_backend_pid() "
+                    + "AND a.wait_event_type = 'Lock' "
+                    + "AND NOT l.granted)", Boolean.class);
             if (Boolean.TRUE.equals(waiting)) return;
             try {
                 Thread.sleep(10);

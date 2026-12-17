@@ -15,8 +15,6 @@ export interface CardProps extends HTMLAttributes<HTMLDivElement> {
     padding?: CardPadding;
     /** Hover affordance: strengthens the border and lifts the shadow. For clickable cards. */
     interactive?: boolean;
-    /** Deprecated — halos are retired; accepted so call sites keep compiling. */
-    glow?: boolean;
 }
 
 /**
@@ -24,7 +22,7 @@ export interface CardProps extends HTMLAttributes<HTMLDivElement> {
  * White surface + 1px hairline + rounded-card + the quiet card shadow.
  */
 export const Card = forwardRef<HTMLDivElement, CardProps>(
-    ({ className, padding = 'md', interactive = false, glow: _glow = false, ...props }, ref) => (
+    ({ className, padding = 'md', interactive = false, ...props }, ref) => (
         <div
             ref={ref}
             className={cn(

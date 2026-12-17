@@ -1,0 +1,45 @@
+# Build-context ignore for deploy/docker/fl-client-jetson.Dockerfile (repo-root context)
+
+.git/
+**/node_modules/
+.venv/
+.venv*/
+venv/
+backend/
+frontend/
+mobile_client/
+fedlearn-desktop/
+wikis/
+design/
+docs/
+research/
+
+# Keep ecg_data/ and benchmarks.py in fl-runtime/, and decomfl_golden/ in framework/tests/fixtures/.
+fl-runtime/data/
+fl-runtime/tests/
+fl-runtime/*.log
+
+framework/tests/*
+!framework/tests/fixtures/
+framework/tests/fixtures/*
+!framework/tests/fixtures/decomfl_golden/
+framework/benchmarks/
+framework/docs/
+framework/examples/
+framework/.pytest_cache/
+framework/.coverage
+
+**/__pycache__/
+**/*.py[cod]
+**/*.so
+**/*.log
+**/.DS_Store
+
+# Never bake local secrets or nested virtualenvs into an image.
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/.venv*/
+**/venv/

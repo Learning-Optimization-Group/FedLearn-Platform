@@ -1,4 +1,7 @@
-import os, sys, json, subprocess
+import os
+import sys
+import json
+import subprocess
 import numpy as np
 import pytest
 
@@ -20,7 +23,8 @@ def test_infer_llm_lora_text(tmp_path):
     AutoModelForSequenceClassification.from_config(cfg).save_pretrained(base_dir)
     tok.save_pretrained(base_dir)
     os.environ["FEDLEARN_LLM_LORA_BASE"] = base_dir
-    import importlib, recipes
+    import importlib
+    import recipes
     importlib.reload(recipes)
     # build the adapter via the recipe + save it as the project .npz (full adapter A+B+head)
     model = recipes.get_recipe("LLM_LORA").build_model("cpu", model_name="qwen2.5-0.5b", aggregation="FFA_LORA")
@@ -28,7 +32,8 @@ def test_infer_llm_lora_text(tmp_path):
     npz = str(tmp_path / "adapter.npz")
     np.savez(npz, **{k.replace(".", "__DOT__"): v.detach().cpu().numpy() for k, v in adapter.items()})
 
-    in_json = str(tmp_path / "in.json"); out_json = str(tmp_path / "out.json")
+    in_json = str(tmp_path / "in.json")
+    out_json = str(tmp_path / "out.json")
     json.dump({"kind": "text", "text": "a wonderful, moving film"}, open(in_json, "w"))
     env = {**os.environ, "FEDLEARN_LLM_LORA_BASE": base_dir}
     subprocess.run([sys.executable, "infer.py", "--model-type", "LLM_LORA", "--model-name", "qwen2.5-0.5b",
@@ -42,7 +47,8 @@ def test_infer_llm_lora_text(tmp_path):
 
 def test_transformer_classes_are_defined():
     # The recipe metadata must declare the 3 CB labels (not empty) so predictedLabel is meaningful.
-    import importlib, recipes
+    import importlib
+    import recipes
     importlib.reload(recipes)
     t = next(r for r in recipes.RECIPE_METADATA if r["key"] == "TRANSFORMER")
     assert t["classes"] == ["entailment", "contradiction", "neutral"]

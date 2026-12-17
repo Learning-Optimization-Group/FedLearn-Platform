@@ -2,27 +2,40 @@ import React, { lazy, Suspense, useEffect } from 'react';
 import { Routes, Route, Link, Navigate } from 'react-router-dom';
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
-import './App.css';
 import { useAuth } from './context/AuthContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import RoleRoute from './components/RoleRoute';
 import LandingPage from './pages/LandingPage';
 import DiskLoader from './components/DiskLoader';
 import { LayoutV2 } from './components/redesign/LayoutV2';
-import { RoleDashboard } from './components/redesign/RoleDashboard';
-import { NodeNetwork } from './components/redesign/NodeNetwork';
 import { ModelsView } from './components/redesign/ModelsView';
-import { RegistryView } from './components/redesign/RegistryView';
 import { MarketplaceView } from './components/redesign/MarketplaceView';
-import { PlaygroundView } from './components/redesign/PlaygroundView';
 import { DatasetsView } from './components/redesign/DatasetsView';
-import { SettingsView } from './components/redesign/SettingsView';
-import { BenchmarkDashboard } from './components/redesign/BenchmarkDashboard';
-import { AdminProjectsView } from './components/redesign/AdminProjectsView';
-import { AdminProjectDetail } from './components/redesign/AdminProjectDetail';
 
-// Lazy so the audit surface loads on demand — it's an admin-only, rarely-hit
-// route and keeps the main chunk lean.
+const RoleDashboard = lazy(() =>
+    import('./components/redesign/RoleDashboard').then((m) => ({ default: m.RoleDashboard })),
+);
+const NodeNetwork = lazy(() =>
+    import('./components/redesign/NodeNetwork').then((m) => ({ default: m.NodeNetwork })),
+);
+const RegistryView = lazy(() =>
+    import('./components/redesign/RegistryView').then((m) => ({ default: m.RegistryView })),
+);
+const PlaygroundView = lazy(() =>
+    import('./components/redesign/PlaygroundView').then((m) => ({ default: m.PlaygroundView })),
+);
+const SettingsView = lazy(() =>
+    import('./components/redesign/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const BenchmarkDashboard = lazy(() =>
+    import('./components/redesign/BenchmarkDashboard').then((m) => ({ default: m.BenchmarkDashboard })),
+);
+const AdminProjectsView = lazy(() =>
+    import('./components/redesign/AdminProjectsView').then((m) => ({ default: m.AdminProjectsView })),
+);
+const AdminProjectDetail = lazy(() =>
+    import('./components/redesign/AdminProjectDetail').then((m) => ({ default: m.AdminProjectDetail })),
+);
 const AuditLogView = lazy(() =>
     import('./components/redesign/AuditLogView').then((m) => ({ default: m.AuditLogView })),
 );
@@ -87,12 +100,12 @@ function App() {
                     USER hitting them is bounced back to /dashboard. */}
                 <Route element={<ProtectedRoute />}>
                     <Route element={<LayoutV2 />}>
-                        <Route path="/dashboard" element={<RoleDashboard />} />
+                        <Route path="/dashboard" element={<Suspense fallback={<AppLoading />}><RoleDashboard /></Suspense>} />
                         <Route path="/models" element={<ModelsView />} />
-                        <Route path="/registry" element={<RegistryView />} />
+                        <Route path="/registry" element={<Suspense fallback={<AppLoading />}><RegistryView /></Suspense>} />
                         <Route path="/marketplace" element={<MarketplaceView />} />
-                        <Route path="/playground" element={<PlaygroundView />} />
-                        <Route path="/settings" element={<SettingsView />} />
+                        <Route path="/playground" element={<Suspense fallback={<AppLoading />}><PlaygroundView /></Suspense>} />
+                        <Route path="/settings" element={<Suspense fallback={<AppLoading />}><SettingsView /></Suspense>} />
 
                         {/* Owner / admin only */}
                         <Route element={<RoleRoute allow={['PROJECT_OWNER', 'PLATFORM_ADMIN']} />}>
@@ -105,9 +118,9 @@ function App() {
                             owner hitting it would only ever 403 — it lives here,
                             not in the owner block. See NodeNetwork.tsx. */}
                         <Route element={<RoleRoute allow={['PLATFORM_ADMIN']} />}>
-                            <Route path="/nodes" element={<NodeNetwork />} />
-                            <Route path="/admin/projects" element={<AdminProjectsView />} />
-                            <Route path="/admin/projects/:projectId" element={<AdminProjectDetail />} />
+                            <Route path="/nodes" element={<Suspense fallback={<AppLoading />}><NodeNetwork /></Suspense>} />
+                            <Route path="/admin/projects" element={<Suspense fallback={<AppLoading />}><AdminProjectsView /></Suspense>} />
+                            <Route path="/admin/projects/:projectId" element={<Suspense fallback={<AppLoading />}><AdminProjectDetail /></Suspense>} />
                             <Route
                                 path="/admin/audit"
                                 element={
@@ -116,7 +129,7 @@ function App() {
                                     </Suspense>
                                 }
                             />
-                            <Route path="/admin/benchmarks" element={<BenchmarkDashboard />} />
+                            <Route path="/admin/benchmarks" element={<Suspense fallback={<AppLoading />}><BenchmarkDashboard /></Suspense>} />
                         </Route>
                     </Route>
                 </Route>

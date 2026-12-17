@@ -226,7 +226,7 @@ class RunServiceTest {
     }
 
     @Test
-    void getStatus_nonParticipant_throwsAccessDenied() {
+    void getStatus_nonParticipant_throwsNotFound() {
         UUID rid = UUID.randomUUID();
         UUID pid = UUID.randomUUID();
         Run r = new Run();
@@ -246,7 +246,7 @@ class RunServiceTest {
         when(membershipRepository.findByIdProjectIdAndIdUserId(pid, 7L))
                 .thenReturn(java.util.Optional.empty());
 
-        assertThrows(AccessDeniedException.class, () -> runService.getStatus(rid));
+        assertThrows(ResourceNotFoundException.class, () -> runService.getStatus(rid));
     }
 
     @Test
@@ -270,7 +270,7 @@ class RunServiceTest {
         when(membershipRepository.findByIdProjectIdAndIdUserId(pid, 7L))
                 .thenReturn(java.util.Optional.of(membership(p, member, MembershipRole.MEMBER)));
 
-        assertThrows(AccessDeniedException.class, () -> runService.getStatus(rid));
+        assertThrows(ResourceNotFoundException.class, () -> runService.getStatus(rid));
     }
 
     @Test
@@ -828,5 +828,26 @@ class RunServiceTest {
 
         assertThrows(ResourceNotFoundException.class, () -> runService.enroll(rid));
         verify(runRepository, never()).lockById(rid);
+    }
+
+    @Test
+    void createForStart_persistsV38LaunchOptions() {
+        when(runRepository.save(any(Run.class))).thenAnswer(inv -> inv.getArgument(0));
+        var opts = new com.federated.fl_platform_api.orchestration.FlServerManager.RunLaunchOptions(
+                "rdp", "replace_one", 1.2, 0.5, true, true, 0.05, null);
+        var robust = new RobustAggregationSettings(RobustMethod.TRIMMED_MEAN, null, 0.1, null);
+
+        Run run = runService.createForStart(
+                project(UUID.randomUUID()), "Robust", 5, 2, 4,
+                robust, null, TrainingDataSource.FIXTURE, null, null, opts);
+
+        assertEquals("rdp", run.getDpAccountant());
+        assertEquals("replace_one", run.getDpAdjacency());
+        assertEquals(1.2, run.getDpNoiseMultiplier());
+        assertEquals(0.5, run.getDpSamplingRate());
+        assertTrue(run.isDpAllowSampledOptIn());
+        assertTrue(run.isStrictDpLedger());
+        assertEquals(0.05, run.getProximalMu());
+        assertNull(run.getServerLearningRate());
     }
 }

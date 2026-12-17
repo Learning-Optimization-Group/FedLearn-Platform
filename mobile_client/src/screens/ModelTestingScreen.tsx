@@ -21,11 +21,13 @@ export function ModelTestingScreen({ route }: AppStackScreenProps<'ModelTesting'
   const [active, setActive] = useState<SavedModel | null>(null);
   const [cells, setCells] = useState<boolean[]>(() => new Array(N).fill(false));
   const [result, setResult] = useState<InferResult | null>(null);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useFocusEffect(
     useCallback(() => {
       (async () => {
+        setError(null);
         try {
           const models = await listModels();
           const chosen =
@@ -55,14 +57,18 @@ export function ModelTestingScreen({ route }: AppStackScreenProps<'ModelTesting'
   }, []);
 
   const onInfer = useCallback(async () => {
+    if (busy) return;
+    setBusy(true);
     setError(null);
     try {
       const inputJson = JSON.stringify(cells.map((c) => (c ? 1 : 0)));
       setResult(await nativeCore.infer(inputJson)); // REAL softmax from the model (C5 §3)
     } catch (e) {
       setError(String(e));
+    } finally {
+      setBusy(false);
     }
-  }, [cells]);
+  }, [busy, cells]);
 
   const rows = useMemo(() => Array.from({ length: GRID }, (_, r) => r), []);
 

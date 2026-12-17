@@ -42,7 +42,7 @@ class _FakeContext:
         return ()
 
 
-def _servicer(partition=1):
+def _servicer(partition=1, secure_aggregation=True):
     strategy = DeComFL(
         initial_parameters=OrderedDict({"w": torch.zeros(4)}),
         num_local_steps=1, num_perturbations=2,
@@ -50,7 +50,8 @@ def _servicer(partition=1):
     coordinator = FLCoordinator(strategy, min_clients_for_aggregation=1, clients_per_round=1)
     coordinator.bind_or_check_identity = MagicMock(return_value=True)
     return FederatedLearningServiceServicer(
-        coordinator, partition_extractor=(lambda ctx: partition)
+        coordinator, partition_extractor=(lambda ctx: partition),
+        secure_aggregation=secure_aggregation,
     )
 
 
@@ -153,14 +154,18 @@ class _PartitionContext(_FakeContext):
         self.partition = partition
 
 
-def _cohort_servicer(clients_per_round=3):
+def _cohort_servicer(clients_per_round=3, secure_aggregation=True):
     strategy = DeComFL(
         initial_parameters=OrderedDict({"w": torch.zeros(4)}),
         num_local_steps=1, num_perturbations=2,
     )
     coordinator = FLCoordinator(strategy, min_clients_for_aggregation=1, clients_per_round=clients_per_round)
     coordinator.bind_or_check_identity = MagicMock(return_value=True)
-    return FederatedLearningServiceServicer(coordinator, partition_extractor=lambda ctx: ctx.partition)
+    return FederatedLearningServiceServicer(
+        coordinator,
+        partition_extractor=lambda ctx: ctx.partition,
+        secure_aggregation=secure_aggregation,
+    )
 
 
 def _masked_request(client_id, round_num=1):
@@ -236,7 +241,92 @@ def test_a_client_cannot_submit_a_summed_share_as_another_holder():
 
     assert resp.received is False
     assert ctx.code == grpc.StatusCode.INVALID_ARGUMENT
-    assert s._secure_session(1).summed_share_count == 0, (
+    assert s._secure_session(1).summed_share_count == 0
+
+
+def test_publish_public_key_fails_closed_when_secure_aggregation_disabled():
+    s = _servicer(partition=1, secure_aggregation=False)
+    _, pub = generate_keypair()
+    ctx = _FakeContext()
+
+    resp = s.PublishPublicKey(
+        pb.PublishPublicKeyRequest(client_id="a", run_id="r", round=1, public_key=pub),
+        ctx,
+    )
+
+    assert resp.accepted is False
+    assert "disabled" in resp.rejection_reason.lower()
+    assert ctx.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "disabled" in (ctx.details or "").lower()
+    assert s.secure_session_if_present(1) is None
+
+
+def test_submit_secure_shares_fails_closed_when_secure_aggregation_disabled():
+    s = _servicer(partition=1, secure_aggregation=False)
+    ctx = _FakeContext()
+
+    resp = s.SubmitSecureShares(
+        pb.SubmitSecureSharesRequest(
+            client_id="a", run_id="r", round=1,
+            shares=[pb.SealedShare(recipient_partition=2, ciphertext=b"for-two")],
+        ),
+        ctx,
+    )
+
+    assert resp.accepted is False
+    assert ctx.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "disabled" in (ctx.details or "").lower()
+    assert s.secure_session_if_present(1) is None
+
+
+def test_submit_aggregated_share_fails_closed_when_secure_aggregation_disabled():
+    s = _servicer(partition=1, secure_aggregation=False)
+    ctx = _FakeContext()
+
+    resp = s.SubmitAggregatedShare(
+        pb.SubmitAggregatedShareRequest(
+            client_id="a", run_id="r", round=1, holder_index=1, summed_share=[1, 2],
+        ),
+        ctx,
+    )
+
+    assert resp.received is False
+    assert ctx.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "disabled" in (ctx.details or "").lower()
+    assert s.secure_session_if_present(1) is None
+
+
+def test_secagg_rpcs_default_to_disabled_and_fail_closed():
+    strategy = DeComFL(
+        initial_parameters=OrderedDict({"w": torch.zeros(4)}),
+        num_local_steps=1, num_perturbations=2,
+    )
+    coordinator = FLCoordinator(strategy, min_clients_for_aggregation=1, clients_per_round=1)
+    coordinator.bind_or_check_identity = MagicMock(return_value=True)
+    servicer = FederatedLearningServiceServicer(coordinator, partition_extractor=lambda ctx: 1)
+    assert servicer.secure_aggregation is False
+    assert coordinator._current_secure_session() is None
+
+    _, pub = generate_keypair()
+    for call in (
+        lambda c: servicer.PublishPublicKey(
+            pb.PublishPublicKeyRequest(client_id="a", run_id="r", round=1, public_key=pub), c
+        ),
+        lambda c: servicer.SubmitSecureShares(
+            pb.SubmitSecureSharesRequest(client_id="a", run_id="r", round=1, shares=[]), c
+        ),
+        lambda c: servicer.SubmitAggregatedShare(
+            pb.SubmitAggregatedShareRequest(
+                client_id="a", run_id="r", round=1, holder_index=1, summed_share=[1, 2],
+            ),
+            c,
+        ),
+    ):
+        ctx = _FakeContext()
+        call(ctx)
+        assert ctx.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert "disabled" in (ctx.details or "").lower()
+    assert coordinator._current_secure_session() is None, (
         "a share claiming another holder's index was stored; it overwrites that holder's slot and "
         "the round decodes to a wrong aggregate"
     )
@@ -257,3 +347,88 @@ def test_a_caller_that_never_joined_the_cohort_cannot_submit_a_summed_share():
     assert resp.received is False
     assert ctx.code == grpc.StatusCode.INVALID_ARGUMENT
     assert s._secure_session(1).summed_share_count == 0
+
+
+def test_publish_public_key_fails_closed_when_secure_aggregation_disabled():
+    s = _servicer(partition=1, secure_aggregation=False)
+    _, pub = generate_keypair()
+    ctx = _FakeContext()
+
+    resp = s.PublishPublicKey(
+        pb.PublishPublicKeyRequest(client_id="a", run_id="r", round=1, public_key=pub),
+        ctx,
+    )
+
+    assert resp.accepted is False
+    assert "disabled" in resp.rejection_reason.lower()
+    assert ctx.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "disabled" in (ctx.details or "").lower()
+    assert s.secure_session_if_present(1) is None
+
+
+def test_submit_secure_shares_fails_closed_when_secure_aggregation_disabled():
+    s = _servicer(partition=1, secure_aggregation=False)
+    ctx = _FakeContext()
+
+    resp = s.SubmitSecureShares(
+        pb.SubmitSecureSharesRequest(
+            client_id="a", run_id="r", round=1,
+            shares=[pb.SealedShare(recipient_partition=2, ciphertext=b"for-two")],
+        ),
+        ctx,
+    )
+
+    assert resp.accepted is False
+    assert ctx.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "disabled" in (ctx.details or "").lower()
+    assert s.secure_session_if_present(1) is None
+
+
+def test_submit_aggregated_share_fails_closed_when_secure_aggregation_disabled():
+    s = _servicer(partition=1, secure_aggregation=False)
+    ctx = _FakeContext()
+
+    resp = s.SubmitAggregatedShare(
+        pb.SubmitAggregatedShareRequest(
+            client_id="a", run_id="r", round=1, holder_index=1, summed_share=[1, 2],
+        ),
+        ctx,
+    )
+
+    assert resp.received is False
+    assert ctx.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "disabled" in (ctx.details or "").lower()
+    assert s.secure_session_if_present(1) is None
+
+
+def test_secagg_rpcs_default_to_disabled_and_fail_closed():
+    strategy = DeComFL(
+        initial_parameters=OrderedDict({"w": torch.zeros(4)}),
+        num_local_steps=1, num_perturbations=2,
+    )
+    coordinator = FLCoordinator(strategy, min_clients_for_aggregation=1, clients_per_round=1)
+    coordinator.bind_or_check_identity = MagicMock(return_value=True)
+    servicer = FederatedLearningServiceServicer(coordinator, partition_extractor=lambda ctx: 1)
+    assert servicer.secure_aggregation is False
+    assert coordinator._current_secure_session() is None
+
+    _, pub = generate_keypair()
+    for call in (
+        lambda c: servicer.PublishPublicKey(
+            pb.PublishPublicKeyRequest(client_id="a", run_id="r", round=1, public_key=pub), c
+        ),
+        lambda c: servicer.SubmitSecureShares(
+            pb.SubmitSecureSharesRequest(client_id="a", run_id="r", round=1, shares=[]), c
+        ),
+        lambda c: servicer.SubmitAggregatedShare(
+            pb.SubmitAggregatedShareRequest(
+                client_id="a", run_id="r", round=1, holder_index=1, summed_share=[1, 2],
+            ),
+            c,
+        ),
+    ):
+        ctx = _FakeContext()
+        call(ctx)
+        assert ctx.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert "disabled" in (ctx.details or "").lower()
+    assert coordinator._current_secure_session() is None

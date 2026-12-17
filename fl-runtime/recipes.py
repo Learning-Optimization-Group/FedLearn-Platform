@@ -3,17 +3,14 @@ recipes.py — single source of truth for FedLearn model "recipes".
 
 A *recipe* bundles {architecture + dataset loader + input transform + class
 labels + input kind + UI metadata} under a stable key (CNN, MLP, TRANSFORMER,
-PNEUMONIA_CNN). The FL scripts (client.py, fl_server.py, init_model.py,
-infer.py, data.py) dispatch the PNEUMONIA_CNN path through here, and the backend
-serves the catalog (`python recipes.py --describe`) at GET /api/model-recipes so
-the project-creation picker is data-driven — adding a model type is one entry
-here, no Java/TS edits.
+PNEUMONIA_CNN, LLM_LORA, etc.). The FL scripts (client.py, fl_server.py,
+init_model.py, infer.py, worker_daemon.py) dispatch through here, and the
+backend serves the catalog (`python recipes.py --describe`) at GET
+/api/model-recipes so project creation is data-driven.
 
 Design note: metadata for ALL recipes lives in RECIPE_METADATA (cheap, no torch
-import needed for --describe). The NEW PNEUMONIA_CNN recipe is *fully functional*
-here (model + dataset + transform + inference spec). The legacy CNN/MLP/
-TRANSFORMER training paths still live in their existing scripts; only their
-metadata is mirrored here for the catalog.
+import needed for --describe). Every supported architecture exposes uniform
+build_model, load_client_data, and load_server_test_data entry points here.
 
 Pneumonia dataset resolution (first match wins):
   1. FEDLEARN_PNEUMONIA_DIR — a local folder laid out as ImageFolder:
@@ -29,7 +26,100 @@ Set FEDLEARN_PNEUMONIA_SUBSET=<N> to cap samples per split for fast demo rounds.
 import argparse
 import json
 import os
+import shutil
 import sys
+
+
+def _is_jetson_host() -> bool:
+    """Detect Jetson/Tegra unified memory lazily without triggering a top-level torch import."""
+    try:
+        from fedlearn.hardware.device_profiler import is_jetson_host
+        return bool(is_jetson_host())
+    except ImportError:
+        cur = os.path.dirname(os.path.abspath(__file__))
+        for _ in range(6):
+            candidate = os.path.join(cur, "framework", "src")
+            if os.path.isdir(os.path.join(candidate, "fedlearn")):
+                if candidate not in sys.path:
+                    sys.path.insert(0, candidate)
+                try:
+                    from fedlearn.hardware.device_profiler import is_jetson_host
+                    return bool(is_jetson_host())
+                except ImportError:
+                    break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    if os.path.exists("/etc/nv_tegra_release"):
+        return True
+    try:
+        with open("/proc/device-tree/model", "r", encoding="utf-8", errors="ignore") as fh:
+            model = fh.read().lower()
+        return any(tok in model for tok in ("tegra", "orin", "jetson"))
+    except OSError:
+        return False
+
+
+def _resolve_num_workers(device=None, safe_for_spawn: bool = True) -> int:
+    """Resolve safe DataLoader worker count for host OS, accelerator, and /dev/shm."""
+    env_workers = os.environ.get("FEDLEARN_NUM_WORKERS", "").strip()
+    if env_workers:
+        workers = max(0, int(env_workers))
+        if sys.platform == "darwin" and not safe_for_spawn:
+            return 0
+        return workers
+
+    if _is_jetson_host():
+        return 0
+
+    import torch
+
+    dev_str = str(device).lower() if device is not None else ""
+    if dev_str.startswith("cpu"):
+        return 0
+
+    cuda_avail = torch.cuda.is_available()
+    mps_avail = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    if device is None and not (cuda_avail or mps_avail):
+        return 0
+
+    if sys.platform.startswith("linux") and os.path.isdir("/dev/shm"):
+        try:
+            if shutil.disk_usage("/dev/shm").free < 256 * 1024 * 1024:
+                return 0
+        except OSError:
+            return 0
+
+    if sys.platform == "darwin" and not safe_for_spawn:
+        return 0
+
+    return min(4, max(2, (os.cpu_count() or 2) // 2))
+
+
+def _dataloader_kwargs(device=None, safe_for_spawn: bool = True) -> dict:
+    """Build accelerator-aware DataLoader kwargs without breaking --describe imports."""
+    import torch
+
+    workers = _resolve_num_workers(device=device, safe_for_spawn=safe_for_spawn)
+    dev_str = str(device).lower() if device is not None else ""
+    use_cuda = dev_str.startswith("cuda") if dev_str else torch.cuda.is_available()
+    is_jetson = _is_jetson_host()
+    return {
+        "num_workers": workers,
+        "pin_memory": bool(use_cuda and not is_jetson),
+    }
+
+
+class _ApplyImageTransform:
+    """Top-level picklable HuggingFace with_transform wrapper."""
+
+    def __init__(self, transform):
+        self.transform = transform
+
+    def __call__(self, batch):
+        batch["img"] = [self.transform(img) for img in batch["img"]]
+        return batch
 
 # ---------------------------------------------------------------------------
 # Catalog metadata — the ONLY thing --describe needs (no torch import).
@@ -737,8 +827,9 @@ def load_pneumonia_client_data(partition_id, num_clients, alpha=0.5, seed=42,
     # Hold out a small per-client validation slice.
     n_val = max(1, int(len(my) * val_fraction)) if len(my) > 1 else 0
     val_idx, train_idx = my[:n_val], my[n_val:]
-    train_loader = DataLoader(Subset(base, train_idx), batch_size=batch_size, shuffle=True, num_workers=0)
-    val_loader = DataLoader(Subset(base, val_idx), batch_size=batch_size, shuffle=False, num_workers=0) if val_idx else None
+    dl_kw = _dataloader_kwargs()
+    train_loader = DataLoader(Subset(base, train_idx), batch_size=batch_size, shuffle=True, **dl_kw)
+    val_loader = DataLoader(Subset(base, val_idx), batch_size=batch_size, shuffle=False, **dl_kw) if val_idx else None
     return train_loader, val_loader
 
 
@@ -753,7 +844,7 @@ def load_pneumonia_server_test_data(batch_size=32):
         rng = np.random.default_rng(123)
         keep = rng.permutation(len(base))[:cap].tolist()
         base = Subset(base, keep)
-    return DataLoader(base, batch_size=batch_size, shuffle=False, num_workers=0)
+    return DataLoader(base, batch_size=batch_size, shuffle=False, **_dataloader_kwargs())
 
 
 # ---------------------------------------------------------------------------
@@ -855,14 +946,16 @@ def load_frozen_demo_client_data(partition_id, num_clients, batch_size=16, **kw)
     client shard. Deterministic per partition; the derived recipe is spawnable without any dataset."""
     from torch.utils.data import DataLoader
     ds = _frozen_demo_dataset(seed=1000 + partition_id, n=128)
-    return (DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=0),
-            DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0))
+    dl_kw = _dataloader_kwargs()
+    return (DataLoader(ds, batch_size=batch_size, shuffle=True, **dl_kw),
+            DataLoader(ds, batch_size=batch_size, shuffle=False, **dl_kw))
 
 
 def load_frozen_demo_server_test_data(batch_size=64, **kw):
     """Server-side synthetic test loader for FROZEN_DEMO (held-out seed)."""
     from torch.utils.data import DataLoader
-    return DataLoader(_frozen_demo_dataset(seed=999, n=64), batch_size=batch_size, shuffle=False)
+    return DataLoader(_frozen_demo_dataset(seed=999, n=64), batch_size=batch_size, shuffle=False,
+                      **_dataloader_kwargs())
 
 
 _NONCATALOG_METADATA = [
@@ -980,15 +1073,16 @@ def load_blood_client_data(partition_id, num_clients, alpha=0.5, seed=42,
 
     n_val = max(1, int(len(my) * val_fraction)) if len(my) > 1 else 0
     val_idx, train_idx = my[:n_val], my[n_val:]
-    train_loader = DataLoader(Subset(base, train_idx), batch_size=batch_size, shuffle=True, num_workers=0)
-    val_loader = DataLoader(Subset(base, val_idx), batch_size=batch_size, shuffle=False, num_workers=0) if val_idx else None
+    dl_kw = _dataloader_kwargs()
+    train_loader = DataLoader(Subset(base, train_idx), batch_size=batch_size, shuffle=True, **dl_kw)
+    val_loader = DataLoader(Subset(base, val_idx), batch_size=batch_size, shuffle=False, **dl_kw) if val_idx else None
     return train_loader, val_loader
 
 
 def load_blood_server_test_data(batch_size=128):
     """Return a DataLoader over the held-out BloodMNIST test split (server-only)."""
     from torch.utils.data import DataLoader
-    return DataLoader(_blood_full_dataset("test"), batch_size=batch_size, shuffle=False, num_workers=0)
+    return DataLoader(_blood_full_dataset("test"), batch_size=batch_size, shuffle=False, **_dataloader_kwargs())
 
 
 # ---------------------------------------------------------------------------
@@ -1090,16 +1184,11 @@ def load_cnn_client_data(partition_id, num_clients, batch_size=CNN_BATCH_SIZE, *
     from torch.utils.data import DataLoader
     partition = _cnn_iid_shard(partition_id)
     parts = partition.train_test_split(test_size=0.2, seed=42)
-    tf = _cnn_transform()
-
-    def _apply(batch):
-        batch["img"] = [tf(img) for img in batch["img"]]
-        return batch
-
-    parts = parts.with_transform(_apply)
+    parts = parts.with_transform(_ApplyImageTransform(_cnn_transform()))
+    dl_kw = _dataloader_kwargs()
     return (
-        DataLoader(parts["train"], batch_size=batch_size, shuffle=True, num_workers=0),
-        DataLoader(parts["test"], batch_size=batch_size, num_workers=0),
+        DataLoader(parts["train"], batch_size=batch_size, shuffle=True, **dl_kw),
+        DataLoader(parts["test"], batch_size=batch_size, **dl_kw),
     )
 
 
@@ -1110,7 +1199,7 @@ def load_cnn_server_test_data(batch_size=CNN_SERVER_TEST_BATCH, **kw):
     from torch.utils.data import DataLoader
     test_dataset = tv_datasets.CIFAR10(root="./data", train=False, download=True,
                                        transform=_cnn_transform())
-    return DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+    return DataLoader(test_dataset, batch_size=batch_size, shuffle=False, **_dataloader_kwargs())
 
 
 # ---------------------------------------------------------------------------
@@ -1184,16 +1273,11 @@ def load_cifar_resnet18_client_data(partition_id, num_clients, batch_size=CNN_BA
     from torch.utils.data import DataLoader
     partition = _cnn_iid_shard(partition_id)
     parts = partition.train_test_split(test_size=0.2, seed=42)
-    tf = _resnet18_transform()
-
-    def _apply(batch):
-        batch["img"] = [tf(img) for img in batch["img"]]
-        return batch
-
-    parts = parts.with_transform(_apply)
+    parts = parts.with_transform(_ApplyImageTransform(_resnet18_transform()))
+    dl_kw = _dataloader_kwargs()
     return (
-        DataLoader(parts["train"], batch_size=batch_size, shuffle=True, num_workers=0),
-        DataLoader(parts["test"], batch_size=batch_size, num_workers=0),
+        DataLoader(parts["train"], batch_size=batch_size, shuffle=True, **dl_kw),
+        DataLoader(parts["test"], batch_size=batch_size, **dl_kw),
     )
 
 
@@ -1203,7 +1287,7 @@ def load_cifar_resnet18_server_test_data(batch_size=CNN_SERVER_TEST_BATCH, **kw)
     from torch.utils.data import DataLoader
     ds = tv_datasets.CIFAR10(root="./data", train=False, download=True,
                              transform=_resnet18_transform())
-    return DataLoader(ds, batch_size=batch_size, shuffle=False)
+    return DataLoader(ds, batch_size=batch_size, shuffle=False, **_dataloader_kwargs())
 
 
 # ---------------------------------------------------------------------------
@@ -1304,14 +1388,16 @@ def load_sst2_client_data(partition_id, num_clients, batch_size=8, seed=42, mode
     shard = perm[partition_id::num_clients]  # deterministic, disjoint round-robin shards
     if len(shard) == 0:
         raise ValueError(f"client {partition_id} got an empty SST-2 shard")
-    train = DataLoader(Subset(ds, shard.tolist()), batch_size=batch_size, shuffle=True, num_workers=0)
+    train = DataLoader(Subset(ds, shard.tolist()), batch_size=batch_size, shuffle=True,
+                       **_dataloader_kwargs(safe_for_spawn=False))
     return train, None
 
 
 def load_sst2_server_test_data(batch_size=16, model_name=None, **kw):
     from torch.utils.data import DataLoader
     ds = _sst2_tokenize("validation", model_name=model_name)  # test labels are -1 -> unusable
-    return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
+    return DataLoader(ds, batch_size=batch_size, shuffle=False,
+                      **_dataloader_kwargs(safe_for_spawn=False))
 
 
 def _dolly_tokenize(split, max_length=256, model_name=None):
@@ -1346,14 +1432,16 @@ def load_dolly_client_data(partition_id, num_clients, batch_size=4, seed=42, mod
     shard = perm[partition_id::num_clients]
     if len(shard) == 0:
         raise ValueError(f"client {partition_id} got an empty dolly shard")
-    train = DataLoader(Subset(ds, shard.tolist()), batch_size=batch_size, shuffle=True, num_workers=0)
+    train = DataLoader(Subset(ds, shard.tolist()), batch_size=batch_size, shuffle=True,
+                       **_dataloader_kwargs(safe_for_spawn=False))
     return train, None
 
 
 def load_dolly_server_test_data(batch_size=8, model_name=None, **kw):
     from torch.utils.data import DataLoader
     ds = _dolly_tokenize("test", model_name=model_name)
-    return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
+    return DataLoader(ds, batch_size=batch_size, shuffle=False,
+                      **_dataloader_kwargs(safe_for_spawn=False))
 
 
 # ---------------------------------------------------------------------------
@@ -1423,18 +1511,42 @@ class Recipe:
         if self.key == "BLOOD_CNN":
             return build_blood_cnn().to(device)
         if self.key == "LLM_LORA":
+            import torch
             base_id = _resolve_llm_base(model_name)
             tok = _load_llm_tokenizer(model_name)
+            dev_str = str(device).lower() if device is not None else ""
+            raw_dtype = os.environ.get("FEDLEARN_BASE_DTYPE", "").strip().lower()
+            dtype_map = {
+                "bfloat16": torch.bfloat16,
+                "bf16": torch.bfloat16,
+                "float16": torch.float16,
+                "fp16": torch.float16,
+            }
+            load_kw = {}
+            if raw_dtype in dtype_map and not dev_str.startswith("cpu"):
+                load_kw["torch_dtype"] = dtype_map[raw_dtype]
+
             if task_type == "CAUSAL_LM":
                 from transformers import AutoModelForCausalLM
-                base = AutoModelForCausalLM.from_pretrained(base_id)
+                cls = AutoModelForCausalLM
             else:
                 from transformers import AutoModelForSequenceClassification
-                base = AutoModelForSequenceClassification.from_pretrained(
-                    base_id, num_labels=len(self.classes))
+                cls = AutoModelForSequenceClassification
+                load_kw["num_labels"] = len(self.classes)
+
+            try:
+                base = cls.from_pretrained(base_id, attn_implementation="sdpa", **load_kw)
+            except (TypeError, ValueError):
+                base = cls.from_pretrained(base_id, **load_kw)
+
             base.config.pad_token_id = tok.pad_token_id
             model = apply_lora(base, self.lora, aggregation, task_type)
-            return model.to(device)
+            model = model.to(device)
+            # Keep adapter/head parameters strictly float32 to honor the float32 wire contract.
+            for name, p in model.named_parameters():
+                if (p.requires_grad or "lora_" in name or f"{LLM_LORA_HEAD}." in name) and p.dtype != torch.float32:
+                    p.data = p.data.to(torch.float32)
+            return model
         raise NotImplementedError(f"build_model not implemented in recipes.py for {self.key}")
 
     def input_transform(self, model_name=None):

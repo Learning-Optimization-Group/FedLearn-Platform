@@ -15,7 +15,6 @@ from collections import OrderedDict
 # Add parent directory to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
-from src.fedlearn.server.server import start_server
 import fedlearn as fl
 from src.fedlearn.server.decomfl_strategy import DeComFL
 from config import Config
@@ -187,19 +186,8 @@ def main():
         print(f"\nFinal Results (Round {final_round}):")
         print(f"  Accuracy: {final_accuracy:.2f}%")
 
-
-        # if args.dataset == "cb":
-        #     target = 75.0
-        #     status = "✓ TARGET ACHIEVED" if final_accuracy >= target else f"✗ {target - final_accuracy:.2f}% below target"
-        #     print(f"  Target: {target:.2f}% {status}")
-        # elif args.dataset == "sst2":
-        #     target = 85.0
-        #     status = "✓ TARGET ACHIEVED" if final_accuracy >= target else f"✗ {target - final_accuracy:.2f}% below target"
-        #     print(f"  Target: {target:.2f}% {status}")
-
-        # ========== NEW: CREATE TABLE AND PLOT ==========
+        # ========== CREATE TABLE AND PLOT ==========
         import matplotlib.pyplot as plt
-        # import pandas as pd
         from datetime import datetime
 
         # Extract data from history
@@ -276,9 +264,6 @@ def main():
         plot_filename = f"plot_ECG_{timestamp}.png"
         plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
         print(f"✓ Plot saved to: {plot_filename}")
-
-        # Show plot (comment out if running on server without display)
-        # plt.show()
 
         print("\n" + "=" * 60)
         print("Summary Statistics:")

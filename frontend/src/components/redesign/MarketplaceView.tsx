@@ -12,24 +12,12 @@
 
 import { useEffect, useState } from 'react';
 import { Store, Fingerprint, AlertCircle, Scale } from 'lucide-react';
+import { formatDateTime as formatDate, shortSha } from '../../lib/format';
 import * as registry from '../../services/artifactService';
 import type { ArtifactDto } from '../../services/artifactService';
 import { Card, Skeleton, SectionLabel } from '../ui';
 import { PageHeader } from './PageHeader';
 import { RegistryEvalCard } from './RegistryEvalCard';
-
-/** Short, human-scannable form of a 64-hex content address. */
-function shortSha(sha: string): string {
-    return sha.length > 12 ? sha.slice(0, 12) : sha;
-}
-
-/** Format an ISO instant for display; falls back to the raw string if unparseable. */
-function formatDate(iso: string | null): string {
-    if (!iso) return '—';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso;
-    return d.toLocaleString();
-}
 
 /** A small neutral badge — reused for the kind chip. */
 function Chip({ children }: { children: React.ReactNode }) {

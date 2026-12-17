@@ -1,4 +1,6 @@
-import os, sys, subprocess
+import os
+import sys
+import subprocess
 import numpy as np
 
 HERE = os.path.dirname(__file__)

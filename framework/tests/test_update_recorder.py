@@ -132,3 +132,171 @@ def test_by_default_the_run_coordinator_records_nothing(monkeypatch):
     strategy.min_fit_clients = 1
     strategy.clients_per_round = 1
     assert build_coordinator(strategy, ServerConfig()).update_recorder is None
+
+
+def test_commitment_only_recorder_blocks_raw_updates_and_checkpoints(tmp_path):
+    import torch
+    from fedlearn.server.update_recorder import ClientUpdateRecorder
+
+    rec = ClientUpdateRecorder(tmp_path / "rec.jsonl", commitment_only=True)
+    params = {"w": torch.ones(4)}
+    with pytest.raises(ValueError, match="commitment"):
+        rec.record_decomfl(1, "c1", [[0.1]], 10)
+    with pytest.raises(ValueError, match="commitment"):
+        rec.record_model(1, "c1", params, 10)
+    with pytest.raises(ValueError, match="commitment"):
+        rec.record_round_delta(1, params)
+    with pytest.raises(ValueError, match="commitment"):
+        rec.record_checkpoint(0, params)
+
+
+def test_record_model_persists_explicit_sensitivity_and_preserves_none(tmp_path):
+    import json
+    import torch
+    from fedlearn.server.update_recorder import ClientUpdateRecorder
+
+    rec_path = tmp_path / "rec.jsonl"
+    rec = ClientUpdateRecorder(rec_path)
+    d1 = rec.record_model(1, "c1", {"w": torch.ones(4)}, 10, sensitivity=1.25)
+    d2 = rec.record_model(1, "c2", {"w": torch.ones(4) * 2.0}, 10)
+    rec.record_decomfl(1, "c3", [[0.5]], 10)
+
+    assert d1.sensitivity == pytest.approx(1.25)
+    assert d2.sensitivity is None
+
+    lines = [
+        json.loads(line)
+        for line in rec_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    decomfl_record = [entry for entry in lines if "gradient_scalars" in entry][0]
+    assert set(decomfl_record.keys()) == {
+        "round",
+        "client_id",
+        "num_examples",
+        "gradient_scalars",
+    }
+
+    reloaded = ClientUpdateRecorder(rec_path)
+    reloaded.rebuild_index_from_disk()
+    reloaded_digests = {d.client_id: d for d in reloaded.get_round_digests(1)}
+    assert reloaded_digests["c1"].sensitivity == pytest.approx(1.25)
+    assert reloaded_digests["c2"].sensitivity is None
+
+
+def test_duplicate_round_numbers_rejected_and_round0_checkpoint_allowed_once(tmp_path):
+    import torch
+    from fedlearn.server.update_recorder import ClientUpdateRecorder
+
+    rec_path = tmp_path / "rec.jsonl"
+    rec = ClientUpdateRecorder(rec_path)
+    params = {"w": torch.ones(2)}
+
+    rec.record_checkpoint(0, params)
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        rec.record_checkpoint(0, params)
+
+    rec.record_checkpoint(1, params)
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        rec.record_checkpoint(1, params)
+
+    rec.record_round_delta(1, params)
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        rec.record_round_delta(1, params)
+
+    raw = rec.index_path.read_text(encoding="utf-8").splitlines()
+    import json
+
+    delta_row = next(
+        row for row in raw if json.loads(row).get("kind") == "round_delta"
+    )
+    rec.index_path.write_text("\n".join(raw + [delta_row]) + "\n", encoding="utf-8")
+    reloaded = ClientUpdateRecorder(rec_path)
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        reloaded.rebuild_index_from_disk()
+
+
+def test_round_transcript_chain_gdpr_redaction_and_tamper_detection(tmp_path, monkeypatch):
+    import dataclasses
+    import json
+    import torch
+    from fedlearn.server.update_recorder import (
+        GENESIS_TRANSCRIPT_SHA256,
+        TRANSCRIPT_ENV_VAR,
+        ClientUpdateRecorder,
+        RoundTranscriptEntry,
+        hash_state_dict,
+        transcript_recorder_from_env,
+    )
+
+    h1 = hash_state_dict({"b": torch.tensor([1.0, 2.0]), "a": torch.tensor([3.0])})
+    h2 = hash_state_dict({"a": torch.tensor([3.0]), "b": torch.tensor([1.0, 2.0])})
+    assert h1 == h2
+
+    rec_path = tmp_path / "transcript.jsonl"
+    rec = ClientUpdateRecorder(rec_path, commitment_only=True)
+    assert rec.latest_transcript_sha256() == GENESIS_TRANSCRIPT_SHA256
+
+    e1 = rec.record_round_transcript(
+        round_number=1,
+        global_before_sha256=h1,
+        global_after_sha256=hash_state_dict({"a": torch.tensor([4.0])}),
+        delta_sha256=None,
+        participant_count=3,
+        commitment_only=True,
+        privacy_protected=True,
+    )
+    assert isinstance(e1, RoundTranscriptEntry)
+    assert e1.prev_transcript_sha256 == GENESIS_TRANSCRIPT_SHA256
+    assert e1.participant_count is None
+    assert "client_ids" not in {f.name for f in dataclasses.fields(RoundTranscriptEntry)}
+
+    e2 = rec.record_round_transcript(
+        round_number=2,
+        global_before_sha256=e1.global_after_sha256,
+        global_after_sha256=hash_state_dict({"a": torch.tensor([5.0])}),
+        delta_sha256=hash_state_dict({"a": torch.tensor([1.0])}),
+        participant_count=2,
+        commitment_only=False,
+        privacy_protected=False,
+    )
+    assert e2.prev_transcript_sha256 == e1.transcript_sha256
+    assert e2.participant_count == 2
+    assert rec.latest_transcript_sha256() == e2.transcript_sha256
+    assert rec.get_round_transcript(1) == e1
+    assert [entry.round_number for entry in rec.list_transcripts()] == [1, 2]
+    assert rec.verify_transcript_chain() is True
+
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        rec.record_round_transcript(
+            round_number=2,
+            global_before_sha256=e1.global_after_sha256,
+            global_after_sha256=e2.global_after_sha256,
+        )
+
+    reloaded = ClientUpdateRecorder(rec_path, commitment_only=True)
+    reloaded.rebuild_index_from_disk()
+    assert reloaded.verify_transcript_chain() is True
+    assert reloaded.get_round_transcript(2) == e2
+
+    monkeypatch.delenv(TRANSCRIPT_ENV_VAR, raising=False)
+    assert transcript_recorder_from_env() is None
+    env_path = tmp_path / "env_transcript.jsonl"
+    monkeypatch.setenv(TRANSCRIPT_ENV_VAR, str(env_path))
+    env_rec = transcript_recorder_from_env()
+    assert env_rec is not None
+    assert env_rec.commitment_only is True
+
+    lines = [
+        json.loads(line)
+        for line in rec.index_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    lines[-1]["transcript_sha256"] = "f" * 64
+    rec.index_path.write_text(
+        "\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8"
+    )
+    tampered = ClientUpdateRecorder(rec_path, commitment_only=True)
+    with pytest.raises(ValueError, match="(?i)transcript"):
+        tampered.rebuild_index_from_disk()
+

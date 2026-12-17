@@ -22,8 +22,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include "fedlearn/Sha256.h"
 #include "fedlearn/TransportLifecycle.h"
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <ReactCommon/TurboModule.h>             // react::TurboModule, CallInvoker  (RN)
@@ -109,12 +111,17 @@ class FedLearnCoreModule : public react::NativeFedLearnCoreCxxSpec<FedLearnCoreM
                                       jsi::String targetsI64Path);
   jsi::Value stageBundleFile(jsi::Runtime& rt, jsi::String filename, jsi::String base64Data,
                              jsi::String expectedSha256);
+  jsi::Value stageBundleFileChunk(jsi::Runtime& rt, jsi::String filename, jsi::String chunkBase64,
+                                  double chunkIndex, double totalChunks, jsi::String expectedSha256);
   jsi::Value loadModel(jsi::Runtime& rt, jsi::String modelPath, jsi::String expectedSha256);
   jsi::Value runDeComFLRound(jsi::Runtime& rt, jsi::String runId, jsi::Object config);
   jsi::Value runFedAvgRound(jsi::Runtime& rt, jsi::String runId, jsi::Object config);
   jsi::Value qualifyTrainable(jsi::Runtime& rt, jsi::Object probe);
   jsi::Value infer(jsi::Runtime& rt, jsi::String inputJson);
+  // ---- telemetry & thermal/security controls ----
   jsi::Value getDeviceMetrics(jsi::Runtime& rt);
+  jsi::Value setThermalState(jsi::Runtime& rt, jsi::String thermalState);
+  jsi::Value setExpectedCaFingerprint(jsi::Runtime& rt, jsi::String caFingerprint);
 
  private:
   // ---- pure logic (no JSI; the portable, correct core) ----
@@ -129,11 +136,16 @@ class FedLearnCoreModule : public react::NativeFedLearnCoreCxxSpec<FedLearnCoreM
   RoundResult doRunFedAvgRound(const std::string& runId, const RoundConfig& cfg);
   InferResult doInfer(const std::string& inputJson);
   DeviceMetrics doGetDeviceMetrics();
+  uint32_t doSetThermalState(const std::string& thermalState);
+  void doSetExpectedCaFingerprint(const std::string& caFingerprint);
   // Base64-decode `base64Data`, verify the decoded bytes' sha256 against `expectedSha256` (throws on
   // mismatch or an empty expectation — untrusted-input rule, MO-7), then write the file to
   // dataDir/bundle/<basename(filename)>; returns the path. Nothing is written unless the hash matches.
   std::string doStageBundleFile(const std::string& filename, const std::string& base64Data,
                                 const std::string& expectedSha256);
+  // Bounded-chunk staging into dataDir/bundle/.<name>.part with incremental SHA-256 verification.
+  std::string doStageBundleFileChunk(const std::string& filename, const std::string& chunkBase64,
+                                     int chunkIndex, int totalChunks, const std::string& expectedSha256);
 
   // helpers
   // The whole of trainingBatch_, in chunks of at most `chunk` examples (0 = one call): the programs take at most a
@@ -172,12 +184,25 @@ class FedLearnCoreModule : public react::NativeFedLearnCoreCxxSpec<FedLearnCoreM
   fedlearn::DataBatch trainingBatch_;   // a view into trainingOwner_ (valid while the owner lives)
   bool dataLoaded_ = false;
   std::string clientId_;
+  std::string expectedCaFingerprint_;
+  std::string currentThermalState_ = "NOMINAL";
   std::function<DeviceMetrics()> metricsProvider_;
 
   // In-flight JSI worker threads (see runOnWorker); joined in the destructor/doStop before teardown.
   struct Worker { std::thread thread; std::shared_ptr<std::atomic<bool>> done; };
   std::mutex workersMutex_;
   std::vector<Worker> workers_;
+
+  // Bounded-chunk file staging state keyed by sanitized bundle filename.
+  struct StagingSession {
+    std::string partPath;
+    std::string expectedSha256;
+    int nextChunk = 0;
+    int totalChunks = 0;
+    fedlearn::Sha256Hasher hasher;
+  };
+  std::mutex stagingMutex_;
+  std::unordered_map<std::string, StagingSession> activeStaging_;
 };
 
 }  // namespace fedlearn::bridge

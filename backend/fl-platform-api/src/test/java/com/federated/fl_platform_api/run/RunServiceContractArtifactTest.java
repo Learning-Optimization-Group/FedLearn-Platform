@@ -98,7 +98,7 @@ class RunServiceContractArtifactTest {
 
         RunService.ContractArtifact a = runService.getContractArtifact(runId, sha);
 
-        assertEquals(modelsDir.resolve(runId.toString()).resolve("loss.pte"), a.file());
+        assertEquals(modelsDir.toRealPath().resolve(runId.toString()).resolve("loss.pte"), a.file());
         assertEquals(sha, a.sha256());
         assertEquals(loss.length, a.byteSize());
     }

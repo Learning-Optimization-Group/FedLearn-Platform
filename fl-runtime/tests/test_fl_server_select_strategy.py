@@ -413,7 +413,10 @@ def test_select_strategy_adfedadam_reads_fedopt_server_learning_rate():
 def test_select_strategy_adfedadam_rejects_dp_enabled():
     args = _args("ADFedAdam")
     args.dp_enabled = True
-    with pytest.raises(ValueError, match="central differential privacy is implemented only by the FedLoRA and FedAvg strategies"):
+    with pytest.raises(
+        ValueError,
+        match=r"central differential privacy is implemented only by FedLoRA, FedSVD, FedAvg, and Robust",
+    ):
         fl_server.select_strategy(
             args,
             OrderedDict(weight=torch.zeros(4)),

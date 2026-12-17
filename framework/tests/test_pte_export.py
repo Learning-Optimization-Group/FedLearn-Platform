@@ -115,3 +115,40 @@ def test_a_batch_bound_below_one_is_refused():
     from pte_export import _batch_dim
     with pytest.raises(ValueError):
         _batch_dim(0)
+
+
+def test_supported_delegates_and_invalid_delegate_raises_value_error(monkeypatch):
+    import types
+    import pte_export
+
+    assert pte_export.SUPPORTED_DELEGATES == ("portable", "xnnpack", "coreml", "mps", "vulkan")
+    if "executorch.exir" not in sys.modules:
+        try:
+            import executorch.exir  # noqa: F401
+        except ImportError:
+            ex_mod = types.ModuleType("executorch")
+            exir_mod = types.ModuleType("executorch.exir")
+            exir_mod.to_edge = lambda ep: ep
+            exir_mod.to_edge_transform_and_lower = lambda ep, partitioner=None: ep
+            monkeypatch.setitem(sys.modules, "executorch", ex_mod)
+            monkeypatch.setitem(sys.modules, "executorch.exir", exir_mod)
+
+    with pytest.raises(ValueError, match="unsupported ExecuTorch delegate"):
+        pte_export._to_executorch_with_delegate(None, delegate="invalid-delegate")
+
+
+def test_functional_exporters_default_to_portable_and_trainable_exporters_omit_delegate():
+    import inspect
+    import pte_export
+
+    for fn in (pte_export.export_functional_pte, pte_export.export_functional_infer_pte):
+        sig = inspect.signature(fn)
+        assert "delegate" in sig.parameters
+        assert sig.parameters["delegate"].default == "portable"
+
+    for fn in (
+        pte_export.export_trainable_pte,
+        pte_export.export_bn_trainable_pte,
+        pte_export.export_masked_trainable_pte,
+    ):
+        assert "delegate" not in inspect.signature(fn).parameters

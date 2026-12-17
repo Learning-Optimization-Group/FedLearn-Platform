@@ -5,6 +5,15 @@ import NativeFedLearnCore, { isNativeCoreAvailable } from '../../bridge/specs/Na
 // Re-exported so screens can gate the training entry point without importing the raw spec.
 export { isNativeCoreAvailable };
 
+/**
+ * True only when the native C++ FL core implements LightSecAgg key agreement, share sealing,
+ * and scalar/weight masking on the gRPC upload path. Today no native SecAgg masking exists in
+ * FedLearnCoreModule / FederatedLoop / FedLearnClient, so this fails closed and returns false.
+ */
+export function isNativeSecAggMaskingSupported(): boolean {
+  return false;
+}
+
 export type {
   Strategy,
   GradEstimateMethod,

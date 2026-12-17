@@ -75,57 +75,10 @@ body {
   overflow: hidden;
 }
 
-/* ========== Header ========== */
-
-.app-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-4) var(--space-8);
-  background: var(--surface-1);
-  border-bottom: 1px solid var(--hairline);
-  z-index: 10;
-  position: relative;
-  /* macOS traffic lights — drag chrome stays non-selectable. */
-  -webkit-app-region: drag;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-.header-left {
-  display: flex;
-  align-items: center;
-  gap: var(--space-6);
-  -webkit-app-region: no-drag;
-}
-
-.header-right {
-  -webkit-app-region: no-drag;
-}
-
-.header-actions {
-  display: flex;
-  gap: var(--space-3);
-}
-
-.app-logo {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
 .logo-icon {
   display: inline-flex;
   align-items: center;
   color: var(--accent);
-}
-
-.app-title {
-  font-size: var(--text-body-lg-size);
-  line-height: var(--text-body-lg-line);
-  letter-spacing: var(--text-body-lg-tracking);
-  font-weight: 600;
-  color: var(--fg);
 }
 
 /* ========== Status Indicator ========== */
@@ -334,38 +287,7 @@ body {
   cursor: not-allowed;
 }
 
-/* ========== Docker Warning Banner ========== */
-
-.docker-warning {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-8);
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--hairline);
-  color: var(--warning);
-  font-size: var(--text-label-size);
-  line-height: var(--text-label-line);
-  font-weight: 500;
-  z-index: 10;
-  position: relative;
-}
-
-.docker-warning-hint {
-  margin-left: auto;
-  font-size: var(--text-caption-size);
-  color: var(--fg-muted);
-}
-
 /* ========== Main Content ========== */
-
-.app-main {
-  flex: 1;
-  padding: var(--space-6);
-  overflow: hidden;
-  position: relative;
-  z-index: 1;
-}
 
 .main-grid {
   display: grid;
@@ -432,19 +354,6 @@ body {
 }
 
 /* ========== Hardware Selector ========== */
-
-.hardware-selector {
-  padding: var(--space-6);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-6);
-}
-
-.detection-label {
-  font-size: var(--text-caption-size);
-  line-height: var(--text-caption-line);
-  color: var(--fg-muted);
-}
 
 .profile-cards {
   display: flex;
@@ -595,10 +504,6 @@ body {
   font-size: var(--text-caption-size);
   line-height: var(--text-caption-line);
   color: var(--fg-muted);
-}
-
-.form-help-warning {
-  color: var(--warning);
 }
 
 /* Live numeric readout beside a slider label. */
@@ -985,27 +890,9 @@ body {
 
 /* ========== Footer ========== */
 
-.app-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-2) var(--space-8);
-  background: var(--surface-1);
-  border-top: 1px solid var(--hairline);
-  z-index: 10;
-  position: relative;
-}
-
 .footer-text {
   font-size: var(--text-caption-size);
   line-height: var(--text-caption-line);
-  color: var(--fg-subtle);
-}
-
-.footer-version {
-  font-family: var(--font-mono);
-  font-feature-settings: 'tnum' 1;
-  font-size: var(--text-caption-size);
   color: var(--fg-subtle);
 }
 
@@ -1099,47 +986,6 @@ body {
     grid-template-columns: 1fr;
     grid-template-rows: auto 1fr;
   }
-}
-
-/* ===================== View tabs (Train / Use a model) ===================== */
-
-.view-tabs {
-  display: inline-flex;
-  gap: var(--space-1);
-  margin-left: var(--space-4);
-  padding: var(--space-0_5);
-  background: var(--surface-2);
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-pill);
-}
-
-.view-tab {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--fg-muted);
-  font-family: var(--font-sans);
-  font-size: var(--text-label-size);
-  line-height: var(--text-label-line);
-  font-weight: 600;
-  padding: var(--space-2) var(--space-4);
-  border-radius: var(--radius-pill);
-  cursor: pointer;
-  transition: background-color var(--duration-fast) var(--ease-out),
-    color var(--duration-fast) var(--ease-out);
-}
-
-.view-tab:hover {
-  color: var(--fg);
-}
-
-.view-tab-active {
-  background: var(--accent);
-  color: var(--accent-fg);
-}
-
-.view-tab-active:hover {
-  color: var(--accent-fg);
 }
 
 /* ===================== Model Playground ===================== */

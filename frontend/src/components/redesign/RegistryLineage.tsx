@@ -6,16 +6,12 @@
 
 import { Loader2 } from 'lucide-react';
 import type { LineageNode } from '../../services/artifactService';
+import { shortSha } from '../../lib/format';
 import { SectionLabel } from '../ui';
 
 interface RegistryLineageProps {
     nodes: LineageNode[];
     loading: boolean;
-}
-
-/** Short, human-scannable form of a 64-hex content address. */
-function shortSha(sha: string): string {
-    return sha.length > 12 ? sha.slice(0, 12) : sha;
 }
 
 export function RegistryLineage({ nodes, loading }: RegistryLineageProps) {

@@ -8,13 +8,10 @@ import com.federated.fl_platform_api.security.InternalApiKeyFilter;
 import com.federated.fl_platform_api.security.JwtAuthenticationFilter;
 import com.federated.fl_platform_api.security.OrgScopeFilter;
 import com.federated.fl_platform_api.service.CustomUserDetailsService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.core.env.Environment;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
@@ -40,8 +37,6 @@ import java.util.List;
 @EnableMethodSecurity  // Enables @PreAuthorize / @PostAuthorize on controllers + services
 public class SecurityConfig {
 
-    private static final Logger log = LoggerFactory.getLogger(SecurityConfig.class);
-
     @Autowired
     private CustomUserDetailsService customUserDetailsService;
 
@@ -53,9 +48,6 @@ public class SecurityConfig {
 
     @Autowired
     private OrgScopeFilter orgScopeFilter;
-
-    @Autowired
-    private Environment environment;
 
     @Value("${app.cors.allowed-origins}")
     private String allowedOriginsCsv;
@@ -93,10 +85,7 @@ public class SecurityConfig {
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();
-        List<String> origins = Arrays.stream(allowedOriginsCsv.split(","))
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .toList();
+        List<String> origins = CorsOriginNormalizer.parseAndNormalize(allowedOriginsCsv);
         if (origins.isEmpty()) {
             throw new IllegalStateException("CORS_ALLOWED_ORIGINS must be set to an explicit, non-empty allowlist");
         }
@@ -113,7 +102,9 @@ public class SecurityConfig {
                 "Accept",
                 "X-Requested-With",
                 JwtAuthenticationFilter.NATIVE_CLIENT_HEADER));
+        configuration.setExposedHeaders(List.of("Retry-After"));
         configuration.setAllowCredentials(true);
+        configuration.setMaxAge(3600L);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", configuration);
         return source;
@@ -127,7 +118,9 @@ public class SecurityConfig {
                 "/api/auth/**",
                 "/ws-logs/**",
                 "/error",
-                "/actuator/health"
+                "/actuator/health",
+                "/actuator/health/liveness",
+                "/actuator/health/readiness"
         ));
 
         http
@@ -135,7 +128,9 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf.disable())
                 .exceptionHandling(errors -> errors.defaultAuthenticationEntryPointFor(
                         new org.springframework.security.web.authentication.HttpStatusEntryPoint(org.springframework.http.HttpStatus.UNAUTHORIZED),
-                        new org.springframework.security.web.util.matcher.AntPathRequestMatcher("/api/simulations/**")))
+                        new org.springframework.security.web.util.matcher.OrRequestMatcher(
+                                new org.springframework.security.web.util.matcher.AntPathRequestMatcher("/api/simulations/**"),
+                                new org.springframework.security.web.util.matcher.AntPathRequestMatcher("/api/strategies"))))
                 .headers(headers -> headers.frameOptions(frame -> frame.sameOrigin()))
                 .authorizeHttpRequests(authz -> authz
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()

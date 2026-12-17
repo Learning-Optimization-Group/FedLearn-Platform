@@ -86,7 +86,7 @@ export function DatasetsView() {
                 </Card>
               ))}
             </div>
-          ) : summaries.length === 0 ? (
+          ) : !error && summaries.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center gap-4 pt-16 md:pt-24">
               <div className="grid h-12 w-12 place-items-center rounded-pill bg-surface-2 text-fg-muted">
                 <Database className="h-6 w-6" strokeWidth={1.5} />

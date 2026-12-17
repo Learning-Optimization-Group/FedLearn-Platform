@@ -13,7 +13,9 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.util.Collection;
 import java.util.List;
+import java.util.UUID;
 
 public interface UserRepository extends JpaRepository<User, Long> {
 
@@ -57,7 +59,24 @@ public interface UserRepository extends JpaRepository<User, Long> {
      */
     boolean existsByPlatformRole(com.federated.fl_platform_api.model.PlatformRole platformRole);
 
-    List<User> findByUsernameStartingWithIgnoreCaseOrderByUsernameAsc(String prefix, Pageable pageable);
+    @Query("""
+        SELECT u FROM User u
+        WHERE LOWER(u.username) LIKE :prefixPattern ESCAPE '\\'
+        ORDER BY u.username ASC
+        """)
+    List<User> searchByUsernamePrefix(@Param("prefixPattern") String prefixPattern, Pageable pageable);
+
+    @Query("""
+        SELECT DISTINCT u FROM User u
+        JOIN OrganizationMembership om ON om.userId = u.id
+        WHERE om.orgId IN :orgIds
+          AND LOWER(u.username) LIKE :prefixPattern ESCAPE '\\'
+        ORDER BY u.username ASC
+        """)
+    List<User> searchByUsernamePrefixInOrgs(
+            @Param("prefixPattern") String prefixPattern,
+            @Param("orgIds") Collection<UUID> orgIds,
+            Pageable pageable);
 
     /**
      * Admin directory search: case-insensitive substring match on username OR
@@ -71,8 +90,8 @@ public interface UserRepository extends JpaRepository<User, Long> {
      */
     @Query("""
         SELECT u FROM User u
-        WHERE (LOWER(u.username) LIKE :pattern
-               OR LOWER(u.email) LIKE :pattern)
+        WHERE (LOWER(u.username) LIKE :pattern ESCAPE '\\'
+               OR LOWER(u.email) LIKE :pattern ESCAPE '\\')
           AND (:role   IS NULL OR u.platformRole = :role)
           AND (:status IS NULL OR u.status       = :status)
         """)

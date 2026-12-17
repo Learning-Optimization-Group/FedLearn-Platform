@@ -2,12 +2,47 @@
 # data.py - ECG Data Loading for Federated Learning
 # =============================================================================
 
+import os
+from pathlib import Path
+import sys
+
 import numpy as np
 import torch
-from torch.utils.data import Dataset, DataLoader, Subset
+from torch.utils.data import Dataset, DataLoader
 from sklearn.model_selection import train_test_split
-import pickle
-from pathlib import Path
+
+
+def _is_jetson_unified_memory() -> bool:
+    try:
+        from fedlearn.hardware.device_profiler import is_jetson_host
+        return is_jetson_host()
+    except ModuleNotFoundError:
+        cur = os.path.dirname(os.path.abspath(__file__))
+        for _ in range(6):
+            candidate = os.path.join(cur, "framework", "src")
+            if os.path.isdir(os.path.join(candidate, "fedlearn")):
+                if candidate not in sys.path:
+                    sys.path.insert(0, candidate)
+                from fedlearn.hardware.device_profiler import is_jetson_host
+                return is_jetson_host()
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    if os.path.exists("/etc/nv_tegra_release"):
+        return True
+    try:
+        with open("/proc/device-tree/model", "r", encoding="utf-8", errors="ignore") as f:
+            model = f.read().lower()
+        return any(tok in model for tok in ("tegra", "orin", "jetson"))
+    except OSError:
+        return False
+
+
+def _should_pin_memory() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    return not _is_jetson_unified_memory()
 
 
 class ECGDataset(Dataset):
@@ -98,22 +133,24 @@ def get_or_create_split(
     cache_dir = Path("./data_splits")
     cache_dir.mkdir(exist_ok=True)
 
-    # Create unique filename based on configuration
-    split_file = cache_dir / f"ecg_clients{num_clients}_alpha{alpha}_frac{data_fraction}_seed{seed}.pkl"
+    # Create unique filename based on configuration (pickle-free .npz cache)
+    split_file = cache_dir / f"ecg_clients{num_clients}_alpha{alpha}_frac{data_fraction}_seed{seed}.npz"
 
     # Convert y to integer if needed
     y = y.astype(int)
 
     if split_file.exists():
-        # Load existing split
+        # Load existing split without pickle deserialization
         print(f"Loading existing data split from {split_file}")
-        with open(split_file, 'rb') as f:
-            split_data = pickle.load(f)
+        with np.load(split_file, allow_pickle=False) as split_data:
             X_train = split_data['X_train']
             X_test = split_data['X_test']
             y_train = split_data['y_train']
             y_test = split_data['y_test']
-            client_indices_list = split_data['client_indices']
+            flat = split_data['client_indices_flat']
+            lengths = split_data['client_indices_lengths']
+            offsets = np.cumsum(lengths)[:-1]
+            client_indices_list = [arr.tolist() for arr in np.split(flat, offsets)] if len(lengths) else []
     else:
         # Create new split
         print(f"Creating new data split and saving to {split_file}")
@@ -134,16 +171,29 @@ def get_or_create_split(
         # 3. Split training data across clients using Dirichlet
         client_indices_list = dirichlet_split(y_train, num_clients, alpha, seed)
 
-        # 4. Save the split
-        split_data = {
-            'X_train': X_train,
-            'X_test': X_test,
-            'y_train': y_train,
-            'y_test': y_test,
-            'client_indices': client_indices_list
-        }
-        with open(split_file, 'wb') as f:
-            pickle.dump(split_data, f)
+        # 4. Save the split atomically as pure numeric arrays (allow_pickle=False compatible)
+        lengths = np.asarray([len(idx) for idx in client_indices_list], dtype=np.int64)
+        flat = (
+            np.concatenate([np.asarray(idx, dtype=np.int64) for idx in client_indices_list])
+            if lengths.sum() > 0
+            else np.empty(0, dtype=np.int64)
+        )
+        tmp_file = cache_dir / f".{split_file.name}.{os.getpid()}.tmp"
+        try:
+            with open(tmp_file, 'wb') as f:
+                np.savez(
+                    f,
+                    X_train=X_train,
+                    X_test=X_test,
+                    y_train=y_train,
+                    y_test=y_test,
+                    client_indices_flat=flat,
+                    client_indices_lengths=lengths,
+                )
+            os.replace(tmp_file, split_file)
+        finally:
+            if tmp_file.exists():
+                tmp_file.unlink(missing_ok=True)
 
         # Print distribution
         print(f"\nData distribution across {num_clients} clients:")
@@ -215,13 +265,14 @@ def get_ecg_loaders(
     train_dataset = ECGDataset(X_client, y_client)
     test_dataset = ECGDataset(X_test, y_test)
 
-    # Create DataLoaders
+    # Create DataLoaders (never enable pin_memory on Jetson unified LPDDR5)
+    pin_mem = _should_pin_memory()
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size_train,
         shuffle=True,
         num_workers=num_workers,
-        pin_memory=torch.cuda.is_available()
+        pin_memory=pin_mem
     )
 
     test_loader = DataLoader(
@@ -229,7 +280,7 @@ def get_ecg_loaders(
         batch_size=batch_size_test,
         shuffle=False,
         num_workers=num_workers,
-        pin_memory=torch.cuda.is_available()
+        pin_memory=pin_mem
     )
 
     # Collect data info
@@ -311,7 +362,7 @@ def get_test_loader(
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
-        pin_memory=torch.cuda.is_available()
+        pin_memory=_should_pin_memory()
     )
 
     data_info = {

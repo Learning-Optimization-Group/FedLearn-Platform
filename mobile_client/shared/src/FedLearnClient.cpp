@@ -61,6 +61,9 @@ std::shared_ptr<grpc::Channel> FedLearnClient::makeChannel() const {
   if (cfg_.useTls) {
     const TlsMaterial tls =
         resolveTlsMaterial(cfg_.caCertPem, cfg_.caCertPath, cfg_.clientCertPath, cfg_.clientKeyPath, readFile);
+    if (!cfg_.caFingerprint.empty()) {
+      verifyCaFingerprint(tls.rootCertsPem, cfg_.caFingerprint);
+    }
     grpc::SslCredentialsOptions ssl;
     ssl.pem_root_certs = tls.rootCertsPem;
     ssl.pem_private_key = tls.clientKeyPem;

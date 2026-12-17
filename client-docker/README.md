@@ -36,7 +36,6 @@ client-docker/
 ├── entrypoint.sh              # Env-driven launcher (PROJECT_ID / SERVER_ADDRESS / PARTITION_ID)
 ├── run-client.sh              # Smart launcher: detects platform, picks Docker vs native
 ├── requirements.txt           # Client-side deps (framework/ installs its own via pip)
-├── test_docker_build.sh       # Build + import + device-backend validation suite
 ├── packaging/                 # PyInstaller bundling for the desktop installer (Mac / Win / Linux)
 └── DEPLOYMENT_GUIDE.md        # Canonical Jetson + native deployment procedure
 ```
@@ -56,14 +55,14 @@ The `Dockerfile` defaults to a standard x86 PyTorch/CUDA image and takes the tar
 
 | Target | `BASE_IMAGE` |
 |---|---|
-| **Default** (x86, CUDA 11.7) | `pytorch/pytorch:2.0.1-cuda11.7-cudnn8-runtime` |
-| **Jetson** (ARM64, L4T) | `nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3` |
+| **Default** (x86_64, CUDA 11.7) | `pytorch/pytorch:2.0.1-cuda11.7-cudnn8-runtime` |
+| **Jetson JetPack 6** (ARM64, L4T R36.x) | `nvcr.io/nvidia/l4t-jetpack:r36.4.0` (or `dustynv/l4t-pytorch:r36.4.0`) |
+| **Jetson JetPack 5 legacy** (ARM64, L4T R35) | `nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3` |
 | **Newer x86 hosts** (CUDA 12.4) | `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime` |
 | **CPU-only** | any standard CPU PyTorch image |
 
-> The pinned Jetson tag is **JetPack 5-era (L4T r35)**. A JetPack 6 device (L4T r36.x) runs a much
-> newer stack — pick a matching `l4t-pytorch`/`l4t-jetpack` tag for it rather than assuming r35
-> works, and re-verify GPU access on the L4T the device actually runs.
+> On JetPack 6 (L4T R36.x), use a matching R36 `l4t-jetpack` / `l4t-pytorch` image rather than the
+> JetPack 5-era R35 tag.
 
 `framework/` is `pip install`-ed inside the image, so the client stays a thin wrapper around the
 canonical implementation. Don't duplicate framework logic into `fl-runtime/`.
@@ -80,9 +79,9 @@ cd /path/to/FedLearn-Platform
 docker build -f client-docker/Dockerfile \
   -t fedlearn-client:latest -t fedlearn-client:0.1.0 .
 
-# Jetson AGX Orin (or any ARM64 L4T host)
+# Jetson AGX Orin (JetPack 6 / L4T R36.x, ARM64)
 docker build -f client-docker/Dockerfile \
-  --build-arg BASE_IMAGE=nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3 \
+  --build-arg BASE_IMAGE=nvcr.io/nvidia/l4t-jetpack:r36.4.0 \
   -t fedlearn-client:jetson .
 ```
 
@@ -144,32 +143,22 @@ explicitly. Enforcement is off by default (`app.fl.require-client-auth` defaults
 every profile today), so you can omit it against a server with auth off — but pass it whenever you
 don't control the server's setting.
 
-> `run-client.sh` does **not** forward `FEDLEARN_CONNECTION_TOKEN` into the container. Against a
-> server with client auth on, use a direct `docker run` (or add `-e FEDLEARN_CONNECTION_TOKEN` to
-> the script's invocation).
+`run-client.sh` forwards `FEDLEARN_CONNECTION_TOKEN`, `FEDLEARN_GRPC_USE_TLS`, and
+`FEDLEARN_GRPC_ROOT_CERT` into the container (bind-mounting `FEDLEARN_GRPC_ROOT_CERT` read-only at
+`/run/fedlearn/grpc-root.pem` when it points to a host file).
 
 ### GPU access on Jetson
 
-**On JetPack 6+, try `--runtime nvidia` first.** The long-standing advice here and in
-`DEPLOYMENT_GUIDE.md` was the opposite — that the flag hangs indefinitely on Tegra and you must use
-`/dev/nvhost-*` device mounts instead. Measured on an AGX Orin running **JetPack 6.2 / L4T R36.5**
-with `nvidia-container-toolkit` 1.19.0, the reverse holds: `docker run --runtime nvidia` works and
-reports `torch.cuda.is_available() == True`, while the device-mount path fails there with
-`cuInit → 801 (CUDA_ERROR_NOT_SUPPORTED)` followed by a segfault, because the in-container
-`libcuda.so.1` is a stub. Two follow-on details:
+On **JetPack 6+ (L4T R36.x)**, both `run-client.sh` and `fedlearn-desktop`'s `DockerService` default
+to `--runtime nvidia`. Measured on an AGX Orin running **JetPack 6.2 / L4T R36.5** with
+`nvidia-container-toolkit` 1.19.0, `docker run --runtime nvidia` works and reports
+`torch.cuda.is_available() == True`, whereas `/dev/nvhost-*` device mounts fail because
+`/dev/nvhost-ctrl` does not exist on L4T R36.5 and the in-container `libcuda.so.1` is a stub
+(`cuInit -> 801 CUDA_ERROR_NOT_SUPPORTED`).
 
-- `/dev/nvhost-ctrl` **does not exist on L4T R36.5** — passing it makes Docker hard-error with
-  `no such file or directory`. The JetPack 5-era device-node set is not valid there, which also
-  means `run-client.sh`'s Jetson branch and the desktop app's `DockerService` device list need
-  adjusting before they will start a container on such a host.
-- Device mounts remain the documented fallback for older L4T.
-
-Honest scope: the original hang was plausibly real on the older JetPack 5 /
-`nvidia-container-runtime` the advice was written against, and that was **not** re-tested (no
-JetPack 5 hardware available). Treat `--runtime nvidia` as the first thing to try on JetPack 6+,
-keep device mounts as the fallback, and **re-verify on whatever L4T the target device actually
-runs.** `DEPLOYMENT_GUIDE.md` §2.5 / §4.2 / §5.3 still carry the blanket ban and are stale on this
-point.
+For legacy **JetPack 5 (L4T R35)** hosts that require direct Tegra device mounts, opt in explicitly
+by setting `FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1` in the environment before launching
+`run-client.sh` or `fedlearn-desktop`.
 
 For multi-platform image distribution (`buildx`, registry pushes, offline export), see
 `DEPLOYMENT_GUIDE.md`.

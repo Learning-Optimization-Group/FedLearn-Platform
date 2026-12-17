@@ -6,7 +6,7 @@
 # has no built-in "forbid skipped" switch, so this gate statically scans the given directories'
 # test files for the skip/focus forms:
 #   it.skip / test.skip / describe.skip / it.only / test.only / describe.only (incl. .skip.each)
-#   xit / xtest / xdescribe / fit / fdescribe
+#   xit / xtest / xdescribe / fit / fdescribe (incl. xit.each / fit.each)
 # and exits non-zero listing every offender with file:line. Wired into ci.yml (mobile-js, desktop).
 #
 # Usage: scripts/check_no_skipped_tests.sh <dir> [<dir>...]
@@ -23,7 +23,7 @@ SKIP_ONLY_PATTERN='\.(skip|only)[[:space:]]*[(.]'
 #   xit(/xtest(/xdescribe(/fit(/fdescribe( as standalone identifiers — the leading
 #   [^.[:alnum:]_] (or line start) keeps method calls like model.fit( and names like
 #   outfit( from matching.
-FOCUS_ALIAS_PATTERN='(^|[^.[:alnum:]_])(xit|xtest|xdescribe|fit|fdescribe)[[:space:]]*\('
+FOCUS_ALIAS_PATTERN='(^|[^.[:alnum:]_])(xit|xtest|xdescribe|fit|fdescribe)[[:space:]]*[(.]'
 
 status=0
 scanned=0
@@ -41,7 +41,7 @@ for dir in "$@"; do
       status=1
     fi
   done < <(
-    find "$dir" -type d -name node_modules -prune -o -type f \
+    find "$dir" -type d \( -name node_modules -o -name .artifacts -o -name .build -o -name build -o -name dist -o -name coverage -o -name Pods -o -name .gradle \) -prune -o -type f \
       \( -name '*.test.ts' -o -name '*.test.tsx' -o -name '*.test.js' -o -name '*.test.jsx' \
          -o -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.spec.js' -o -name '*.spec.jsx' \
          -o -path '*/__tests__/*.ts' -o -path '*/__tests__/*.tsx' \

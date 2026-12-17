@@ -12,7 +12,7 @@ import {
   CONTAINER_EXECUTION_CONTRACT_PATH,
   resolveExecutionContract,
 } from '../main/executionContract';
-import { buildContainerBinds, buildContainerEnv, type TrainingConfig } from '../main/docker.service';
+import { buildContainerBinds, buildContainerEnv, buildContainerMounts, type TrainingConfig } from '../main/docker.service';
 
 const RUN_ID = '4f2c8a1e-7b3d-4c59-9e21-6a0d5b8f3c17';
 const CONTRACT = { contractVersion: 1, runId: RUN_ID, projectId: '9b1e6d3a-2c47-4f85-a0d9-3e7c1b5a8f64' };
@@ -85,12 +85,19 @@ describe('execution contract — Docker path', () => {
       `EXECUTION_CONTRACT=${CONTAINER_EXECUTION_CONTRACT_PATH}`, `RUN_ID=${RUN_ID}`,
     ]));
     expect(buildContainerBinds(config)).toContain(`/host/contract.json:${CONTAINER_EXECUTION_CONTRACT_PATH}:ro`);
+    expect(buildContainerMounts(config)).toEqual([
+      { Type: 'bind', Source: '/data/in', Target: '/data', ReadOnly: true },
+      { Type: 'bind', Source: '/host/contract.json', Target: CONTAINER_EXECUTION_CONTRACT_PATH, ReadOnly: true },
+    ]);
   });
 
   it('adds nothing on a legacy launch', () => {
     expect(buildContainerEnv(BASE).some((e) => e.startsWith('EXECUTION_CONTRACT=') || e.startsWith('RUN_ID=')))
       .toBe(false);
     expect(buildContainerBinds(BASE)).toEqual(['/data/in:/data']);
+    expect(buildContainerMounts(BASE)).toEqual([
+      { Type: 'bind', Source: '/data/in', Target: '/data', ReadOnly: true },
+    ]);
   });
 });
 
@@ -141,7 +148,11 @@ test('container CSV mount preserves its format and empty selection mounts nothin
     expect(buildContainerEnv(cfg)).toContain('DATASET_PATH=/data/input.csv');
     expect(buildContainerEnv(cfg)).toContain('MODEL_NAME=xgboost_breast_cancer');
     expect(buildContainerBinds(cfg)).toContain(`${file}:/data/input.csv`);
+    expect(buildContainerMounts(cfg)).toEqual([
+      { Type: 'bind', Source: fs.realpathSync(file), Target: '/data/input.csv', ReadOnly: true },
+    ]);
     expect(buildContainerBinds({...BASE,datasetPath:''})).toEqual([]);
+    expect(buildContainerMounts({...BASE,datasetPath:''})).toEqual([]);
     expect(buildContainerEnv({...BASE,datasetPath:''}).some(v=>v.startsWith('DATASET_PATH='))).toBe(false);
   } finally { fs.rmSync(folder,{recursive:true,force:true}); }
 });

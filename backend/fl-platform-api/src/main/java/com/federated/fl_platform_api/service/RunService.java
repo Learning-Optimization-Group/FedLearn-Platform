@@ -28,7 +28,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.PathResource;
 import org.springframework.core.io.Resource;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.core.env.Environment;
@@ -166,6 +165,14 @@ public class RunService {
     public Run createForStart(Project project, String strategy, int numRounds, int minClients,
                               int clientsPerRound, RobustAggregationSettings robust, Integer secureAggThreshold,
                               TrainingDataSource dataSource, FedOptSettings fedOpt, Double adFedAdamTau) {
+        return createForStart(project, strategy, numRounds, minClients, clientsPerRound, robust,
+                secureAggThreshold, dataSource, fedOpt, adFedAdamTau, null);
+    }
+
+    public Run createForStart(Project project, String strategy, int numRounds, int minClients,
+                              int clientsPerRound, RobustAggregationSettings robust, Integer secureAggThreshold,
+                              TrainingDataSource dataSource, FedOptSettings fedOpt, Double adFedAdamTau,
+                              com.federated.fl_platform_api.orchestration.FlServerManager.RunLaunchOptions launchOptions) {
         if (fedOpt != null && !"FedOpt".equals(strategy)) {
             throw new IllegalArgumentException("FedOpt settings apply only to FedOpt");
         }
@@ -188,6 +195,16 @@ public class RunService {
         applyRobustSettings(run, strategy, robust);
         if ("ADFedAdam".equals(strategy) && adFedAdamTau != null) {
             run.setCenteredClipTau(adFedAdamTau);
+        }
+        if (launchOptions != null) {
+            run.setDpAccountant(launchOptions.dpAccountant());
+            run.setDpAdjacency(launchOptions.dpAdjacency());
+            run.setDpNoiseMultiplier(launchOptions.dpNoiseMultiplier());
+            run.setDpSamplingRate(launchOptions.dpSamplingRate());
+            run.setDpAllowSampledOptIn(launchOptions.dpAllowSampledOptIn());
+            run.setStrictDpLedger(launchOptions.strictDpLedger());
+            run.setProximalMu(launchOptions.proximalMu());
+            run.setServerLearningRate(launchOptions.serverLearningRate());
         }
         run.setSecureAggregation(secureAggThreshold != null);
         run.setSecureAggThreshold(secureAggThreshold);
@@ -618,8 +635,14 @@ public class RunService {
         if (FIXTURE_DATA_FILES.contains(filename) && trainsOnOwnData(run)) {
             throw new ResourceNotFoundException("Run " + runId + " trains on participants' own data, not " + filename);
         }
-        Path base = Path.of(modelBundleDir, runId.toString()).normalize();
-        Path file = base.resolve(filename).normalize();
+        Path base;
+        Path file;
+        try {
+            base = Path.of(modelBundleDir, runId.toString()).toRealPath();
+            file = base.resolve(filename).toRealPath();
+        } catch (IOException e) {
+            throw new ResourceNotFoundException("Bundle file not found: " + filename);
+        }
         if (!file.startsWith(base) || !Files.isRegularFile(file)) {
             throw new ResourceNotFoundException("Bundle file not found: " + filename);
         }
@@ -654,8 +677,14 @@ public class RunService {
                 .filter(f -> f.getSha256().equals(sha256))
                 .findFirst()
                 .orElseThrow(() -> new ResourceNotFoundException("The run's contract lists no artifact " + sha256));
-        Path base = Path.of(modelBundleDir, runId.toString()).toAbsolutePath().normalize();
-        Path file = base.resolve(ref.getRelativePath()).normalize();
+        Path base;
+        Path file;
+        try {
+            base = Path.of(modelBundleDir, runId.toString()).toRealPath();
+            file = base.resolve(ref.getRelativePath()).toRealPath();
+        } catch (IOException e) {
+            throw new ResourceNotFoundException("Artifact " + sha256 + " is not staged for run " + runId);
+        }
         if (!file.startsWith(base) || !Files.isRegularFile(file)) {
             throw new ResourceNotFoundException("Artifact " + sha256 + " is not staged for run " + runId);
         }
@@ -694,6 +723,6 @@ public class RunService {
         if (m.isPresent() && m.get().getRole() == MembershipRole.CLIENT) {
             return;
         }
-        throw new AccessDeniedException("You are not a participant of this run's project");
+        throw ResourceNotFoundException.project(project.getId());
     }
 }

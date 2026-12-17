@@ -2,7 +2,15 @@
 // the model + local data and runs rounds against the server run until it ends. All training compute
 // (forward passes, DeComFL perturbations, first-order updates) happens natively ON THE DEVICE;
 // DeComFL uploads scalars and first-order strategies upload trainable weights; training batches are not uploaded.
-import nativeCore, { isNativeCoreAvailable, type RoundConfig, type RoundResult, type Strategy } from './nativeCore';
+import nativeCore, {
+  isNativeCoreAvailable,
+  isNativeSecAggMaskingSupported,
+  type DeviceMetrics,
+  type RoundConfig,
+  type RoundResult,
+  type Strategy,
+} from './nativeCore';
+import { getDevicePauseState, type DevicePauseState } from './deviceMetricsPoll';
 import { foregroundService } from './foregroundService';
 import { joinRun, RunJoinRefusedError, type JoinedRun, type RunManifest } from './runJoin';
 import { provisionTrainingBundle } from './modelProvisioning';
@@ -24,6 +32,10 @@ import { qualificationStore, qualifyTrainableProgram, type QualificationStore } 
 const TERMINAL_STATES = new Set(['TRAINING_COMPLETE', 'COMPLETED', 'FINISHED', 'FAILED', 'STOPPED', 'ABORTED']);
 const PENDING_STATES = new Set(['INITIALIZING', 'WAITING_FOR_CLIENTS', 'AGGREGATING']);
 const ROUND_PACING_MS = 1500; // brief pause between rounds so we don't hot-poll the server
+export const DEFAULT_PAUSE_POLL_MS = 5000;
+const RUN_ENDED_CHECK_WHILE_PAUSED_MS = 30_000;
+
+export type { DevicePauseState };
 
 export interface TrainingHooks {
   onLog: (line: string) => void;
@@ -31,6 +43,8 @@ export interface TrainingHooks {
   shouldStop: () => boolean;
   /** Retire live polling when the run ends or the server stops this client. */
   onRunEnded?: () => void;
+  /** Called when training pauses or resumes due to thermal throttling or low battery (MO-10). */
+  onPauseChange?: (pause: DevicePauseState | null) => void;
 }
 
 /**
@@ -183,6 +197,10 @@ export interface RoundOps {
   saveSubmittedRound: (runId: string, round: number) => Promise<void>;
   /** Whether the backend says the run has ended (asked when the server stops answering). */
   runEnded: (runId: string) => Promise<boolean>;
+  /** Optional thermal/battery telemetry polled before starting a round (MO-10). */
+  getDeviceMetrics?: () => Promise<DeviceMetrics>;
+  /** Optional ExecuTorch thermal threadpool tuner called with current thermalState. */
+  setThermalState?: (thermalState: string) => Promise<number>;
 }
 
 export interface ResiliencePolicy {
@@ -199,6 +217,8 @@ export interface ResiliencePolicy {
    *  end participation, while a persistently-flaky link (never this many successes in a row) stays
    *  bounded and eventually gives up. */
   rejoinRecoveryRounds: number;
+  /** Poll cadence (ms) while paused for thermal throttling or low battery. */
+  pausePollMs?: number;
 }
 
 export const DEFAULT_RESILIENCE: ResiliencePolicy = {
@@ -250,10 +270,68 @@ class RoundCheckpointError extends Error {
 
 class InvalidServerStatusError extends Error {}
 
+async function waitWhileDeviceThrottled(
+  runId: string,
+  ops: RoundOps,
+  policy: ResiliencePolicy,
+  hooks: TrainingHooks,
+): Promise<'ready' | 'resumed' | 'stopped' | 'ended'> {
+  if (typeof ops.getDeviceMetrics !== 'function') return 'ready';
+
+  const samplePause = async (): Promise<DevicePauseState | null | undefined> => {
+    try {
+      const metrics = await ops.getDeviceMetrics!();
+      if (typeof ops.setThermalState === 'function') {
+        await ops.setThermalState(metrics.thermalState).catch(() => undefined);
+      }
+      return getDevicePauseState(metrics);
+    } catch {
+      return undefined;
+    }
+  };
+
+  let pause = await samplePause();
+  if (!pause) return 'ready';
+
+  const pollMs = Math.min(60_000, Math.max(0, policy.pausePollMs ?? DEFAULT_PAUSE_POLL_MS));
+  let activeReason: string | null = null;
+  let elapsedPauseMs = 0;
+
+  while (pause !== null) {
+    if (hooks.shouldStop()) return 'stopped';
+    if (pause !== undefined && pause.message !== activeReason) {
+      activeReason = pause.message;
+      hooks.onPauseChange?.(pause);
+      hooks.onLog(pause.message);
+    }
+    await ops.delay(pollMs);
+    if (hooks.shouldStop()) return 'stopped';
+
+    elapsedPauseMs += pollMs;
+    if (elapsedPauseMs >= RUN_ENDED_CHECK_WHILE_PAUSED_MS) {
+      elapsedPauseMs = 0;
+      if (await ops.runEnded(runId).catch(() => false)) {
+        return 'ended';
+      }
+    }
+
+    const next = await samplePause();
+    if (next === null) {
+      hooks.onPauseChange?.(null);
+      hooks.onLog('Device conditions safe — resuming training.');
+      return 'resumed';
+    }
+    pause = next;
+  }
+
+  return 'ready';
+}
+
 /**
  * Run rounds against the server until it ends (or `shouldStop`), surviving transient failures.
  *
- * Per iteration: check the server status (terminal → done), then run one native round. A rejected
+ * Per iteration: check the server status (terminal → done), verify thermal/battery safety (MO-10),
+ * then run one native round. A rejected
  * getServerStatus/round that is NOT a clean STOP is treated as a blip: retry the iteration with
  * exponential backoff up to `maxRoundRetries` CONSECUTIVE failures. A good round resets that streak, so
  * isolated blips never accumulate. When the retry budget is exhausted, escalate to a bounded `rejoin`
@@ -279,149 +357,168 @@ export async function runResilientRoundLoop(
   let reconnectError: unknown;
   let submittedRound = await ops.loadSubmittedRound(runId);
 
-  for (;;) {
-    if (hooks.shouldStop()) {
-      hooks.onLog('Training stopped.');
-      return;
-    }
-
-    if (registrationRequired) {
-      if (await ops.runEnded(runId).catch(() => false)) {
-        hooks.onRunEnded?.();
-        hooks.onLog('Run ended.');
+  try {
+    for (;;) {
+      if (hooks.shouldStop()) {
+        hooks.onLog('Training stopped.');
         return;
       }
-      if (rejoinsUsed >= policy.maxRejoins) throw reconnectError;
-      // Wait before each bounded attempt, so short outages do not consume the
-      // registration budget before connectivity has had time to recover.
-      let remainingMs = Math.min(60000,
-        policy.baseBackoffMs * 2 ** (policy.maxRoundRetries + rejoinsUsed));
-      while (remainingMs > 0 && !hooks.shouldStop()) {
-        const waitMs = Math.min(remainingMs, 1000);
-        await ops.delay(waitMs);
-        remainingMs -= waitMs;
-      }
-      if (hooks.shouldStop()) continue;
-      rejoinsUsed += 1;
-      hooks.onLog(`Reconnecting to the run (rejoin ${rejoinsUsed}/${policy.maxRejoins})…`);
-      try {
-        const rejoined = await ops.rejoin();
-        if (rejoined.runId !== runId) {
-          throw new RunJoinRefusedError('Reconnect returned a different run. Training stopped because the run '
-            + 'changed; join again to provision and qualify it.');
+
+      if (registrationRequired) {
+        if (await ops.runEnded(runId).catch(() => false)) {
+          hooks.onRunEnded?.();
+          hooks.onLog('Run ended.');
+          return;
         }
-        submittedRound = await ops.loadSubmittedRound(rejoined.runId);
-        registrationRequired = false;
-        consecutiveFailures = 0;
-      } catch (rejoinErr) {
-        if (rejoinErr instanceof RunJoinRefusedError) throw rejoinErr;
-        if (isStopSignal(rejoinErr)) {
+        if (rejoinsUsed >= policy.maxRejoins) throw reconnectError;
+        // Wait before each bounded attempt, so short outages do not consume the
+        // registration budget before connectivity has had time to recover.
+        let remainingMs = Math.min(60000,
+          policy.baseBackoffMs * 2 ** (policy.maxRoundRetries + rejoinsUsed));
+        while (remainingMs > 0 && !hooks.shouldStop()) {
+          const waitMs = Math.min(remainingMs, 1000);
+          await ops.delay(waitMs);
+          remainingMs -= waitMs;
+        }
+        if (hooks.shouldStop()) continue;
+        rejoinsUsed += 1;
+        hooks.onLog(`Reconnecting to the run (rejoin ${rejoinsUsed}/${policy.maxRejoins})…`);
+        try {
+          const rejoined = await ops.rejoin();
+          if (rejoined.runId !== runId) {
+            throw new RunJoinRefusedError('Reconnect returned a different run. Training stopped because the run '
+              + 'changed; join again to provision and qualify it.');
+          }
+          submittedRound = await ops.loadSubmittedRound(rejoined.runId);
+          registrationRequired = false;
+          consecutiveFailures = 0;
+        } catch (rejoinErr) {
+          if (rejoinErr instanceof RunJoinRefusedError) throw rejoinErr;
+          if (isStopSignal(rejoinErr)) {
+            hooks.onRunEnded?.();
+            hooks.onLog('Server ended this client’s participation.');
+            return;
+          }
+          reconnectError = rejoinErr;
+          hooks.onLog(`Rejoin failed: ${readError(rejoinErr)}`);
+        }
+        continue;
+      }
+
+      try {
+        const status = await ops.getServerStatus(runId);
+        if (TERMINAL_STATES.has(status.serverState)) {
+          hooks.onRunEnded?.();
+          hooks.onLog(`Run ${status.serverState.toLowerCase()}.`);
+          return;
+        }
+        const currentRound = status.currentRound;
+        if (typeof currentRound !== 'number' || !Number.isSafeInteger(currentRound) || currentRound < 0) {
+          throw new InvalidServerStatusError('Server status is missing a valid round number.');
+        }
+        if (PENDING_STATES.has(status.serverState)) {
+          await ops.delay(policy.pacingMs || ROUND_PACING_MS);
+          continue;
+        }
+        if (status.serverState !== 'TRAINING') {
+          throw new InvalidServerStatusError(`Unknown server training state: ${status.serverState}`);
+        }
+
+        // A successful native return means the update was sent, not that the server advanced.
+        // Wait through AGGREGATING and reconnects without downloading/training the same round again.
+        if (submittedRound !== null && currentRound <= submittedRound) {
+          await ops.delay(policy.pacingMs || ROUND_PACING_MS);
+          continue;
+        }
+
+        // MO-10: pause before native compute when thermal state is SERIOUS/CRITICAL or battery is low/unplugged.
+        const throttleState = await waitWhileDeviceThrottled(runId, ops, policy, hooks);
+        if (throttleState === 'stopped') {
+          hooks.onLog('Training stopped.');
+          return;
+        }
+        if (throttleState === 'ended') {
+          hooks.onRunEnded?.();
+          hooks.onLog('Run ended.');
+          return;
+        }
+        if (throttleState === 'resumed') {
+          continue;
+        }
+
+        const r = init.isFedAvg
+          ? await ops.runFedAvgRound(runId, init.cfg)
+          : await ops.runDeComFLRound(runId, init.cfg);
+        submittedRound = r.round;
+        try {
+          await ops.saveSubmittedRound(runId, r.round);
+        } catch (cause) {
+          throw new RoundCheckpointError(cause);
+        }
+        hooks.onRound(r);
+        hooks.onLog(
+          `Round ${r.round}: loss ${r.loss.toFixed(4)} · ${r.scalarsTransmitted} scalars up · ${r.computeMs}ms`,
+        );
+
+        consecutiveFailures = 0; // a good round clears the failure streak
+        consecutiveSuccesses += 1;
+        // Once the connection has re-proven itself stable, restore the rejoin budget so later independent
+        // blips over a long run are each survivable (bounded: a flaky link never reaches this streak).
+        if (rejoinsUsed > 0 && consecutiveSuccesses >= policy.rejoinRecoveryRounds) {
+          rejoinsUsed = 0;
+          consecutiveSuccesses = 0;
+          hooks.onLog('Connection stable — reconnect budget restored.');
+        }
+        if (policy.pacingMs > 0) await ops.delay(policy.pacingMs);
+      } catch (e) {
+        if (e instanceof RoundCheckpointError || e instanceof InvalidServerStatusError) throw e;
+        const statePrefix = 'TRAINING_STATE: ';
+        const stateMessage = readError(e);
+        const stateAt = stateMessage.indexOf(statePrefix);
+        if (stateAt >= 0) throw new TrainingStateFailedError(stateMessage.slice(stateAt + statePrefix.length));
+        // The native layer rejects a clean stop with a "STOP:"-prefixed message (abort / server ended).
+        if (isStopSignal(e)) {
           hooks.onRunEnded?.();
           hooks.onLog('Server ended this client’s participation.');
           return;
         }
-        reconnectError = rejoinErr;
-        hooks.onLog(`Rejoin failed: ${readError(rejoinErr)}`);
-      }
-      continue;
-    }
+        const modelFailure = modelExecutionDetail(e);
+        if (modelFailure !== undefined) throw new ModelExecutionFailedError(modelFailure);
+        // A server exits shortly after its last round; a device still busy then finds it gone. Ask the backend
+        // before treating that as a network failure. If it cannot be asked, retry as for any blip.
+        if (await ops.runEnded(runId).catch(() => false)) {
+          hooks.onRunEnded?.();
+          hooks.onLog('Run ended.');
+          return;
+        }
 
-    try {
-      const status = await ops.getServerStatus(runId);
-      if (TERMINAL_STATES.has(status.serverState)) {
-        hooks.onRunEnded?.();
-        hooks.onLog(`Run ${status.serverState.toLowerCase()}.`);
-        return;
-      }
-      const currentRound = status.currentRound;
-      if (typeof currentRound !== 'number' || !Number.isSafeInteger(currentRound) || currentRound < 0) {
-        throw new InvalidServerStatusError('Server status is missing a valid round number.');
-      }
-      if (PENDING_STATES.has(status.serverState)) {
-        await ops.delay(policy.pacingMs || ROUND_PACING_MS);
-        continue;
-      }
-      if (status.serverState !== 'TRAINING') {
-        throw new InvalidServerStatusError(`Unknown server training state: ${status.serverState}`);
-      }
+        consecutiveSuccesses = 0; // a failure breaks the stability streak
+        // The native heartbeat has exited. Retrying rounds on this registration
+        // cannot restore it; re-enroll and register before doing any more training.
+        if (isReconnectRequired(e)) {
+          registrationRequired = true;
+          reconnectError = e;
+          continue;
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures <= policy.maxRoundRetries) {
+          const backoffMs = policy.baseBackoffMs * 2 ** (consecutiveFailures - 1);
+          hooks.onLog(
+            `Transient error (attempt ${consecutiveFailures}/${policy.maxRoundRetries}): ${readError(e)}; `
+            + `retrying in ${backoffMs}ms…`,
+          );
+          await ops.delay(backoffMs);
+          continue;
+        }
 
-      // A successful native return means the update was sent, not that the server advanced.
-      // Wait through AGGREGATING and reconnects without downloading/training the same round again.
-      if (submittedRound !== null && currentRound <= submittedRound) {
-        await ops.delay(policy.pacingMs || ROUND_PACING_MS);
-        continue;
-      }
-
-      const r = init.isFedAvg
-        ? await ops.runFedAvgRound(runId, init.cfg)
-        : await ops.runDeComFLRound(runId, init.cfg);
-      submittedRound = r.round;
-      try {
-        await ops.saveSubmittedRound(runId, r.round);
-      } catch (cause) {
-        throw new RoundCheckpointError(cause);
-      }
-      hooks.onRound(r);
-      hooks.onLog(
-        `Round ${r.round}: loss ${r.loss.toFixed(4)} · ${r.scalarsTransmitted} scalars up · ${r.computeMs}ms`,
-      );
-
-      consecutiveFailures = 0; // a good round clears the failure streak
-      consecutiveSuccesses += 1;
-      // Once the connection has re-proven itself stable, restore the rejoin budget so later independent
-      // blips over a long run are each survivable (bounded: a flaky link never reaches this streak).
-      if (rejoinsUsed > 0 && consecutiveSuccesses >= policy.rejoinRecoveryRounds) {
-        rejoinsUsed = 0;
-        consecutiveSuccesses = 0;
-        hooks.onLog('Connection stable — reconnect budget restored.');
-      }
-      if (policy.pacingMs > 0) await ops.delay(policy.pacingMs);
-    } catch (e) {
-      if (e instanceof RoundCheckpointError || e instanceof InvalidServerStatusError) throw e;
-      const statePrefix = 'TRAINING_STATE: ';
-      const stateMessage = readError(e);
-      const stateAt = stateMessage.indexOf(statePrefix);
-      if (stateAt >= 0) throw new TrainingStateFailedError(stateMessage.slice(stateAt + statePrefix.length));
-      // The native layer rejects a clean stop with a "STOP:"-prefixed message (abort / server ended).
-      if (isStopSignal(e)) {
-        hooks.onRunEnded?.();
-        hooks.onLog('Server ended this client’s participation.');
-        return;
-      }
-      const modelFailure = modelExecutionDetail(e);
-      if (modelFailure !== undefined) throw new ModelExecutionFailedError(modelFailure);
-      // A server exits shortly after its last round; a device still busy then finds it gone. Ask the backend
-      // before treating that as a network failure. If it cannot be asked, retry as for any blip.
-      if (await ops.runEnded(runId).catch(() => false)) {
-        hooks.onRunEnded?.();
-        hooks.onLog('Run ended.');
-        return;
-      }
-
-      consecutiveSuccesses = 0; // a failure breaks the stability streak
-      // The native heartbeat has exited. Retrying rounds on this registration
-      // cannot restore it; re-enroll and register before doing any more training.
-      if (isReconnectRequired(e)) {
+        // A failed registration replaces the native client and retires its heartbeat.
+        // Status recovery alone cannot establish a fully reconnected participant.
         registrationRequired = true;
         reconnectError = e;
-        continue;
       }
-      consecutiveFailures += 1;
-      if (consecutiveFailures <= policy.maxRoundRetries) {
-        const backoffMs = policy.baseBackoffMs * 2 ** (consecutiveFailures - 1);
-        hooks.onLog(
-          `Transient error (attempt ${consecutiveFailures}/${policy.maxRoundRetries}): ${readError(e)}; `
-          + `retrying in ${backoffMs}ms…`,
-        );
-        await ops.delay(backoffMs);
-        continue;
-      }
-
-      // A failed registration replaces the native client and retires its heartbeat.
-      // Status recovery alone cannot establish a fully reconnected participant.
-      registrationRequired = true;
-      reconnectError = e;
     }
+  } finally {
+    hooks.onPauseChange?.(null);
   }
 }
 
@@ -436,6 +533,12 @@ function checkNativeCoreAvailable(): boolean {
   return typeof isNativeCoreAvailable === 'function' && isNativeCoreAvailable();
 }
 
+function checkNativeSecAggSupported(): boolean {
+  return checkNativeCoreAvailable()
+    && typeof isNativeSecAggMaskingSupported === 'function'
+    && isNativeSecAggMaskingSupported();
+}
+
 export async function runTrainingLoop(
   joined: JoinedRun,
   hooks: TrainingHooks,
@@ -446,10 +549,9 @@ export async function runTrainingLoop(
     qualificationStore?: QualificationStore;
   },
 ): Promise<void> {
-  // One legacy refusal stays ahead of the contract, because it names the real obstacle better than a missing
-  // contract would: a secure-aggregation run the phone cannot mask for.
+  // Fail closed on secure aggregation whenever native C++ key agreement / scalar masking is unavailable.
   if (joined.manifest.secureAggregation === true) {
-    if (joined.manifest.firstOrderSupported === true || !checkNativeCoreAvailable()) {
+    if (joined.manifest.firstOrderSupported === true || !checkNativeSecAggSupported()) {
       throw new MobileSecureAggregationUnsupportedError(
         'This run uses secure aggregation, which this device cannot take part in yet: the phone cannot mask ' +
           'its update, and the server refuses unmasked ones. Join this run from the desktop app instead.',
@@ -552,6 +654,13 @@ export async function runTrainingLoop(
     loadSubmittedRound: (runId) => submittedRoundStore.load(runId),
     saveSubmittedRound: (runId, round) => submittedRoundStore.save(runId, round),
     runEnded: (runId) => runHasEnded(joined.projectId, runId),
+    getDeviceMetrics: typeof nativeCore.getDeviceMetrics === 'function'
+      ? () => nativeCore.getDeviceMetrics()
+      : undefined,
+    setThermalState:
+      typeof (nativeCore as { setThermalState?: unknown }).setThermalState === 'function'
+        ? (thermalState: string) => nativeCore.setThermalState(thermalState)
+        : undefined,
     ...overrides?.ops,
   };
 

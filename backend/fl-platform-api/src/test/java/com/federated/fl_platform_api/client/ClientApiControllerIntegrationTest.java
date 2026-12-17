@@ -25,6 +25,7 @@ class ClientApiControllerIntegrationTest {
 
     @Autowired TestRestTemplate restTemplate;
     @Autowired UserRepository userRepository;
+    @Autowired OrganizationMembershipRepository orgMembershipRepository;
     @Autowired ProjectRepository projectRepository;
     @Autowired ProjectMembershipRepository membershipRepository;
     @Autowired RunRepository runRepository;
@@ -43,8 +44,11 @@ class ClientApiControllerIntegrationTest {
     }
 
     private User createUser(String username) {
-        return userRepository.save(new User(username, username + "@example.com",
+        User saved = userRepository.save(new User(username, username + "@example.com",
             passwordEncoder.encode("Password1!")));
+        orgMembershipRepository.save(new OrganizationMembership(
+            UUID.fromString("00000000-0000-0000-0000-000000000001"), saved.getId(), OrgRole.MEMBER));
+        return saved;
     }
 
     private Project createProject(User owner, String status, Integer port) {
@@ -181,11 +185,11 @@ class ClientApiControllerIntegrationTest {
     }
 
     @Test
-    void connection_403ForNonClient() {
+    void connection_404ForNonClient() {
         User alice = createUser("alice_nc");
         createUser("carol_nc");
         // Project must have an active RUNNING run so the shim reaches the authz check
-        // inside RunService.enroll(), which then rejects carol (non-member) with 403.
+        // inside RunService.enroll(), which masks non-participants as 404.
         Project p = createProject(alice, "RUNNING", null);
         createRunForProject(p, RunStatus.RUNNING, 50000);
 
@@ -194,6 +198,6 @@ class ClientApiControllerIntegrationTest {
         ResponseEntity<Map> resp = restTemplate.exchange(
             "/api/client/projects/" + p.getId() + "/connection",
             HttpMethod.GET, new HttpEntity<>(headers(carolCookie)), Map.class);
-        assertEquals(HttpStatus.FORBIDDEN, resp.getStatusCode());
+        assertEquals(HttpStatus.NOT_FOUND, resp.getStatusCode());
     }
 }

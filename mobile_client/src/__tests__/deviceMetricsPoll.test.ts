@@ -3,7 +3,11 @@
 // heartbeat contract: immediate first poll, fixed cadence via recursive setTimeout, a failed
 // poll delivers null (hide, don't go stale) and never ends polling, stop() suppresses late
 // callbacks.
-import { startDeviceMetricsPoll } from '../lib/deviceMetricsPoll';
+import {
+  getDevicePauseState,
+  LOW_BATTERY_PAUSE_THRESHOLD,
+  startDeviceMetricsPoll,
+} from '../lib/deviceMetricsPoll';
 import type { DeviceMetrics } from '../lib/nativeCore';
 
 function metrics(over: Partial<DeviceMetrics> = {}): DeviceMetrics {
@@ -74,5 +78,39 @@ describe('startDeviceMetricsPoll', () => {
 
     expect(onMetrics).not.toHaveBeenCalled();
     expect(getMetrics).toHaveBeenCalledTimes(1); // never rescheduled
+  });
+});
+
+describe('getDevicePauseState & LOW_BATTERY_PAUSE_THRESHOLD (MO-10)', () => {
+  it('defines LOW_BATTERY_PAUSE_THRESHOLD as 0.15', () => {
+    expect(LOW_BATTERY_PAUSE_THRESHOLD).toBe(0.15);
+  });
+
+  it('returns null for null metrics or healthy nominal conditions', () => {
+    expect(getDevicePauseState(null)).toBeNull();
+    expect(getDevicePauseState(metrics({ thermalState: 'NOMINAL', batteryLevel: 0.8, batteryCharging: false }))).toBeNull();
+    expect(getDevicePauseState(metrics({ thermalState: 'FAIR', batteryLevel: 0.15, batteryCharging: false }))).toBeNull();
+    expect(getDevicePauseState(metrics({ thermalState: 'NOMINAL', batteryLevel: -1, batteryCharging: false }))).toBeNull();
+  });
+
+  it.each(['SERIOUS', 'CRITICAL'])('pauses for thermal throttling when thermalState is %s', (thermalState) => {
+    const pause = getDevicePauseState(metrics({ thermalState, batteryLevel: 0.9, batteryCharging: true }));
+    expect(pause).toEqual({
+      reason: 'thermal',
+      message: `Device thermal state: ${thermalState} — training paused to cool down`,
+    });
+  });
+
+  it('pauses for low battery below 0.15 when unplugged, and clears when charging', () => {
+    expect(getDevicePauseState(metrics({ batteryLevel: 0.14, batteryCharging: false }))).toEqual({
+      reason: 'battery',
+      message: 'Battery low — connect a charger to keep training',
+    });
+    expect(getDevicePauseState(metrics({ batteryLevel: 0.14, batteryCharging: true }))).toBeNull();
+  });
+
+  it('prioritizes thermal pause over low battery when both conditions hold', () => {
+    expect(getDevicePauseState(metrics({ thermalState: 'CRITICAL', batteryLevel: 0.05, batteryCharging: false }))?.reason)
+      .toBe('thermal');
   });
 });

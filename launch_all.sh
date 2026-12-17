@@ -19,8 +19,8 @@ INTERACTIVE_LAUNCHER="$PROJECT_ROOT/scripts/launch_clients_interactive.sh"
 
 # ── Environment defaults ──────────────────────────────────────────────────────
 # Activate the dev profile so application-dev.properties supplies the local
-# fallback secrets / H2 console / permissive CORS. Override env vars below to
-# point dev at real secrets if you want.
+# fallback secrets and permissive CORS. Override env vars below to point dev
+# at real secrets if you want.
 export SPRING_PROFILES_ACTIVE="${SPRING_PROFILES_ACTIVE:-dev}"
 # These are present so launch_all.sh remains a single source of truth for
 # legacy callers that grep for them; the dev profile already supplies safe
@@ -108,7 +108,6 @@ printf "║              ALL SERVICES LAUNCHED                ║\n"
 printf "╚═══════════════════════════════════════════════════╝\n"
 printf "${NC}"
 printf "  Backend API   →  ${CYAN}http://localhost:$BACKEND_PORT${NC}\n"
-printf "  H2 Console    →  ${CYAN}http://localhost:$BACKEND_PORT/h2-console${NC}\n"
 printf "  Dashboard     →  ${CYAN}http://localhost:$FRONTEND_PORT${NC}\n"
 printf "  Electron Dev  →  ${CYAN}http://localhost:$ELECTRON_PORT${NC}\n"
 printf "\n${BOLD}Next steps:${NC}\n"

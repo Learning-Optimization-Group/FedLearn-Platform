@@ -102,7 +102,7 @@ def test_conditional_rounding_is_unbiased_and_bounded():
     assert draws.mean() == pytest.approx(0.3, abs=0.01)
     bound = rounded_norm_bound_sq(float(np.linalg.norm(values)), 1000, math.exp(-0.5))
     rounded, tries = conditional_round(values, bound, rng)
-    assert float(rounded @ rounded) <= bound and tries >= 1
+    assert float(np.dot(rounded, rounded)) <= bound and tries >= 1
     with pytest.raises(RuntimeError):
         conditional_round(values, 0.0, rng, max_tries=5)
 

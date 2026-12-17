@@ -286,6 +286,7 @@ public class ScriptModelBundleStager implements ModelBundleStager {
         File out = File.createTempFile("mo15-stage-", ".log");
         try {
             ProcessBuilder pb = new ProcessBuilder(command);
+            com.federated.fl_platform_api.orchestration.FlServerManager.scrubChildEnv(pb.environment());
             pb.redirectErrorStream(true);
             pb.redirectOutput(out);
             Process p = pb.start();

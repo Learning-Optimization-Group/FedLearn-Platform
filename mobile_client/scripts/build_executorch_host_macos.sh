@@ -5,10 +5,8 @@
 # Linux recipe does not.
 #
 # It also enables EXECUTORCH_BUILD_EXTENSION_TRAINING=ON (additive; the gtest suite doesn't link it)
-# so the on-device forward+backward de-risk in scripts/et_training_smoke/ can build against this same
-# host build. That extension (training_module + optimizer/sgd) is what a native first-order
-# FedAvg/FedProx round needs — the precondition for lifting the mobile client's zeroth-order-only
-# (MO-4) restriction. The two macOS-only fixes the Linux recipe does not need:
+# for native first-order FedAvg/FedProx round parity tests. That extension (training_module +
+# optimizer/sgd) is what a native first-order FedAvg/FedProx round needs.
 #
 #   1. -DPYTHON_EXECUTABLE=<the python that has torch>. ET's cmake resolves torch's path via
 #      `find_spec('torch')`; if cmake auto-picks a python WITHOUT torch it fails with

@@ -2,14 +2,24 @@ from __future__ import annotations
 
 from concurrent import futures
 import grpc
+import signal
+import threading
 import time
 from dataclasses import dataclass
 
-from .strategy import Strategy
+from .strategy import Strategy, is_strategy_privacy_protected
 from .coordinator import FLCoordinator
-from fedlearn.server.update_recorder import update_recorder_from_env
+from fedlearn.server.update_recorder import (
+    transcript_recorder_from_env,
+    update_recorder_from_env,
+)
 from .grpc_servicer import FederatedLearningServiceServicer
 from ..communication.generated import fedlearn_pb2_grpc
+from ..communication.health import (
+    KEEPALIVE_SERVER_OPTIONS,
+    attach_health_servicer,
+    mark_not_serving,
+)
 from ..security.interceptor import interceptor_from_env
 from ..security.identity import partition_extractor_from_env
 from ..security.tls import check_server_tls_policy
@@ -18,7 +28,7 @@ import sys
 import os
 import json
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .checkpoint import CheckpointIdentity
@@ -75,8 +85,10 @@ def build_coordinator(strategy, config: ServerConfig) -> FLCoordinator:
 
     FEDLEARN_RECORD_CLIENT_UPDATES turns on the research-only record of each accepted client update; a run with
     secure aggregation or central DP refuses it here, before any port is bound."""
-    recorder = update_recorder_from_env(secure_aggregation=config.secure_aggregation,
-                                        dp_enabled=bool(getattr(strategy, "dp_enabled", False)))
+    recorder = update_recorder_from_env(
+        secure_aggregation=config.secure_aggregation,
+        dp_enabled=is_strategy_privacy_protected(strategy),
+    )
     store = None
     snapshot = None
     if config.checkpoint_directory is not None:
@@ -102,6 +114,9 @@ def build_coordinator(strategy, config: ServerConfig) -> FLCoordinator:
         checkpoint_store=store,
     )
     coordinator.update_recorder = recorder
+    transcript_recorder = transcript_recorder_from_env()
+    if transcript_recorder is not None:
+        coordinator.transcript_recorder = transcript_recorder
     if snapshot is not None:
         coordinator.restore_checkpoint(snapshot)
     return coordinator
@@ -181,14 +196,8 @@ def start_server(
         interceptors=[auth_interceptor] if auth_interceptor is not None else [],
         options=[
             # Keepalive settings for long-running clients
-            ('grpc.keepalive_time_ms', 120000),  # 120 seconds
-            ('grpc.keepalive_timeout_ms', 60000),  # 30 seconds
-            ('grpc.keepalive_permit_without_calls', True),
-            ('grpc.http2.max_pings_without_data', 0),
-            ('grpc.http2.min_time_between_pings_ms', 120000),
-            ('grpc.http2.min_ping_interval_without_data_ms', 120000),
+            *KEEPALIVE_SERVER_OPTIONS,
             ('grpc.http2.bdp_probe', False),
-            ('grpc.http2.max_ping_strikes', 0),
 
             # Connection limits
             ('grpc.max_connection_idle_ms', 7200000),  # 2 hours
@@ -205,6 +214,10 @@ def start_server(
     fedlearn_pb2_grpc.add_FederatedLearningServiceServicer_to_server(
         build_servicer(coordinator, config),
         grpc_server
+    )
+    health_servicer, _ = attach_health_servicer(
+        grpc_server,
+        ("fedlearn.v2.FederatedLearningService",),
     )
     if config.secure_aggregation:
         logging.info(
@@ -244,18 +257,54 @@ def start_server(
     if bound_port == 0:
         raise RuntimeError(f"Could not bind gRPC server to {server_address}. Port may already be in use.")
 
-    # Open the first round before clients can submit to the listening server.
-    coordinator.start_round(first_round)
-    # Start server
-    grpc_server.start()
-    logging.info(f"gRPC server started and listening on {server_address}")
+    sigterm_event = threading.Event()
+    loop_done = threading.Event()
+    wake_event = threading.Event()
+    sigterm_at: list[float | None] = [None]
+    installed_sigterm = False
+    previous_sigterm: Any = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
 
+        def _handle_sigterm(signum: int, frame: Any) -> None:
+            if sigterm_at[0] is None:
+                sigterm_at[0] = time.monotonic()
+            sigterm_event.set()
+            wake_event.set()
+            if callable(previous_sigterm) and previous_sigterm not in (signal.SIG_DFL, signal.SIG_IGN):
+                previous_sigterm(signum, frame)
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
+    def _stop_relay() -> None:
+        while not loop_done.is_set():
+            if sigterm_event.is_set():
+                mark_not_serving(health_servicer)
+                coordinator.signal_stop()
+                return
+            wake_event.wait(timeout=0.1)
+
+    stop_relay = threading.Thread(target=_stop_relay, name="stop_relay", daemon=True)
+    stop_relay.start()
+
+    server_started = False
     try:
+        # Open the first round before clients can submit to the listening server.
+        coordinator.start_round(first_round)
+        # Start server
+        grpc_server.start()
+        server_started = True
+        logging.info(f"gRPC server started and listening on {server_address}")
+
         # Run federated learning training loop
         history = [(number, metrics) for number, metrics in sorted(coordinator._completed_round_metrics.items())
                    if number < first_round and metrics]
 
         for round_num in range(first_round, config.num_rounds + 1):
+            if sigterm_event.is_set() or coordinator.stop_requested:
+                logging.info("[Server] Stop requested, ending training.")
+                break
 
             coordinator.start_round(round_num)
             logging.info(f"[Server] Starting round {round_num}/{config.num_rounds}")
@@ -264,7 +313,7 @@ def start_server(
             # Wait for round to complete (blocks until min_clients submit updates)
             coordinator.wait_for_round_to_complete()
 
-            if coordinator.stop_requested:
+            if sigterm_event.is_set() or coordinator.stop_requested:
                 logging.info("[Server] Stop requested, ending training.")
                 break
 
@@ -283,8 +332,7 @@ def start_server(
             # Note: Round advancement is handled by coordinator._trigger_aggregation_and_evaluation()
             # Do NOT increment here — it was causing double-increment (rounds 1→3→5).
 
-
-        if coordinator.stop_requested:
+        if sigterm_event.is_set() or coordinator.stop_requested:
             # A stopped/failed worker has no completed checkpoint to publish.
             return history, {}
 
@@ -298,9 +346,17 @@ def start_server(
         # otherwise surface as their next poll.
         coordinator.mark_training_complete()
         drain_seconds = float(os.environ.get("FEDLEARN_COMPLETION_DRAIN_SECONDS", "3"))
-        if drain_seconds > 0:
-            logging.info("Training complete; draining for %.1fs so clients can exit cleanly", drain_seconds)
-            time.sleep(drain_seconds)
+        remaining = drain_seconds
+        if remaining > 0 and not sigterm_event.is_set():
+            logging.info("Training complete; draining for %.1fs so clients can exit cleanly", remaining)
+            while remaining > 0 and not sigterm_event.is_set():
+                step = min(0.1, remaining)
+                time.sleep(step)
+                remaining = max(0.0, remaining - step)
+
+        if sigterm_event.is_set():
+            logging.info("[Server] SIGTERM received during completion drain; stopping without publishing final model.")
+            return history, {}
 
         logging.info("Federated learning complete. Stopping server...")
 
@@ -314,7 +370,31 @@ def start_server(
         coordinator.signal_stop()
         return [], {}
     finally:
-        # Graceful shutdown
-        grpc_server.stop(grace=5)
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm if previous_sigterm is not None else signal.SIG_DFL)
+        loop_done.set()
+        wake_event.set()
+        stop_relay.join(timeout=0.1)
+        if sigterm_event.is_set():
+            if not coordinator.stop_requested:
+                coordinator.signal_stop()
+            sig_t = sigterm_at[0] if sigterm_at[0] is not None else time.monotonic()
+            rem = max(0.0, 2.5 - (time.monotonic() - sig_t))
+            worker = getattr(coordinator, "_aggregation_worker", None)
+            if worker is not None and worker.is_alive() and rem > 0.0:
+                worker.join(timeout=min(1.5, rem))
+            mark_not_serving(health_servicer)
+            if server_started:
+                rem = max(0.0, 2.5 - (time.monotonic() - sig_t))
+                grace = max(0.2, min(0.8, rem))
+                stop_ev = grpc_server.stop(grace=grace)
+                if stop_ev is not None:
+                    stop_ev.wait(timeout=grace + 0.25)
+        else:
+            mark_not_serving(health_servicer)
+            if server_started:
+                stop_ev = grpc_server.stop(grace=2.0)
+                if stop_ev is not None:
+                    stop_ev.wait(timeout=2.5)
         logging.info("gRPC server stopped")
 

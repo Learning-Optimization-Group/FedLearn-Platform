@@ -30,15 +30,25 @@ public class ModelInitializer {
     public void initializeModelFile(String modelType, String modelName, String optimizer,
                                     String outputPath, int pretrainEpochs, String taskType)
             throws IOException, InterruptedException {
+        initializeModelFile(modelType, modelName, optimizer, outputPath, pretrainEpochs, taskType,
+                false, null, null);
+    }
+
+    public void initializeModelFile(String modelType, String modelName, String optimizer,
+                                    String outputPath, int pretrainEpochs, String taskType,
+                                    boolean initFromPretrained, String baseRefSha256, String derivationSpec)
+            throws IOException, InterruptedException {
 
         File scriptFile = new File(initModelWrapperPath);
         String absoluteScriptPath = scriptFile.getAbsolutePath();
 
         boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
         List<String> command = buildInitCommand(
-                modelType, modelName, optimizer, outputPath, pretrainEpochs, taskType, absoluteScriptPath, isWindows);
+                modelType, modelName, optimizer, outputPath, pretrainEpochs, taskType, absoluteScriptPath, isWindows,
+                initFromPretrained, baseRefSha256, derivationSpec);
 
         ProcessBuilder pb = new ProcessBuilder(command);
+        com.federated.fl_platform_api.orchestration.FlServerManager.scrubChildEnv(pb.environment());
         pb.directory(new File("."));
         pb.redirectErrorStream(true);
 
@@ -92,6 +102,15 @@ public class ModelInitializer {
     static List<String> buildInitCommand(String modelType, String modelName, String optimizer,
                                          String outputPath, int pretrainEpochs, String taskType,
                                          String absoluteScriptPath, boolean isWindows) {
+        return buildInitCommand(modelType, modelName, optimizer, outputPath, pretrainEpochs, taskType,
+                absoluteScriptPath, isWindows, false, null, null);
+    }
+
+    /** Build the init_model launch command with optional V20 derivation flags. */
+    static List<String> buildInitCommand(String modelType, String modelName, String optimizer,
+                                         String outputPath, int pretrainEpochs, String taskType,
+                                         String absoluteScriptPath, boolean isWindows,
+                                         boolean initFromPretrained, String baseRefSha256, String derivationSpec) {
         List<String> command = new ArrayList<>();
         if (!isWindows) {
             command.add("bash");
@@ -112,6 +131,24 @@ public class ModelInitializer {
             command.add("FFA_LORA");
             command.add("--task-type");
             command.add(taskType == null || taskType.isBlank() ? "SEQ_CLASSIFICATION" : taskType);
+        }
+        if (initFromPretrained) {
+            command.add("--init-from-pretrained");
+        }
+        if (baseRefSha256 != null && !baseRefSha256.isBlank()) {
+            if (!baseRefSha256.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("Illegal baseRefSha256 for init_model spawn");
+            }
+            command.add("--base-ref-sha256");
+            command.add(baseRefSha256);
+        }
+        if (derivationSpec != null && !derivationSpec.isBlank()) {
+            if (derivationSpec.startsWith("-")
+                    || derivationSpec.chars().anyMatch(c -> c == '\0' || c == '\n' || c == '\r')) {
+                throw new IllegalArgumentException("Illegal derivationSpec for init_model spawn");
+            }
+            command.add("--derivation-spec");
+            command.add(derivationSpec);
         }
         return command;
     }

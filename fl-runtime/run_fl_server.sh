@@ -6,8 +6,10 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
 echo "[WRAPPER-FL-SH] Script started."
 
-# Define a log file path in the script directory
-LOG_FILE="${SCRIPT_DIR}/fl_server_deep_debug.log"
+# Resolve a writable log directory (never fail if /app/fl-runtime is read-only for UID 10001)
+LOG_DIR="${FEDLEARN_LOG_DIR:-$([ -w "$SCRIPT_DIR" ] && echo "$SCRIPT_DIR" || echo /tmp)}"
+mkdir -p "$LOG_DIR"
+LOG_FILE="${LOG_DIR}/fl_server_deep_debug.log"
 
 # Clear the log file at the start of each run
 echo "--- New server run starting at $(date) ---" > "$LOG_FILE"

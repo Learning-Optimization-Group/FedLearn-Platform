@@ -61,7 +61,7 @@ SERVER_ADDRESS="${SERVER_ADDRESS:-$DEFAULT_SERVER}"
 
 # Project UUID
 printf "\n  ${DIM}Tip: copy the UUID from the browser URL after creating a project,${NC}\n"
-printf "  ${DIM}or from http://localhost:8081/h2-console → SELECT id FROM project;${NC}\n"
+printf "  ${DIM}or query PostgreSQL: SELECT id FROM project;${NC}\n"
 read -r -p "  Project UUID             : " PROJECT_ID
 while [[ -z "$PROJECT_ID" ]]; do
   printf "  ${RED}✗ Project UUID cannot be empty.${NC}\n"

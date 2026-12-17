@@ -9,7 +9,9 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
 echo "[WRAPPER-FOT-SH] Script started."
 
-LOG_FILE="${SCRIPT_DIR}/fot_server_debug.log"
+LOG_DIR="${FEDLEARN_LOG_DIR:-$([ -w "$SCRIPT_DIR" ] && echo "$SCRIPT_DIR" || echo /tmp)}"
+mkdir -p "$LOG_DIR"
+LOG_FILE="${LOG_DIR}/fot_server_debug.log"
 echo "--- New FoT server run starting at $(date) ---" > "$LOG_FILE"
 
 cd "$SCRIPT_DIR"

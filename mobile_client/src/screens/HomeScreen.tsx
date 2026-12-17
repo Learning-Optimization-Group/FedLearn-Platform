@@ -39,7 +39,7 @@ export function HomeScreen() {
   // where on-device training can't run — we render an explicit unavailable state instead (MO-5).
   const nativeAvailable = isNativeCoreAvailable();
   const { state, startTraining, stopTraining } = useTraining();
-  const { machine, joining, stopping, error, joined, logs, latestRound, serverStatus, session } =
+  const { machine, joining, stopping, error, joined, logs, latestRound, serverStatus, session, pausedReason } =
     state;
 
   // Stage 3 B2: a run on this device's own data needs a dataset chosen before Start.
@@ -89,7 +89,9 @@ export function HomeScreen() {
     : {
         notJoined: { label: 'Idle', variant: 'idle' as StatusVariant },
         joined: { label: 'Ready', variant: 'success' as StatusVariant },
-        training: { label: 'Training', variant: 'running' as StatusVariant },
+        training: pausedReason
+          ? { label: 'Paused', variant: 'idle' as StatusVariant }
+          : { label: 'Training', variant: 'running' as StatusVariant },
         error: { label: 'Error', variant: 'danger' as StatusVariant },
       }[machine];
 
@@ -200,9 +202,14 @@ export function HomeScreen() {
             <>
               <View className="mx-4 mt-3 p-4 rounded-card bg-surface-1 border border-hairline">
                 <View className="flex-row items-center justify-between">
-                  <Text className="text-body font-sans text-fg">Training on device…</Text>
-                  <ActivityIndicator color={colors.accent} />
+                  <Text className="text-body font-sans text-fg">
+                    {pausedReason ? 'Training paused' : 'Training on device…'}
+                  </Text>
+                  {pausedReason ? null : <ActivityIndicator color={colors.accent} />}
                 </View>
+                {pausedReason ? (
+                  <Text className="mt-1 text-caption font-sans text-warning">{pausedReason}</Text>
+                ) : null}
                 {latestRound ? (
                   <>
                     <View className="mt-2 flex-row justify-between">

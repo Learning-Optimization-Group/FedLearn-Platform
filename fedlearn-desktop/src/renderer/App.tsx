@@ -45,6 +45,7 @@ declare global {
         trainingArm?: string;
         grpcTls?: boolean;
         grpcServerCertPem?: string;
+        grpcServerCertFingerprint?: string | null;
         runId?: string;
         contractState?: string;
         executionContract?: Record<string, unknown>;
@@ -68,7 +69,8 @@ declare global {
       ) => Promise<{ success: boolean; url?: string; error?: string; code?: string; warning?: string }>;
       getServerUrl: () => Promise<{ success: boolean; url?: string }>;
       saveCredentials: (username: string, password: string) => Promise<{ success: boolean }>;
-      getSavedCredentials: () => Promise<{ success: boolean; username?: string; password?: string }>;
+      getSavedCredentials: () => Promise<{ success: boolean; username?: string; hasSavedPassword?: boolean }>;
+      loginWithSavedCredentials: () => Promise<{ success: boolean; username?: string }>;
       clearSavedCredentials: () => Promise<{ success: boolean }>;
       selectDatasetPath: (kind?: 'file' | 'directory') => Promise<{ success: boolean; path?: string; error?: string }>;
       listModels: () => Promise<{ success: boolean; models?: InferableModel[]; error?: string }>;
@@ -327,6 +329,7 @@ const App: React.FC = () => {
       trainingArm?: string;
       grpcTls?: boolean;
       grpcServerCertPem?: string;
+      grpcServerCertFingerprint?: string | null;
       runId?: string;
       contractState?: string;
       executionContract?: Record<string, unknown>;

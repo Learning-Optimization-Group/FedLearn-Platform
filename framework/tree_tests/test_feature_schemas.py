@@ -39,10 +39,40 @@ def test_thirty_feature_training_reloads_and_rejects_cross_schema_delta():
         model.train_delta(parent, x[:, :4], y, cohort_size=2, seed=42)
 
 
-@pytest.mark.parametrize("names", [NAMES[::-1], NAMES[:-1], (*NAMES[:-1], NAMES[0]), tuple("f"+str(i) for i in range(30))])
-def test_unknown_reordered_missing_and_duplicate_schemas_refused(names):
+@pytest.mark.parametrize("names", [NAMES[::-1], NAMES[:-1], tuple("f" + str(i) for i in range(30)), ("age", "bmi", "systolic_bp")])
+def test_arbitrary_unique_schemas_are_supported(names):
+    blob = model.initial_model(feature_names=names)
+    booster = model.load_model(blob, feature_names=names)
+    assert booster.feature_names == list(names)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        (*NAMES[:-1], NAMES[0]),
+        (),
+        ("f0", ""),
+        ("f0", " f1"),
+        ("f0", "f1,f2"),
+        ("f0", "f1\n"),
+    ],
+)
+def test_malformed_and_duplicate_schemas_refused(names):
     with pytest.raises(ValueError):
         model.initial_model(feature_names=names)
+
+
+@pytest.mark.parametrize("names", [NAMES[::-1], NAMES[:-1], tuple("f" + str(i) for i in range(30))])
+def test_reordered_missing_and_mismatched_schemas_refused_against_parent(names):
+    parent = breast_parent()
+    other_init = model.initial_model(feature_names=names)
+    with pytest.raises(ValueError):
+        model.validate_model(other_init, feature_names=NAMES)
+    x = np.random.default_rng(7).normal(size=(32, len(names))).astype("float32")
+    y = (x[:, 0] > 0).astype("float32")
+    other_delta = model.train_delta(other_init, x, y, cohort_size=1, seed=7)
+    with pytest.raises(ValueError):
+        model.merge_trees(parent, [("a", other_delta)])
 
 
 def test_contract_and_initial_model_must_share_the_same_schema():

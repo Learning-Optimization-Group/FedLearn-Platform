@@ -1,7 +1,9 @@
 package com.federated.fl_platform_api.controller;
 
+import com.federated.fl_platform_api.audit.Auditable;
 import com.federated.fl_platform_api.dto.RegisterRequest;
 import com.federated.fl_platform_api.exception.ResourceNotFoundException;
+import com.federated.fl_platform_api.model.AuditAction;
 import com.federated.fl_platform_api.model.User;
 import com.federated.fl_platform_api.repository.UserRepository;
 import com.federated.fl_platform_api.service.UserService;
@@ -39,6 +41,8 @@ public class UserController {
     }
 
     @PostMapping
+    @PreAuthorize("hasRole('PLATFORM_ADMIN')")
+    @Auditable(action = AuditAction.USER_REGISTERED, targetType = "USER")
     public ResponseEntity<User> createUser(@Valid @RequestBody RegisterRequest request) {
         // UserAlreadyExistsException → 409 via GlobalExceptionHandler.
         User newUser = new User();
@@ -53,9 +57,23 @@ public class UserController {
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('PLATFORM_ADMIN')")
     @SuppressWarnings("null")
-    public ResponseEntity<Map<String, String>> deleteUser(@PathVariable Long id) {
-        if (!userRepository.existsById(id)) {
-            throw ResourceNotFoundException.forEntity("User", id);
+    public ResponseEntity<Map<String, String>> deleteUser(
+            @PathVariable Long id,
+            org.springframework.security.core.Authentication auth) {
+        User target = userRepository.findById(id)
+                .orElseThrow(() -> ResourceNotFoundException.forEntity("User", id));
+        if (auth != null && target.getUsername() != null && target.getUsername().equals(auth.getName())) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    HttpStatus.CONFLICT, "Administrators cannot delete their own account");
+        }
+        if (target.getPlatformRole() == com.federated.fl_platform_api.model.PlatformRole.PLATFORM_ADMIN) {
+            long adminCount = userRepository.findAll().stream()
+                    .filter(u -> u.getPlatformRole() == com.federated.fl_platform_api.model.PlatformRole.PLATFORM_ADMIN)
+                    .count();
+            if (adminCount <= 1) {
+                throw new org.springframework.web.server.ResponseStatusException(
+                        HttpStatus.CONFLICT, "Cannot delete the last platform administrator");
+            }
         }
         userRepository.deleteById(id);
         return ResponseEntity.ok(Map.of("message", "User deleted successfully"));

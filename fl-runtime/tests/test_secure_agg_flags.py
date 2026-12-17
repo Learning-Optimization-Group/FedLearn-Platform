@@ -3,7 +3,6 @@
 The backend never imports the framework; it runs run_fl_server.sh -> fl_server.py. So secure
 aggregation is only reachable by a deployment if these flags exist and reach ServerConfig.
 """
-import pytest
 
 from fl_server import build_arg_parser
 

@@ -1,4 +1,6 @@
-import os, sys, subprocess, tempfile
+import os
+import sys
+import subprocess
 import numpy as np
 import pytest
 

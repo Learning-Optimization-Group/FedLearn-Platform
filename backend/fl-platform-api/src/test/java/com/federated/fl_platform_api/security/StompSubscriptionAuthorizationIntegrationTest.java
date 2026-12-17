@@ -85,8 +85,8 @@ class StompSubscriptionAuthorizationIntegrationTest {
 
     @Test
     void nonParticipant_isBlockedFromSubscribingToProjectLogs() throws Exception {
-        User owner = createUser("owner-np", PlatformRole.USER);
-        User outsider = createUser("outsider-np", PlatformRole.USER);
+        User owner = createUserInDefaultOrg("owner-np", PlatformRole.USER);
+        createUserInDefaultOrg("outsider-np", PlatformRole.USER);
         Project p = createProject(owner, DEFAULT_ORG_ID, ProjectVisibility.PRIVATE);
 
         RecordingSessionHandler handler = new RecordingSessionHandler();
@@ -134,8 +134,8 @@ class StompSubscriptionAuthorizationIntegrationTest {
 
     @Test
     void participantClient_canSubscribeAndReceiveProjectLogs() throws Exception {
-        User owner = createUser("owner-cl", PlatformRole.USER);
-        User client = createUser("client-cl", PlatformRole.USER);
+        User owner = createUserInDefaultOrg("owner-cl", PlatformRole.USER);
+        User client = createUserInDefaultOrg("client-cl", PlatformRole.USER);
         Project p = createProject(owner, DEFAULT_ORG_ID, ProjectVisibility.PRIVATE);
         addMembership(p, client, MembershipRole.CLIENT);
 
@@ -152,7 +152,7 @@ class StompSubscriptionAuthorizationIntegrationTest {
 
     @Test
     void owner_canSubscribeToProjectLogs() throws Exception {
-        User owner = createUser("owner-ok", PlatformRole.USER);
+        User owner = createUserInDefaultOrg("owner-ok", PlatformRole.USER);
         Project p = createProject(owner, DEFAULT_ORG_ID, ProjectVisibility.PRIVATE);
 
         StompSession session = connect(jwtFor("owner-ok"), new RecordingSessionHandler());
@@ -294,6 +294,12 @@ class StompSubscriptionAuthorizationIntegrationTest {
         User u = new User(username, username + "@example.com", passwordEncoder.encode("Password1!"));
         u.setPlatformRole(role);
         return userRepository.save(u);
+    }
+
+    private User createUserInDefaultOrg(String username, PlatformRole role) {
+        User saved = createUser(username, role);
+        orgMembershipRepository.save(new OrganizationMembership(DEFAULT_ORG_ID, saved.getId(), OrgRole.MEMBER));
+        return saved;
     }
 
     private Project createProject(User owner, UUID orgId, ProjectVisibility visibility) {

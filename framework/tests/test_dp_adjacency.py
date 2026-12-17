@@ -102,12 +102,85 @@ def test_unknown_adjacency_is_refused():
         _noise_std("swap")
 
 
-def test_a_cohort_other_than_the_public_one_is_refused():
+def test_a_cohort_other_than_the_public_one_is_refused_when_strict_or_replace_one():
     updates = [_update(_unit(0)) for _ in range(3)]
     glob = OrderedDict([(KEY, torch.zeros(D))])
+    # replace_one always refuses cohort size mismatches (including empty cohorts)
     with pytest.raises(ValueError, match="public cohort is 4"):
-        dp_aggregate(updates, glob, [KEY], clip_norm=S, noise_multiplier=1.0, public_cohort=4)
-    dp_aggregate(updates, glob, [KEY], clip_norm=S, noise_multiplier=1.0, public_cohort=3)
+        dp_aggregate(
+            updates, glob, [KEY], clip_norm=S, noise_multiplier=1.0,
+            adjacency="replace_one", public_cohort=4,
+        )
+    with pytest.raises(ValueError, match="at least one client update"):
+        dp_aggregate(
+            [], glob, [KEY], clip_norm=S, noise_multiplier=1.0,
+            adjacency="replace_one", public_cohort=4,
+        )
+    dp_aggregate(
+        updates, glob, [KEY], clip_norm=S, noise_multiplier=1.0,
+        adjacency="replace_one", public_cohort=3,
+    )
+
+    # add_remove with strict_cohort_check=True also refuses mismatches and empty cohorts
+    with pytest.raises(ValueError, match="public cohort is 4"):
+        dp_aggregate(
+            updates, glob, [KEY], clip_norm=S, noise_multiplier=1.0,
+            adjacency="add_remove", public_cohort=4, strict_cohort_check=True,
+        )
+    with pytest.raises(ValueError, match="at least one client update"):
+        dp_aggregate(
+            [], glob, [KEY], clip_norm=S, noise_multiplier=1.0,
+            adjacency="add_remove", public_cohort=4, strict_cohort_check=True,
+        )
+    dp_aggregate(
+        updates, glob, [KEY], clip_norm=S, noise_multiplier=1.0,
+        adjacency="add_remove", public_cohort=3, strict_cohort_check=True,
+    )
+
+
+@pytest.mark.parametrize("denom_kwargs", [
+    {"public_cohort": 4},
+    {"fixed_denominator": 4.0},
+    {"public_cohort": 6, "fixed_denominator": 4.0},
+])
+@pytest.mark.parametrize("n", [0, 2, 4, 6])
+def test_add_remove_fixed_or_public_denominator_allows_mismatched_and_empty_cohorts(denom_kwargs, n):
+    updates = [_update(_unit(0)) for _ in range(n)]
+    glob = OrderedDict([(KEY, torch.zeros(D))])
+    out = dp_aggregate(
+        updates, glob, [KEY], clip_norm=S, noise_multiplier=0.0,
+        adjacency="add_remove", **denom_kwargs,
+    )
+    expected = torch.tensor([n * S / 4.0, 0.0, 0.0, 0.0])
+    torch.testing.assert_close(out[KEY], expected)
+
+    # Adding one unit-clipped client shifts the aggregate by S / 4.0 regardless of n
+    with_extra = dp_aggregate(
+        updates + [_update(_unit(0))], glob, [KEY], clip_norm=S, noise_multiplier=0.0,
+        adjacency="add_remove", **denom_kwargs,
+    )
+    assert torch.linalg.vector_norm(with_extra[KEY] - out[KEY]).item() == pytest.approx(S / 4.0)
+
+
+@pytest.mark.parametrize("denom_kwargs", [{"public_cohort": 5}, {"fixed_denominator": 5.0}])
+@pytest.mark.parametrize("n", [0, 3])
+def test_add_remove_fixed_denominator_noise_std_scales_without_presence_oracle(denom_kwargs, n):
+    d = 200_000
+    z = 1.5
+    glob = OrderedDict([(KEY, torch.zeros(d))])
+    updates = [(OrderedDict([(KEY, torch.zeros(d))]), 1) for _ in range(n)]
+    gen = torch.Generator().manual_seed(7)
+    out = dp_aggregate(
+        updates, glob, [KEY], clip_norm=S, noise_multiplier=z, generator=gen,
+        adjacency="add_remove", **denom_kwargs,
+    )
+    assert float(out[KEY].std()) == pytest.approx(z * S / 5.0, rel=0.03)
+
+
+def test_add_remove_empty_cohort_without_public_denominator_is_refused():
+    glob = OrderedDict([(KEY, torch.zeros(D))])
+    with pytest.raises(ValueError, match="at least one client update"):
+        dp_aggregate([], glob, [KEY], clip_norm=S, noise_multiplier=1.0, adjacency="add_remove")
 
 
 def test_dp_strategies_fix_the_denominator_and_carry_the_adjacency():
@@ -118,6 +191,17 @@ def test_dp_strategies_fix_the_denominator_and_carry_the_adjacency():
     assert strategy.dp_adjacency == "replace_one"
     with pytest.raises(ValueError, match="public cohort is 3"):
         strategy.aggregate_fit(1, [(f"c{i}", OrderedDict([(KEY, torch.zeros(D))]), 1) for i in range(2)])
+
+
+def test_dp_fedavg_add_remove_accepts_partial_cohort_with_public_denominator():
+    from fedlearn.server.strategy import DPFedAvg
+
+    strategy = DPFedAvg(OrderedDict([(KEY, torch.zeros(D))]), min_fit_clients=1, clients_per_round=4,
+                        dp_clip_norm=S, dp_noise_multiplier=0.0, dp_seed=0, dp_adjacency="add_remove")
+    out = strategy.aggregate_fit(
+        1, [(f"c{i}", OrderedDict([(KEY, torch.tensor(_unit(0)))]), 1) for i in range(2)]
+    )
+    torch.testing.assert_close(out[KEY], torch.tensor([2.0 * S / 4.0, 0.0, 0.0, 0.0]))
 
 
 def test_dp_strategies_refuse_an_unknown_adjacency_at_construction():

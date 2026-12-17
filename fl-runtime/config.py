@@ -1,6 +1,5 @@
 from dataclasses import dataclass
-from typing import Literal
-from typing import Literal, Optional, Tuple, Union
+from typing import Optional, Tuple, Union
 
 @dataclass
 class DatasetConfig:
@@ -138,6 +137,9 @@ DECOMFL_CONFIGS = {
 # Model configurations
 MODEL_NAME = "facebook/opt-125m"
 SMOOTH_PARAMETER_MU = 1e-3
+
+# Canonical ECG client count shared across client.py, fl_server.py, and ecg_loader parity.
+ECG_NUM_CLIENTS = DATASET_CONFIGS["ecg"].num_clients
 
 
 # Helper function to get config

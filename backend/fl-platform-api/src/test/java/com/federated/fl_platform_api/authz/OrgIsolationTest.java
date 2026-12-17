@@ -45,9 +45,9 @@ import static org.mockito.Mockito.mock;
  * binds a real request scope, authenticates a principal, runs the filter to
  * populate the OrgScope, then exercises the service in that same request.
  *
- * <p>Critically, the membership-less scenario exercises the transitional
- * empty-&gt;DEFAULT_ORG_ID fallback so the dashboard is NOT empty for normal
- * users (the design trap this work guards against).
+ * <p>Critically, the membership-less scenario verifies fail-closed tenant
+ * isolation: a user with NO {@code organization_memberships} rows receives an
+ * empty visible org set and sees zero projects (including DEFAULT_ORG_ID).
  */
 @SpringBootTest
 @ActiveProfiles("test")
@@ -156,10 +156,7 @@ class OrgIsolationTest {
     }
 
     @Test
-    void membershipLessUser_stillSeesOwnProjectInDefaultOrg() throws Exception {
-        // Regression guard for the design trap: a normal user with NO org
-        // memberships must fall back to {DEFAULT_ORG_ID} and still see their
-        // own default-org project — the dashboard must NOT be empty.
+    void membershipLessUser_failsClosedWithEmptyScopeAndCannotSeeDefaultOrgProject() throws Exception {
         User carol = userRepository.save(new User("carol_iso", "carol_iso@example.com", "h"));
         // No OrganizationMembership rows for carol.
         Project defProj = newProject("default-proj", carol,
@@ -169,16 +166,36 @@ class OrgIsolationTest {
         authenticate(carol, "ROLE_USER");
         runFilter();
 
-        // Fallback: empty memberships -> {DEFAULT_ORG_ID}, not unrestricted.
+        // Fail-closed: empty memberships -> empty visibleOrgIds, not unrestricted.
+        assertFalse(orgScope.isUnrestricted());
+        assertTrue(orgScope.visibleOrgIds().isEmpty());
+
+        List<ProjectResponseDto> dash = projectService.getProjectsForCurrentUser();
+        assertTrue(dash.isEmpty(),
+                "membership-less user must fail closed with an empty project list");
+
+        assertThrows(ResourceNotFoundException.class,
+                () -> projectService.getProject(defProj.getId()));
+    }
+
+    @Test
+    void explicitDefaultOrgMember_seesOwnProjectInDefaultOrg() throws Exception {
+        User dave = userRepository.save(new User("dave_iso", "dave_iso@example.com", "h"));
+        orgMembershipRepository.save(new OrganizationMembership(
+                ProjectService.DEFAULT_ORG_ID, dave.getId(), OrgRole.OWNER));
+        Project defProj = newProject("default-proj-member", dave,
+                ProjectService.DEFAULT_ORG_ID, ProjectVisibility.PRIVATE);
+
+        bindRequestScope();
+        authenticate(dave, "ROLE_USER");
+        runFilter();
+
         assertFalse(orgScope.isUnrestricted());
         assertEquals(java.util.Set.of(ProjectService.DEFAULT_ORG_ID), orgScope.visibleOrgIds());
 
         List<ProjectResponseDto> dash = projectService.getProjectsForCurrentUser();
         List<UUID> ids = dash.stream().map(ProjectResponseDto::getId).toList();
-        assertTrue(ids.contains(defProj.getId()),
-                "membership-less user must still see their default-org project");
-
-        // And can read it directly.
+        assertTrue(ids.contains(defProj.getId()));
         assertEquals(defProj.getId(), projectService.getProject(defProj.getId()).getId());
     }
 }

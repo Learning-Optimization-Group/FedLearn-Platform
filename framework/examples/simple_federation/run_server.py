@@ -6,7 +6,7 @@ from collections import OrderedDict
 import torch
 
 # Adjust path to find the framework
-# sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../src')))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../src')))
 
 import fedlearn as fl
 from model import SimpleCNN  # Your shared model

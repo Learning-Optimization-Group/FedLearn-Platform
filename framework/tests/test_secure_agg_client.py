@@ -74,7 +74,9 @@ def _servicer(threshold, K=1, P=2, clients_per_round=None):
         clients_per_round=1 if clients_per_round is None else clients_per_round,
     )
     coord.bind_or_check_identity = MagicMock(return_value=True)
-    return FederatedLearningServiceServicer(coord, secure_agg_threshold=threshold)
+    return FederatedLearningServiceServicer(
+        coord, secure_agg_threshold=threshold, secure_aggregation=True
+    )
 
 
 def test_a_full_secure_round_recovers_the_plaintext_sum():

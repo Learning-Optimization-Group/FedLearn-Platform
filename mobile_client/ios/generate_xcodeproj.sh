@@ -18,9 +18,9 @@
 #   - Node + network (npx fetches the community CLI + template)
 #
 # VERIFY-BEFORE-USE: the New-Architecture native wiring of the C++ FL core (the bridge .mm/.cpp, the
-# Swift bridging header, the cross-compiled libtorch/gRPC xcframeworks) is RN-version / Xcode-project
-# specific and is NOT auto-added to the target by this script — see "REMAINING" at the end. CLI flag
-# names below are community-CLI-version sensitive; `npx @react-native-community/cli init --help`.
+# Swift bridging header, the cross-compiled ExecuTorch/gRPC xcframeworks) is RN-version / Xcode-project
+# specific — see "REMAINING" at the end. CLI flag names below are community-CLI-version sensitive;
+# `npx @react-native-community/cli init --help`.
 set -euo pipefail
 
 IOS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,14 +73,15 @@ mkdir -p "$IOS_DIR/$APP"
 cp -Rn "$SRC_IOS/$APP/." "$IOS_DIR/$APP/" 2>/dev/null || true   # -n: ours win on conflict
 [ -f "$SRC_IOS/.xcode.env" ] && cp -n "$SRC_IOS/.xcode.env" "$IOS_DIR/.xcode.env" 2>/dev/null || true
 
-# ── 5. Wire the app-target native glue into the pbxproj (DeviceState.swift + bridging header +
-#       header search paths). The C++ core/bridge/provider come in via FedLearnCore.podspec. ──
+# ── 5. Wire the app-target native glue into the pbxproj (DeviceState.swift, ArtifactService.{swift,m},
+#       bridging header, FedLearn.xcconfig, signing defaults, header search paths). The C++ core/bridge/
+#       provider come in via FedLearnCore.podspec. ──
 info "Wiring app-target native glue (ios/wire_native.rb)…"
 gem list -i xcodeproj >/dev/null 2>&1 || gem install xcodeproj
 ruby "$IOS_DIR/wire_native.rb"
 
 # ── 6. Pods -> produces FedLearn.xcworkspace (uses OUR ios/Podfile) ────────────
-# Native FL core is compiled in only when FEDLEARN_NATIVE_IOS=1 AND the libtorch/gRPC xcframework
+# Native FL core is compiled in only when FEDLEARN_NATIVE_IOS=1 AND the ExecuTorch/gRPC xcframework
 # env vars (see FedLearnCore.podspec) are set; otherwise this builds the JS shell only.
 info "Running pod install (RCT_NEW_ARCH_ENABLED=1)…"
 ( cd "$IOS_DIR" && RCT_NEW_ARCH_ENABLED=1 pod install )
@@ -92,16 +93,23 @@ $(ok "iOS project generated + native FL core wired.")
   Open:        open "$IOS_DIR/$APP.xcworkspace"
   Run (Metro): (cd "$ROOT" && npm run ios)            # JS shell (native core off)
 
+Signing for physical iPhone deployment:
+  Set your Apple Developer Team ID in ios/LocalSigning.xcconfig (gitignored):
+    echo 'DEVELOPMENT_TEAM = YOUR_TEAM_ID' > "$IOS_DIR/LocalSigning.xcconfig"
+  Or select your team in Xcode -> FedLearn target -> Signing & Capabilities.
+
 The native C++ FL core is wired via FedLearnCore.podspec (compiles shared/ + bridge/ + gRPC) and the
-FedLearnFactoryDelegate TurboModule hook; DeviceState.swift + the bridging header are in the target
-(ios/wire_native.rb). To BUILD WITH the native core (VERIFY-BEFORE-BUILD):
-  1. Build the iOS slices of the deps and the proto stubs:
-       scripts/build_libtorch_arm64.sh   scripts/build_grpc_arm64.sh   (cd proto && buf generate)
-  2. Point the podspec at them and re-install:
+FedLearnFactoryDelegate TurboModule hook; DeviceState.swift + ArtifactService.{swift,m} + the bridging
+header are in the target (ios/wire_native.rb). To BUILD WITH the native ExecuTorch core:
+  1. Build ExecuTorch iOS XCFramework and generate C++ gRPC/proto stubs:
+       bash "$ROOT/scripts/build_executorch_ios.sh"
+       (cd "$ROOT/../proto" && buf generate)
+  2. Point the podspec at them + your iOS gRPC xcframeworks and re-install:
        export FEDLEARN_NATIVE_IOS=1
-       export FEDLEARN_LIBTORCH_XCFRAMEWORK=/abs/libtorch.xcframework
+       export FEDLEARN_EXECUTORCH_XCFRAMEWORK=/abs/ExecuTorch.xcframework
+       export FEDLEARN_TORCH_HEADERONLY_DIR=/abs/torch-headeronly
        export FEDLEARN_GRPC_XCFRAMEWORKS=/abs/grpc.xcframework:/abs/absl.xcframework:...
        export FEDLEARN_PROTO_GEN_DIR=/abs/proto/gen/cpp
        (cd "$IOS_DIR" && RCT_NEW_ARCH_ENABLED=1 pod install)
-  3. Set Development Team / signing (Signing & Capabilities) before a device build.
+  3. Build/run onto a connected iPhone via Xcode or \`npx react-native run-ios --device\`.
 EOF

@@ -1,6 +1,9 @@
 package com.federated.fl_platform_api.search;
 
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,6 +16,7 @@ import org.springframework.test.context.ActiveProfiles;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -21,13 +25,24 @@ import static org.junit.jupiter.api.Assertions.*;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
 class UserSearchControllerIntegrationTest {
 
+    private static final UUID DEFAULT_ORG_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
+
     @Autowired TestRestTemplate restTemplate;
     @Autowired UserRepository userRepository;
+    @Autowired OrganizationMembershipRepository orgMembershipRepository;
     @Autowired PasswordEncoder passwordEncoder;
 
     private User createUser(String username) {
-        return userRepository.save(new User(username, username + "@example.com",
+        return createUserInOrg(username, DEFAULT_ORG_ID);
+    }
+
+    private User createUserInOrg(String username, UUID orgId) {
+        User saved = userRepository.save(new User(username, username + "@example.com",
             passwordEncoder.encode("Password1!")));
+        if (orgId != null) {
+            orgMembershipRepository.save(new OrganizationMembership(orgId, saved.getId(), OrgRole.MEMBER));
+        }
+        return saved;
     }
 
     private String loginAs(String username) {
@@ -99,5 +114,28 @@ class UserSearchControllerIntegrationTest {
             "/api/users/search?q=user", HttpMethod.GET,
             new HttpEntity<>(headers(cookie)), Map.class);
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, limited.getStatusCode());
+    }
+
+    @Test
+    void search_scopesResultsToCallersOrgAndEscapesWildcards() {
+        createUser("alice_in_org");
+        createUserInOrg("alice_other_org", UUID.randomUUID());
+        createUser("al_underscore");
+        createUser("alXunderscore");
+        String cookie = loginAs("alice_in_org");
+
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        ResponseEntity<List> orgScoped = restTemplate.exchange(
+            "/api/users/search?q=alice", HttpMethod.GET,
+            new HttpEntity<>(headers(cookie)), List.class);
+        assertEquals(HttpStatus.OK, orgScoped.getStatusCode());
+        assertEquals(1, orgScoped.getBody().size());
+
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        ResponseEntity<List> wildcardEscaped = restTemplate.exchange(
+            "/api/users/search?q=al_", HttpMethod.GET,
+            new HttpEntity<>(headers(cookie)), List.class);
+        assertEquals(HttpStatus.OK, wildcardEscaped.getStatusCode());
+        assertEquals(1, wildcardEscaped.getBody().size());
     }
 }

@@ -4,10 +4,12 @@
 // Profile management (identity + password + read-only account meta), then
 // session + connection details, with a sign-out action.
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { LogOut, Copy, Check, Loader2 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { cn } from '../../lib/utils';
+import { formatDate, formatDateTime } from '../../lib/format';
+import { useCopyToClipboard } from '../../hooks/useCopyToClipboard';
 import { Button, Card, Input, FormField } from '../ui';
 import { PageHeader } from './PageHeader';
 import { SERVER_ROOT_URL } from '../../lib/serverConfig';
@@ -40,18 +42,6 @@ function validatePassword(password: string): string | null {
   return null;
 }
 
-function formatDate(iso?: string): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString();
-}
-
-function formatDateTime(iso?: string): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
-}
-
 function Row({
   label,
   value,
@@ -61,22 +51,7 @@ function Row({
   value: string;
   copyable?: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    if (!copied) return;
-    const t = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(t);
-  }, [copied]);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-    } catch {
-      /* no-op */
-    }
-  };
+  const { copied, copy } = useCopyToClipboard(1500);
 
   return (
     <div className="flex items-center justify-between gap-4 py-2.5 border-b border-hairline last:border-b-0">
@@ -87,7 +62,7 @@ function Row({
           <Button
             variant="ghost"
             size="sm"
-            onClick={handleCopy}
+            onClick={() => { void copy(value); }}
             className={cn(copied && 'text-success hover:text-success')}
             title="Copy value"
           >
@@ -110,7 +85,7 @@ function QuietChip({ children }: { children: React.ReactNode }) {
 }
 
 /** Identity form + password change + read-only meta, driven by /users/me/profile. */
-function ProfileSection() {
+function ProfileSection({ onProfileLoaded }: { onProfileLoaded?: (profile: UserProfile) => void }) {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loadError, setLoadError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -142,6 +117,7 @@ function ProfileSection() {
         setProfile(res.data);
         setDisplayName(res.data.displayName ?? '');
         setEmail(res.data.email);
+        onProfileLoaded?.(res.data);
       })
       .catch((err) => {
         if (!cancelled) setLoadError(errorMessage(err, 'Could not load your profile.'));
@@ -152,7 +128,7 @@ function ProfileSection() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [onProfileLoaded]);
 
   const dirty =
     profile !== null &&
@@ -173,6 +149,7 @@ function ProfileSection() {
       setProfile(res.data);
       setDisplayName(res.data.displayName ?? '');
       setEmail(res.data.email);
+      onProfileLoaded?.(res.data);
       setProfileSaved(true);
     } catch (err) {
       if (errorStatus(err) === 409) {
@@ -370,6 +347,10 @@ function ProfileSection() {
 
 export function SettingsView() {
   const { currentUser, logout } = useAuth();
+  const [savedEmail, setSavedEmail] = useState<string | null>(null);
+  const handleProfileLoaded = useCallback((p: UserProfile) => {
+    setSavedEmail(p.email);
+  }, []);
 
   return (
     <div className="flex-1 flex flex-col h-screen overflow-hidden bg-canvas text-fg font-sans">
@@ -379,16 +360,16 @@ export function SettingsView() {
         <div className="mx-auto w-full max-w-[1400px] px-6 py-6 md:px-10">
           <div className="max-w-3xl flex flex-col gap-6">
             {/* Profile — identity, password, account meta */}
-            <ProfileSection />
+            <ProfileSection onProfileLoaded={handleProfileLoaded} />
 
             {/* Account + connection details — one card, hairline-divided rows */}
             <Card padding="lg">
               <Row label="Username" value={currentUser?.username || '—'} />
-              <Row label="Email" value={currentUser?.email || '—'} />
+              <Row label="Email" value={savedEmail || currentUser?.email || '—'} />
               <Row label="Server address" value={SERVER_ROOT_URL} copyable />
               <Row label="Connect a device" value={`--server ${SERVER_ROOT_URL}`} copyable />
               <div className="flex justify-end pt-4">
-                <Button variant="secondary" onClick={logout}>
+                <Button variant="secondary" onClick={() => { void logout(); }}>
                   <LogOut strokeWidth={1.5} className="w-4 h-4" />
                   Sign out
                 </Button>

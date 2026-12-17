@@ -264,6 +264,7 @@ export const TrainSection: React.FC<TrainSectionProps> = ({
         trainingArm: c.trainingArm,
         grpcTls: c.grpcTls,
         grpcServerCertPem: c.grpcServerCertPem ?? undefined,
+        grpcServerCertFingerprint: c.grpcServerCertFingerprint ?? undefined,
         runId: c.runId ?? undefined,
         contractState: c.contractState ?? undefined,
         executionContract: c.executionContract ?? undefined,

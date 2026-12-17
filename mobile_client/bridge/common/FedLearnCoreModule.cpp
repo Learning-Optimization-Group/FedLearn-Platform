@@ -281,6 +281,7 @@ RegisterResult FedLearnCoreModule::doRegister(const std::string& serverAddress,
   cfg.useTls = useTls;
   // Server trust: the FL server's certificate from enrollment, else a file pinned on the device, if any.
   cfg.caCertPem = serverCertPem;
+  cfg.caFingerprint = expectedCaFingerprint_;
   const std::string pinnedCa = dataDir_ + "/certs/ca.pem";
   if (serverCertPem.empty() && certFileExists(pinnedCa)) {
     cfg.caCertPath = pinnedCa;
@@ -384,6 +385,9 @@ RoundResult FedLearnCoreModule::doRunDeComFLRound(const std::string& runId, cons
   auto flight = roundFlight_.acquire();
   std::lock_guard<std::mutex> lk(stateMutex_);
   requireReady();
+  const DeviceMetrics metrics = doGetDeviceMetrics();
+  const std::string& thermal = !metrics.thermalState.empty() ? metrics.thermalState : currentThermalState_;
+  fedlearn::configureExecutorchThermalThreads(thermal);
   const auto t0 = std::chrono::steady_clock::now();
   if (!cfg.dropoutRates.empty() || !cfg.batchNormFeatures.empty()) {
     throw std::runtime_error("a zeroth-order round draws no dropout masks and updates no BatchNorm statistics");
@@ -417,6 +421,9 @@ RoundResult FedLearnCoreModule::doRunFedAvgRound(const std::string& runId, const
   auto flight = roundFlight_.acquire();
   std::lock_guard<std::mutex> lk(stateMutex_);
   requireReady();
+  const DeviceMetrics metrics = doGetDeviceMetrics();
+  const std::string& thermal = !metrics.thermalState.empty() ? metrics.thermalState : currentThermalState_;
+  fedlearn::configureExecutorchThermalThreads(thermal);
   const auto t0 = std::chrono::steady_clock::now();
 #ifdef FEDLEARN_HAS_TRAINING
   if (trainableModel_) {
@@ -545,6 +552,17 @@ DeviceMetrics FedLearnCoreModule::doGetDeviceMetrics() {
   return d;
 }
 
+uint32_t FedLearnCoreModule::doSetThermalState(const std::string& thermalState) {
+  std::lock_guard<std::mutex> lk(stateMutex_);
+  currentThermalState_ = thermalState.empty() ? "NOMINAL" : thermalState;
+  return fedlearn::configureExecutorchThermalThreads(currentThermalState_);
+}
+
+void FedLearnCoreModule::doSetExpectedCaFingerprint(const std::string& caFingerprint) {
+  std::lock_guard<std::mutex> lk(stateMutex_);
+  expectedCaFingerprint_ = caFingerprint;
+}
+
 std::string FedLearnCoreModule::doStageBundleFile(const std::string& filename,
                                                   const std::string& base64Data,
                                                   const std::string& expectedSha256) {
@@ -576,6 +594,90 @@ std::string FedLearnCoreModule::doStageBundleFile(const std::string& filename,
   f.flush();
   if (!f) throw std::runtime_error("stageBundleFile: write failed for " + path);
   return path;
+}
+
+std::string FedLearnCoreModule::doStageBundleFileChunk(const std::string& filename,
+                                                        const std::string& chunkBase64,
+                                                        int chunkIndex,
+                                                        int totalChunks,
+                                                        const std::string& expectedSha256) {
+  std::string name = filename;
+  const auto slash = name.find_last_of("/\\");
+  if (slash != std::string::npos) name = name.substr(slash + 1);
+  if (name.empty() || name == "." || name == "..") {
+    throw std::runtime_error("stageBundleFileChunk: invalid filename");
+  }
+  if (expectedSha256.empty()) {
+    throw std::runtime_error("stageBundleFileChunk: no expected sha256 declared for " + name);
+  }
+  if (totalChunks < 1 || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    throw std::runtime_error("stageBundleFileChunk: invalid chunk bounds for " + name);
+  }
+
+  const std::string bytes = base64Decode(chunkBase64);
+  const std::string dir = dataDir_ + "/bundle";
+  ::mkdir(dir.c_str(), 0700);  // idempotent; ignore EEXIST
+  const std::string partPath = dir + "/." + name + ".part";
+  const std::string finalPath = dir + "/" + name;
+
+  std::lock_guard<std::mutex> lk(stagingMutex_);
+  auto resetSession = [&](const std::string& msg) -> void {
+    activeStaging_.erase(name);
+    std::remove(partPath.c_str());
+    throw std::runtime_error(msg);
+  };
+
+  if (chunkIndex == 0) {
+    StagingSession session;
+    session.partPath = partPath;
+    session.expectedSha256 = expectedSha256;
+    session.nextChunk = 0;
+    session.totalChunks = totalChunks;
+    activeStaging_[name] = std::move(session);
+  }
+
+  auto it = activeStaging_.find(name);
+  if (it == activeStaging_.end()) {
+    std::remove(partPath.c_str());
+    throw std::runtime_error("stageBundleFileChunk: missing chunk 0 session for " + name);
+  }
+  StagingSession& session = it->second;
+  if (session.nextChunk != chunkIndex || session.totalChunks != totalChunks ||
+      !hexDigestEquals(session.expectedSha256, expectedSha256)) {
+    resetSession("stageBundleFileChunk: out-of-order or mismatched chunk metadata for " + name);
+  }
+
+  const std::ios::openmode mode =
+      std::ios::binary | (chunkIndex == 0 ? std::ios::trunc : std::ios::app);
+  {
+    std::ofstream f(partPath, mode);
+    if (!f) resetSession("stageBundleFileChunk: cannot open " + partPath);
+    if (!bytes.empty()) {
+      f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    f.flush();
+    if (!f) resetSession("stageBundleFileChunk: write failed for " + partPath);
+  }
+
+  session.hasher.update(bytes);
+  session.nextChunk = chunkIndex + 1;
+
+  if (chunkIndex + 1 < totalChunks) {
+    return std::string();
+  }
+
+  const std::string actual = session.hasher.hexDigest();
+  activeStaging_.erase(it);
+  if (!hexDigestEquals(actual, expectedSha256)) {
+    std::remove(partPath.c_str());
+    throw std::runtime_error("stageBundleFileChunk: sha256 mismatch for " + name + " (expected " +
+                             expectedSha256 + ", got " + actual + ")");
+  }
+  if (std::rename(partPath.c_str(), finalPath.c_str()) != 0) {
+    std::remove(partPath.c_str());
+    throw std::runtime_error("stageBundleFileChunk: atomic rename failed for " + finalPath);
+  }
+  return finalPath;
 }
 
 // ============================================================================
@@ -757,6 +859,17 @@ jsi::Value FedLearnCoreModule::stageBundleFile(jsi::Runtime& rt, jsi::String fil
       [](jsi::Runtime& r, const std::string& p) { return jsi::String::createFromUtf8(r, p); });
 }
 
+jsi::Value FedLearnCoreModule::stageBundleFileChunk(jsi::Runtime& rt, jsi::String filename,
+                                                    jsi::String chunkBase64, double chunkIndex,
+                                                    double totalChunks, jsi::String expectedSha256) {
+  std::string name = filename.utf8(rt), b64 = chunkBase64.utf8(rt), sha = expectedSha256.utf8(rt);
+  const int idx = static_cast<int>(chunkIndex);
+  const int total = static_cast<int>(totalChunks);
+  return runOnWorker(
+      rt, [this, name, b64, idx, total, sha]() { return doStageBundleFileChunk(name, b64, idx, total, sha); },
+      [](jsi::Runtime& r, const std::string& p) { return jsi::String::createFromUtf8(r, p); });
+}
+
 jsi::Value FedLearnCoreModule::loadModel(jsi::Runtime& rt, jsi::String modelPath,
                                          jsi::String expectedSha256) {
   std::string path = modelPath.utf8(rt), sha = expectedSha256.utf8(rt);
@@ -839,6 +952,20 @@ jsi::Value FedLearnCoreModule::getDeviceMetrics(jsi::Runtime& rt) {
   return runOnWorker(
       rt, [this]() { return doGetDeviceMetrics(); },
       [](jsi::Runtime& r, const DeviceMetrics& v) { return toJs(r, v); });
+}
+
+jsi::Value FedLearnCoreModule::setThermalState(jsi::Runtime& rt, jsi::String thermalState) {
+  std::string state = thermalState.utf8(rt);
+  return runOnWorker(
+      rt, [this, state]() { return static_cast<double>(doSetThermalState(state)); },
+      [](jsi::Runtime&, const double& count) { return jsi::Value(count); });
+}
+
+jsi::Value FedLearnCoreModule::setExpectedCaFingerprint(jsi::Runtime& rt, jsi::String caFingerprint) {
+  std::string fp = caFingerprint.utf8(rt);
+  return runOnWorker(
+      rt, [this, fp]() { doSetExpectedCaFingerprint(fp); return true; },
+      [](jsi::Runtime&, const bool&) { return jsi::Value::undefined(); });
 }
 
 }  // namespace fedlearn::bridge

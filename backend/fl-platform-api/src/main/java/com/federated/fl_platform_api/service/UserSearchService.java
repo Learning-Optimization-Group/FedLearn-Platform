@@ -1,11 +1,16 @@
 package com.federated.fl_platform_api.service;
 
 import com.federated.fl_platform_api.dto.UserSearchResultDto;
+import com.federated.fl_platform_api.model.OrganizationMembership;
+import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
+import com.federated.fl_platform_api.security.OrgScope;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Clock;
@@ -15,6 +20,9 @@ import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -23,6 +31,8 @@ public class UserSearchService {
 
     @Autowired private UserRepository userRepository;
     @Autowired private AuthorizationService authz;
+    @Autowired(required = false) private OrganizationMembershipRepository orgMembershipRepository;
+    @Autowired(required = false) private OrgScope orgScope;
 
     private static final int MIN_QUERY_LENGTH = 2;
     private static final int MAX_RESULTS = 20;
@@ -62,14 +72,49 @@ public class UserSearchService {
         }
         if (query == null || query.length() < MIN_QUERY_LENGTH) return Collections.emptyList();
 
-        return userRepository
-            .findByUsernameStartingWithIgnoreCaseOrderByUsernameAsc(query, PageRequest.of(0, MAX_RESULTS))
-            .stream().map(u -> {
-                UserSearchResultDto d = new UserSearchResultDto();
-                d.setId(u.getId());
-                d.setUsername(u.getUsername());
-                return d;
-            }).collect(Collectors.toList());
+        String prefixPattern = escapeLike(query.toLowerCase(Locale.ROOT)) + "%";
+        PageRequest page = PageRequest.of(0, MAX_RESULTS);
+        List<User> matches;
+        if (authz.isPlatformAdmin() || isUnrestrictedRequestScope()) {
+            matches = userRepository.searchByUsernamePrefix(prefixPattern, page);
+        } else {
+            Set<UUID> callerOrgIds = resolveCallerOrgIds(callerId);
+            if (callerOrgIds.isEmpty()) {
+                return Collections.emptyList();
+            }
+            matches = userRepository.searchByUsernamePrefixInOrgs(prefixPattern, callerOrgIds, page);
+        }
+
+        return matches.stream().map(u -> {
+            UserSearchResultDto d = new UserSearchResultDto();
+            d.setId(u.getId());
+            d.setUsername(u.getUsername());
+            return d;
+        }).collect(Collectors.toList());
+    }
+
+    private boolean isUnrestrictedRequestScope() {
+        return orgScope != null
+                && RequestContextHolder.getRequestAttributes() != null
+                && orgScope.isUnrestricted();
+    }
+
+    private Set<UUID> resolveCallerOrgIds(Long callerId) {
+        if (orgScope != null && RequestContextHolder.getRequestAttributes() != null) {
+            return orgScope.visibleOrgIds();
+        }
+        if (orgMembershipRepository == null) {
+            return Collections.emptySet();
+        }
+        return orgMembershipRepository.findByUserId(callerId).stream()
+                .map(OrganizationMembership::getOrgId)
+                .collect(Collectors.toSet());
+    }
+
+    private static String escapeLike(String value) {
+        return value.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
     }
 
     private boolean consumeToken(Long callerId) {

@@ -59,6 +59,7 @@ jest.mock('../lib/nativeCore', () => {
     __esModule: true,
     ...actual,
     isNativeCoreAvailable: jest.fn(),
+    isNativeSecAggMaskingSupported: jest.fn(),
     default: {
       loadModel: jest.fn(),
       setModelManifest: jest.fn(),
@@ -101,37 +102,70 @@ beforeEach(() => {
 });
 
 describe('Mobile LightSecAgg — capability gating and execution path', () => {
-  test('supported DeComFL configuration does not trip refusal when native core is available', async () => {
+  test('production nativeCore.isNativeSecAggMaskingSupported fails closed (returns false)', () => {
+    const actual = jest.requireActual<typeof import('../lib/nativeCore')>('../lib/nativeCore');
+    expect(actual.isNativeSecAggMaskingSupported()).toBe(false);
+  });
+
+  test('fails closed on secure-aggregation DeComFL when native masking is unsupported even if native core is present', async () => {
     jest.mocked(nativeCoreModule.isNativeCoreAvailable).mockReturnValue(true);
+    jest.mocked(nativeCoreModule.isNativeSecAggMaskingSupported).mockReturnValue(false);
 
-    // With native core available, DeComFL with secureAggregation=true passes the legacy refusal guard
-    // and proceeds to contract resolution (which throws ExecutionContractRefusedError because no contract is attached)
     await expect(runTrainingLoop(joinedRun({ secureAggregation: true }), hooks))
-      .rejects.toBeInstanceOf(ExecutionContractRefusedError);
-
-    // It did NOT reject with MobileSecureAggregationUnsupportedError!
+      .rejects.toBeInstanceOf(MobileSecureAggregationUnsupportedError);
     expect(provisionTrainingBundle).not.toHaveBeenCalled();
   });
 
-  test('unsupported dense weight first-order configuration still refuses explicitly', async () => {
+  test('execution contract gate refuses SECAGG_LIGHTSECAGG_SCALAR for DeComFL when native masking is unsupported', () => {
     jest.mocked(nativeCoreModule.isNativeCoreAvailable).mockReturnValue(true);
+    jest.mocked(nativeCoreModule.isNativeSecAggMaskingSupported).mockReturnValue(false);
 
-    // First-order weight updates cannot use scalar LightSecAgg, so it must refuse
+    const contract = decomfl();
+    if (contract.security) {
+      contract.security.secureAggregation = SecureAggregation.SECAGG_LIGHTSECAGG_SCALAR;
+      contract.security.secureAggThreshold = 2;
+    }
+
+    const decision = projectContract(contract, 'valid-hash-1234');
+    expect(decision.kind).toBe('refuse');
+    if (decision.kind === 'refuse') {
+      expect(decision.code).toBe('UNSUPPORTED_SECURITY');
+    }
+  });
+
+  test('supported DeComFL configuration proceeds past SecAgg guard only when native core and masking are supported', async () => {
+    jest.mocked(nativeCoreModule.isNativeCoreAvailable).mockReturnValue(true);
+    jest.mocked(nativeCoreModule.isNativeSecAggMaskingSupported).mockReturnValue(true);
+
+    // With both native core and native SecAgg masking supported, DeComFL proceeds to contract resolution
+    // (which throws ExecutionContractRefusedError because no contract is attached).
+    await expect(runTrainingLoop(joinedRun({ secureAggregation: true }), hooks))
+      .rejects.toBeInstanceOf(ExecutionContractRefusedError);
+
+    expect(provisionTrainingBundle).not.toHaveBeenCalled();
+  });
+
+  test('unsupported dense weight first-order configuration still refuses explicitly even when masking is enabled', async () => {
+    jest.mocked(nativeCoreModule.isNativeCoreAvailable).mockReturnValue(true);
+    jest.mocked(nativeCoreModule.isNativeSecAggMaskingSupported).mockReturnValue(true);
+
     await expect(
       runTrainingLoop(joinedRun({ secureAggregation: true, firstOrderSupported: true }), hooks),
     ).rejects.toBeInstanceOf(MobileSecureAggregationUnsupportedError);
   });
 
-  test('when native core is unavailable, even DeComFL secure aggregation refuses safely', async () => {
+  test('when native core is unavailable, DeComFL secure aggregation refuses safely', async () => {
     jest.mocked(nativeCoreModule.isNativeCoreAvailable).mockReturnValue(false);
+    jest.mocked(nativeCoreModule.isNativeSecAggMaskingSupported).mockReturnValue(true);
 
     await expect(
       runTrainingLoop(joinedRun({ secureAggregation: true }), hooks),
     ).rejects.toBeInstanceOf(MobileSecureAggregationUnsupportedError);
   });
 
-  test('execution contract gate accepts SECAGG_LIGHTSECAGG_SCALAR for DeComFL when native core is present', () => {
+  test('execution contract gate accepts SECAGG_LIGHTSECAGG_SCALAR for DeComFL when both native core and masking are present', () => {
     jest.mocked(nativeCoreModule.isNativeCoreAvailable).mockReturnValue(true);
+    jest.mocked(nativeCoreModule.isNativeSecAggMaskingSupported).mockReturnValue(true);
 
     const contract = decomfl();
     if (contract.security) {
@@ -145,6 +179,7 @@ describe('Mobile LightSecAgg — capability gating and execution path', () => {
 
   test('execution contract gate refuses SECAGG_LIGHTSECAGG_SCALAR for first-order full-weight strategies', () => {
     jest.mocked(nativeCoreModule.isNativeCoreAvailable).mockReturnValue(true);
+    jest.mocked(nativeCoreModule.isNativeSecAggMaskingSupported).mockReturnValue(true);
 
     const contract = golden();
     if (contract.security) {

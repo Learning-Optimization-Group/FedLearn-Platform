@@ -181,6 +181,16 @@ export interface Spec extends TurboModule {
   // DECODED bytes and rejects on mismatch BEFORE anything is written, so a tampered/corrupted bundle
   // file is never staged (MO-7 — covers inputs.f32/targets.i64, which loadModel never re-checks).
   stageBundleFile(filename: string, base64Data: string, expectedSha256: string): Promise<string>;
+  // Stream a bundle binary in bounded base64 chunks (index 0..totalChunks-1) into app-private
+  // storage. Chunk 0 initializes a temporary .part file; the final chunk verifies SHA-256 and
+  // atomically promotes to dataDir/bundle/<filename>, returning its path (empty string for earlier chunks).
+  stageBundleFileChunk(
+    filename: string,
+    chunkBase64: string,
+    chunkIndex: number,
+    totalChunks: number,
+    expectedSha256: string,
+  ): Promise<string>;
 
   // ---- one round (the bridge runs ONE round per call; the RN layer loops + checks deadline) ----
   runDeComFLRound(runId: string, config: RoundConfig): Promise<RoundResult>;
@@ -192,23 +202,21 @@ export interface Spec extends TurboModule {
   // ---- inference (Model Testing screen) — REAL softmax, not exp(-loss) (C5 §3) ----
   infer(inputJson: string): Promise<InferResult>;
 
-  // ---- telemetry ----
+  // ---- telemetry & thermal runtime tuning ----
   getDeviceMetrics(): Promise<DeviceMetrics>;
+  // Configure ExecuTorch pthreadpool worker budget ('NOMINAL'|'FAIR'|'SERIOUS'|'CRITICAL').
+  // Resolves with active thread count (0 if threadpool support is not linked).
+  setThermalState(thermalState: string): Promise<number>;
+  // Pin expected server SHA-256 hex DER fingerprint prior to registerClient (fail closed on mismatch).
+  setExpectedCaFingerprint(caFingerprint: string): Promise<void>;
 
-  // ---- LightSecAgg arithmetic and secret sharing ----
-  computeLightSecAggShares(
-    secret: ReadonlyArray<number>,
-    numShares: number,
-    threshold: number,
-    scale?: number
-  ): Promise<ReadonlyArray<ReadonlyArray<number>>>;
-  aggregateLightSecAggShares(
-    shares: ReadonlyArray<ReadonlyArray<number>>
-  ): Promise<ReadonlyArray<number>>;
+  // LightSecAgg share arithmetic is not part of this module: FedLearnCoreModule has no such methods, and
+  // codegen requires every method declared here to exist in C++. src/lib/lightSecAgg.ts computes shares in
+  // TypeScript.
 }
 
 // The native C++ TurboModule is only registered on builds that actually compiled the FL core (Android
-// with LIBTORCH_DIR, or a future real iOS port — MO-14). getEnforcing() throws SYNCHRONOUSLY at module
+// with ExecuTorch, or iOS with FEDLEARN_NATIVE_IOS=1 — MO-14). getEnforcing() throws SYNCHRONOUSLY at module
 // load when the module is absent, which crashed the whole JS bundle at launch on the iOS scaffold. get()
 // returns null instead, so importing this module is always safe; availability is surfaced via
 // isNativeCoreAvailable() so the UI can disable training instead of crashing (MO-5).
@@ -241,13 +249,14 @@ const fallbackCore: Spec = {
   loadModel: unavailable,
   setTrainingDataFromFiles: unavailable,
   stageBundleFile: unavailable,
+  stageBundleFileChunk: unavailable,
   runDeComFLRound: unavailable,
   runFedAvgRound: unavailable,
   qualifyTrainable: unavailable,
   infer: unavailable,
   getDeviceMetrics: unavailable,
-  computeLightSecAggShares: unavailable,
-  aggregateLightSecAggShares: unavailable,
+  setThermalState: unavailable,
+  setExpectedCaFingerprint: unavailable,
 };
 
 export default nativeModule ?? fallbackCore;

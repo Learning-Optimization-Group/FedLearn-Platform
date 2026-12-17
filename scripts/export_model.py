@@ -151,12 +151,8 @@ def _sha256(path: Path) -> str:
 
 def build_recipe_model(recipe_key: str) -> tuple[torch.nn.Module, int]:
     """Return (eval model on CPU, num_classes) for a recipe key. Uses the backend recipe catalog as
-    the single source of truth. Handles the off-catalog BLOOD_CNN and the non-functional CNN by name."""
+    the single source of truth. Handles the off-catalog BLOOD_CNN by name."""
     key = recipe_key.upper()
-    if key == "CNN":
-        # CNN's model lives in init_model.py (CnnNet), not recipes.py (it isn't is_functional).
-        import init_model
-        return init_model.CnnNet().eval(), 10
     if key == "BLOOD_CNN":
         # functional but deliberately off-catalog (recipes.py:364) -> get_recipe() raises; build directly.
         return recipes.build_blood_cnn().eval(), 8

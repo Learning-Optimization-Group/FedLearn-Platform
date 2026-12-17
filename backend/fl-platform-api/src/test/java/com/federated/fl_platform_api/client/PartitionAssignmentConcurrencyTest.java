@@ -42,6 +42,7 @@ class PartitionAssignmentConcurrencyTest {
     @Autowired ClientApiService clientApiService;
     @Autowired ProjectRepository projectRepository;
     @Autowired UserRepository userRepository;
+    @Autowired OrganizationMembershipRepository orgMembershipRepository;
     @Autowired ProjectMembershipRepository membershipRepository;
     @Autowired RunRepository runRepository;
     @Autowired PasswordEncoder passwordEncoder;
@@ -49,8 +50,10 @@ class PartitionAssignmentConcurrencyTest {
 
     @Test
     void concurrentConnections_yieldDistinctPartitionIds() throws Exception {
+        UUID defaultOrg = UUID.fromString("00000000-0000-0000-0000-000000000001");
         User owner = userRepository.save(new User("owner_p", "owner_p@example.com",
             passwordEncoder.encode("Password1!")));
+        orgMembershipRepository.save(new OrganizationMembership(defaultOrg, owner.getId(), OrgRole.OWNER));
         Project p = new Project();
         p.setName("conc-" + System.nanoTime());
         p.setModelType("CNN-CIFAR10");
@@ -58,7 +61,7 @@ class PartitionAssignmentConcurrencyTest {
         p.setStatus("RUNNING");
         p.setServerPort(50000);
         p.setUser(owner);
-        p.setOrgId(UUID.fromString("00000000-0000-0000-0000-000000000001"));
+        p.setOrgId(defaultOrg);
         p.setVisibility(ProjectVisibility.PRIVATE);
         projectRepository.saveAndFlush(p);
 
@@ -87,6 +90,7 @@ class PartitionAssignmentConcurrencyTest {
         for (int i = 0; i < n; i++) {
             User u = userRepository.save(new User("c" + i,
                 "c" + i + "@example.com", passwordEncoder.encode("Password1!")));
+            orgMembershipRepository.save(new OrganizationMembership(defaultOrg, u.getId(), OrgRole.MEMBER));
             membershipRepository.save(new ProjectMembership(
                 p, u, MembershipRole.CLIENT, JoinedVia.OWNER_ADD, owner));
             clients.add(u);

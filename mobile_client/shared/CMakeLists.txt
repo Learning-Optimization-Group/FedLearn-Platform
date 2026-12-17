@@ -28,11 +28,13 @@ if(FEDLEARN_BUILD_TRAINING)
   target_compile_definitions(fedlearn_core PUBLIC FEDLEARN_HAS_TRAINING)
 endif()
 
-# Resolve the ExecuTorch static libs out of the host build tree.
-set(_et_libs
+# Resolve the ExecuTorch static libs out of the host/cross-compiled build tree.
+# Prefer optimized CPU kernels + cpublas + pthreadpool when ExecuTorch was built with
+# EXECUTORCH_BUILD_KERNELS_OPTIMIZED=ON (Android arm64 & Linux parity CI), and fall back cleanly to
+# portable_ops_lib + portable_kernels on macOS host / non-optimized builds.
+set(_et_core_libs
   executorch
   executorch_core            # runtime_init / register_kernels / dim-order utils live here
-  portable_kernels
   extension_data_loader
   extension_flat_tensor
   extension_tensor
@@ -40,31 +42,103 @@ set(_et_libs
 # TrainingModule extends extension Module and pulls in the named-data-map (MergedDataMap); the
 # training extension itself supplies execute_forward_backward + the optimizer surface.
 if(FEDLEARN_BUILD_TRAINING)
-  list(APPEND _et_libs extension_training extension_module extension_named_data_map)
+  list(APPEND _et_core_libs extension_training extension_module extension_named_data_map)
 endif()
+
+set(_et_search_suffixes
+  .
+  lib
+  configurations
+  kernels/portable
+  kernels/portable/cpu/util
+  kernels/optimized
+  extension/data_loader
+  extension/flat_tensor
+  extension/tensor
+  extension/threadpool
+  extension/training
+  extension/module
+  extension/named_data_map
+  backends/xnnpack/third-party/pthreadpool
+  backends/xnnpack/third-party/cpuinfo
+)
+
 set(_resolved "")
-foreach(_lib IN LISTS _et_libs)
+foreach(_lib IN LISTS _et_core_libs)
   find_library(ET_LIB_${_lib} NAMES ${_lib} lib${_lib}
-    PATHS "${ET_BUILD}"
-    PATH_SUFFIXES . lib kernels/portable extension/data_loader extension/flat_tensor extension/tensor
-                  extension/training extension/module extension/named_data_map
-    NO_DEFAULT_PATH REQUIRED)
+    PATHS "${ET_BUILD}" PATH_SUFFIXES ${_et_search_suffixes} NO_DEFAULT_PATH REQUIRED)
   list(APPEND _resolved "${ET_LIB_${_lib}}")
 endforeach()
 
-# portable_ops_lib registers kernels via static initializers — whole-archive so they survive
-# into the final executable (else the runtime reports "operator not found"). PUBLIC so test
-# executables linking fedlearn_core inherit the force-load.
-find_library(ET_PORTABLE_OPS_LIB NAMES portable_ops_lib libportable_ops_lib
-  PATHS "${ET_BUILD}" PATH_SUFFIXES . lib kernels/portable NO_DEFAULT_PATH REQUIRED)
-# libexecutorch registers the prim ops the same way (kernels/prim_ops/register_prim_ops.cpp:
-# executorch_prim::et_view, aten::sym_size and the scalar arithmetic a program with a dynamic shape or a flatten
-# emits). Nothing references them by symbol, so without the force-load the linker drops them and a program that
-# needs one fails to load with OperatorMissing (error 20). TinyNet and the MLP needed none; the CNN's flatten does.
-if(APPLE)
-  set(_force_ops "-Wl,-force_load,${ET_PORTABLE_OPS_LIB}" "-Wl,-force_load,${ET_LIB_executorch}")
+# Optional kernel utility & optimized CPU/BLAS/threadpool archives.
+foreach(_opt_lib IN ITEMS
+    optimized_native_cpu_ops_lib
+    optimized_kernels
+    cpublas
+    eigen_blas
+    optimized_portable_kernels
+    portable_kernels
+    kernels_util_all_deps
+    extension_threadpool
+    pthreadpool
+    cpuinfo
+    cpuinfo_internals)
+  find_library(ET_LIB_${_opt_lib} NAMES ${_opt_lib} lib${_opt_lib}
+    PATHS "${ET_BUILD}" PATH_SUFFIXES ${_et_search_suffixes} NO_DEFAULT_PATH)
+endforeach()
+
+if(ET_LIB_optimized_native_cpu_ops_lib AND ET_LIB_optimized_kernels AND ET_LIB_cpublas)
+  # Register the merged optimized+portable operator table (never force-load portable_ops_lib too,
+  # and never link both optimized_portable_kernels and portable_kernels together).
+  set(_et_ops_archive "${ET_LIB_optimized_native_cpu_ops_lib}")
+  list(APPEND _resolved "${ET_LIB_optimized_kernels}" "${ET_LIB_cpublas}")
+  if(ET_LIB_eigen_blas)
+    list(APPEND _resolved "${ET_LIB_eigen_blas}")
+  endif()
+  if(ET_LIB_optimized_portable_kernels)
+    list(APPEND _resolved "${ET_LIB_optimized_portable_kernels}")
+  elseif(ET_LIB_portable_kernels)
+    list(APPEND _resolved "${ET_LIB_portable_kernels}")
+  else()
+    message(FATAL_ERROR "fedlearn_core: neither optimized_portable_kernels nor portable_kernels found in ${ET_BUILD}")
+  endif()
+  message(STATUS "fedlearn_core: linking optimized CPU kernels + cpublas (${_et_ops_archive})")
 else()
-  set(_force_ops "-Wl,--whole-archive" "${ET_PORTABLE_OPS_LIB}" "${ET_LIB_executorch}" "-Wl,--no-whole-archive")
+  find_library(ET_PORTABLE_OPS_LIB NAMES portable_ops_lib libportable_ops_lib
+    PATHS "${ET_BUILD}" PATH_SUFFIXES . lib kernels/portable NO_DEFAULT_PATH REQUIRED)
+  if(NOT ET_LIB_portable_kernels)
+    message(FATAL_ERROR "fedlearn_core: portable_kernels not found in ${ET_BUILD}")
+  endif()
+  set(_et_ops_archive "${ET_PORTABLE_OPS_LIB}")
+  list(APPEND _resolved "${ET_LIB_portable_kernels}")
+  message(STATUS "fedlearn_core: linking portable CPU kernels (${_et_ops_archive})")
+endif()
+
+if(ET_LIB_kernels_util_all_deps)
+  list(APPEND _resolved "${ET_LIB_kernels_util_all_deps}")
+endif()
+
+if(ET_LIB_extension_threadpool AND ET_LIB_pthreadpool AND ET_LIB_cpuinfo)
+  list(APPEND _resolved "${ET_LIB_extension_threadpool}" "${ET_LIB_pthreadpool}" "${ET_LIB_cpuinfo}")
+  if(ET_LIB_cpuinfo_internals)
+    list(APPEND _resolved "${ET_LIB_cpuinfo_internals}")
+  endif()
+  target_compile_definitions(fedlearn_core PUBLIC FEDLEARN_HAS_ET_THREADPOOL ET_USE_THREADPOOL)
+  foreach(_tp_inc IN ITEMS
+      "${ET_SRC}/backends/xnnpack/third-party/pthreadpool/include"
+      "${ET_SRC}/backends/xnnpack/third-party/cpuinfo/include")
+    if(EXISTS "${_tp_inc}")
+      target_include_directories(fedlearn_core PRIVATE "${_tp_inc}")
+    endif()
+  endforeach()
+endif()
+
+# The chosen ops_lib + libexecutorch register kernels and prim ops via static initializers — whole-archive so
+# they survive into the final executable (else the runtime reports "operator not found", error 20).
+if(APPLE)
+  set(_force_ops "-Wl,-force_load,${_et_ops_archive}" "-Wl,-force_load,${ET_LIB_executorch}")
+else()
+  set(_force_ops "-Wl,--whole-archive" "${_et_ops_archive}" "${ET_LIB_executorch}" "-Wl,--no-whole-archive")
 endif()
 
 get_filename_component(ET_SRC_PARENT "${ET_SRC}" DIRECTORY)

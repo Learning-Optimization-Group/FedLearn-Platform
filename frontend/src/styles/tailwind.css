@@ -5,4 +5,3 @@
    precedence; theme.css aliases the legacy shadcn names to these Ember tokens. */
 @import "./tokens.css";
 @import "./brand.css";
-@import "./fonts.css";

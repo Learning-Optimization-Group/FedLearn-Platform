@@ -27,7 +27,7 @@ never `torch.save`/pickle.
 - 🔐 **Deterministic safetensors wire** — float32, byte-identical across Python and the mobile C++ core
 - 🧪 **In-process simulator** — thousands of clients in one process, no gRPC and no port pool
 - 🛡️ **Byzantine-robust aggregation** — coordinate-wise median / trimmed mean + norm clipping
-- 🔏 **Central DP** — a from-scratch RDP accountant (no Opacus/TF-Privacy at runtime)
+- 🔏 **Central DP** — zero-Opacus-dependency RDP accountant adapted from Opacus (Apache-2.0, see [NOTICE](../NOTICE); no Opacus/TF-Privacy at runtime)
 - 🤖 **Multi-model** — CNNs, Transformers, LoRA-adapted LLMs
 - 📊 **Non-IID partitioning** — Dirichlet, pathological, shard, IID
 
@@ -232,8 +232,7 @@ on, no secret) fails *closed*. `security/identity.py` additionally pins one toke
 
 ## Privacy
 
-`privacy/dp_accountant.py` is a **from-scratch, pure-Python + numpy** Rényi-DP accountant for the
-Sampled Gaussian Mechanism (Mironov et al., [arXiv:1908.10530](https://arxiv.org/abs/1908.10530)) —
+`privacy/dp_accountant.py` is a **zero-Opacus-dependency, pure-Python + numpy** Rényi-DP accountant adapted from Opacus's Sampled Gaussian Mechanism analysis (Apache-2.0, see [NOTICE](../NOTICE); Mironov et al., [arXiv:1908.10530](https://arxiv.org/abs/1908.10530)) —
 no Opacus or TF-Privacy at runtime. Per-order RDP matches Opacus to ~1e-9; the RDP→(ε, δ) conversion
 uses the classic Mironov (2017) bound rather than the tighter Balle bound, so the reported ε is
 deliberately **conservative** (never under-reports loss).
@@ -268,14 +267,15 @@ Runnable, seeded ε-vs-accuracy and breakdown-point benchmarks live in
 ## Examples
 
 `examples/` holds historical, hand-run federations. **Check the status column before you copy a
-command** — several were committed with an empty `data.py` and do not import.
+command** — `ecg_decomfl_framework_integration/` takes no CLI arguments and runs straight from its
+own directory.
 
 | Example | Status | Notes |
 |---|---|---|
-| `simple_federation/` (MNIST + CNN) | ⚠️ server runs, client **broken** | `run_client.py` raises `SyntaxError: name 'logger' is assigned to before global declaration` |
-| `llm_federation/` (OPT-125M, SuperGLUE CB) | ✅ runs | `run_client.py --help` itself crashes on an unescaped `%` in a help string; passing real flags is fine |
-| `ecg_federation/` (Transformer) | ❌ broken | `data.py` is committed empty → `ImportError: cannot import name 'get_test_loader'` |
-| `ecg_decomfl_central/`, `ecg_decomfl_multiclient/` | ❌ broken | same empty `data.py` |
+| `simple_federation/` (MNIST + CNN) | ✅ runs | the server waits for 2 clients: `python run_server.py`, then `python run_client.py --id 0` and `--id 1` in separate terminals; MNIST downloads to `./data` on first run |
+| `llm_federation/` (OPT-125M, SuperGLUE CB) | ✅ runs | pass `--server_address localhost:50051` on `run_client.py` (its default is an example EC2 IP) |
+| `ecg_federation/` (Transformer) | ✅ runs | uses `ecg_data/ecg.csv` with pure-NumPy peak alignment (no `scipy` dependency) |
+| `ecg_decomfl_central/`, `ecg_decomfl_multiclient/` | ✅ runs | single-process DeComFL simulation (`python run_server.py`; configured via `config.py`) |
 | `ecg_decomfl_framework_integration/` | ⚠️ runs, no CLI | `run_server.py` takes **no** arguments and starts a federation immediately; run it from its own directory |
 | `fot_text_federation/` | ✅ runs | offline Federation-over-Text demo, no network and no LLM (see the FoT note below) |
 

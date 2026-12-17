@@ -88,8 +88,16 @@ class AsyncArtifactAuthenticationIntegrationTest {
         return users.saveAndFlush(new User("async-" + id, id + "@example.invalid", "test-only-unused-hash"));
     }
     private Fixture fixture() throws Exception {
+        return fixture(true);
+    }
+
+    private Fixture fixture(boolean clientInProjectOrg) throws Exception {
         User owner = user();
         User client = user();
+        organizations.saveAndFlush(new OrganizationMembership(ORG, owner.getId(), OrgRole.OWNER));
+        if (clientInProjectOrg) {
+            organizations.saveAndFlush(new OrganizationMembership(ORG, client.getId(), OrgRole.MEMBER));
+        }
         Project project = new Project();
         project.setName("async-artifact-" + UUID.randomUUID());
         project.setUser(owner);
@@ -185,11 +193,13 @@ class AsyncArtifactAuthenticationIntegrationTest {
     @Test
     void unrelatedUserCannotDownloadAnArtifact() throws Exception {
         Fixture fixture = fixture();
-        denied(fixture, authenticated(token(user()), true), HttpStatus.FORBIDDEN);
+        User unrelatedInOrg = user();
+        organizations.saveAndFlush(new OrganizationMembership(ORG, unrelatedInOrg.getId(), OrgRole.MEMBER));
+        denied(fixture, authenticated(token(unrelatedInOrg), true), HttpStatus.NOT_FOUND);
     }
     @Test
     void clientMembershipCannotCrossTheCallersTenantBoundary() throws Exception {
-        Fixture fixture = fixture();
+        Fixture fixture = fixture(false);
         organizations.saveAndFlush(new OrganizationMembership(UUID.randomUUID(), fixture.client().getId(), OrgRole.MEMBER));
         denied(fixture, authenticated(token(fixture.client()), true), HttpStatus.NOT_FOUND);
     }

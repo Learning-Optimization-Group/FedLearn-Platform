@@ -46,7 +46,7 @@ public class InferenceController {
         return ResponseEntity.ok(inferenceService.runInference(projectId, request));
     }
 
-    /** Stream text generation from the given project's LLM; tokens are pushed to /topic/inference/{projectId}. */
+    /** Stream text generation from the given project's LLM; tokens are pushed to /user/{username}/queue/inference. */
     @PostMapping("/{projectId}/generate")
     public ResponseEntity<com.federated.fl_platform_api.dto.GenerationResultDto> generate(
             @PathVariable @NonNull UUID projectId,
@@ -54,9 +54,11 @@ public class InferenceController {
         return ResponseEntity.ok(inferenceService.generate(projectId, request));
     }
 
-    /** Cancel an in-flight generation for the project. Returns {"stopped": true} if one was running. */
+    /** Cancel an in-flight generation owned by the current caller. Returns {"stopped": true} if one was running. */
     @PostMapping("/{projectId}/generate/stop")
-    public ResponseEntity<Map<String, Boolean>> stopGenerate(@PathVariable @NonNull UUID projectId) {
-        return ResponseEntity.ok(Map.of("stopped", inferenceService.stopGeneration(projectId)));
+    public ResponseEntity<Map<String, Boolean>> stopGenerate(
+            @PathVariable @NonNull UUID projectId,
+            @org.springframework.web.bind.annotation.RequestParam(value = "requestId", required = false) String requestId) {
+        return ResponseEntity.ok(Map.of("stopped", inferenceService.stopGeneration(projectId, requestId)));
     }
 }

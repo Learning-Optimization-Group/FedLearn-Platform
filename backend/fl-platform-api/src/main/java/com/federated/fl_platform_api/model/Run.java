@@ -174,6 +174,31 @@ public class Run {
     @Column(name = "intent_data_source", length = 16)
     private TrainingDataSource intentDataSource;
 
+    // V38: central-DP runtime options and strategy-specific hyperparameters.
+    @Column(name = "dp_accountant", length = 16)
+    private String dpAccountant;
+
+    @Column(name = "dp_adjacency", length = 16)
+    private String dpAdjacency;
+
+    @Column(name = "dp_noise_multiplier")
+    private Double dpNoiseMultiplier;
+
+    @Column(name = "dp_sampling_rate")
+    private Double dpSamplingRate;
+
+    @Column(name = "dp_allow_sampled_opt_in", nullable = false)
+    private boolean dpAllowSampledOptIn = false;
+
+    @Column(name = "strict_dp_ledger", nullable = false)
+    private boolean strictDpLedger = false;
+
+    @Column(name = "proximal_mu")
+    private Double proximalMu;
+
+    @Column(name = "server_learning_rate")
+    private Double serverLearningRate;
+
     public UUID getId() { return id; }
     public void setId(UUID id) { this.id = id; }
     public UUID getProjectId() { return projectId; }
@@ -235,6 +260,23 @@ public class Run {
     public void setSecureAggregation(boolean secureAggregation) { this.secureAggregation = secureAggregation; }
     public Integer getSecureAggThreshold() { return secureAggThreshold; }
     public void setSecureAggThreshold(Integer secureAggThreshold) { this.secureAggThreshold = secureAggThreshold; }
+
+    public String getDpAccountant() { return dpAccountant; }
+    public void setDpAccountant(String dpAccountant) { this.dpAccountant = dpAccountant; }
+    public String getDpAdjacency() { return dpAdjacency; }
+    public void setDpAdjacency(String dpAdjacency) { this.dpAdjacency = dpAdjacency; }
+    public Double getDpNoiseMultiplier() { return dpNoiseMultiplier; }
+    public void setDpNoiseMultiplier(Double dpNoiseMultiplier) { this.dpNoiseMultiplier = dpNoiseMultiplier; }
+    public Double getDpSamplingRate() { return dpSamplingRate; }
+    public void setDpSamplingRate(Double dpSamplingRate) { this.dpSamplingRate = dpSamplingRate; }
+    public boolean isDpAllowSampledOptIn() { return dpAllowSampledOptIn; }
+    public void setDpAllowSampledOptIn(boolean dpAllowSampledOptIn) { this.dpAllowSampledOptIn = dpAllowSampledOptIn; }
+    public boolean isStrictDpLedger() { return strictDpLedger; }
+    public void setStrictDpLedger(boolean strictDpLedger) { this.strictDpLedger = strictDpLedger; }
+    public Double getProximalMu() { return proximalMu; }
+    public void setProximalMu(Double proximalMu) { this.proximalMu = proximalMu; }
+    public Double getServerLearningRate() { return serverLearningRate; }
+    public void setServerLearningRate(Double serverLearningRate) { this.serverLearningRate = serverLearningRate; }
 
     /** The recorded start intent; empty for a run that predates the snapshot. */
     public Optional<RunIntent> getIntent() {

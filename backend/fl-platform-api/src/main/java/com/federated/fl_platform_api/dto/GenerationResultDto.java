@@ -6,6 +6,7 @@ public class GenerationResultDto {
     private String generatedText;
     private int tokenCount;
     private String finishReason;
+    private String requestId;
 
     public String getModelType() { return modelType; }
     public void setModelType(String modelType) { this.modelType = modelType; }
@@ -17,4 +18,6 @@ public class GenerationResultDto {
     public void setTokenCount(int tokenCount) { this.tokenCount = tokenCount; }
     public String getFinishReason() { return finishReason; }
     public void setFinishReason(String finishReason) { this.finishReason = finishReason; }
+    public String getRequestId() { return requestId; }
+    public void setRequestId(String requestId) { this.requestId = requestId; }
 }

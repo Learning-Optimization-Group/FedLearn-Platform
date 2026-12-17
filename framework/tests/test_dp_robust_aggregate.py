@@ -190,8 +190,8 @@ def test_missing_key_raises_key_error():
         _agg(short, "mean")
 
 
-def test_codex_counterexample_demonstrates_adaptive_clip_sensitivity_leak():
-    """Codex Counterexample: unprivatized quantile selection breaches declared sensitivity by 12x.
+def test_adaptive_clip_counterexample_demonstrates_sensitivity_leak():
+    """Counterexample: unprivatized quantile selection breaches declared sensitivity by 12x.
 
     D  = 9 clients at 0.0, 11 clients at 2.0 (N=20, C=2.0)
     D' = 10 clients at 0.0, 10 clients at 2.0 (differ by 1 client)

@@ -79,9 +79,11 @@ def test_invalid_source_leaves_no_output(tmp_path, damage):
     if damage == "missing_image":
         image.unlink()
     elif damage == "directory_image":
-        image.unlink(); image.mkdir()
+        image.unlink()
+        image.mkdir()
     elif damage == "duplicate_image":
-        duplicate = root / "images_002/images"; duplicate.mkdir(parents=True)
+        duplicate = root / "images_002/images"
+        duplicate.mkdir(parents=True)
         (duplicate / image.name).write_bytes(b"original")
     elif damage == "split_overlap":
         test.write_text(test.read_text() + image.name + "\n")
@@ -104,8 +106,10 @@ def test_invalid_source_leaves_no_output(tmp_path, damage):
 
 def test_preparation_never_overwrites_existing_output(tmp_path):
     root = source(tmp_path)
-    out = tmp_path / "output"; out.mkdir()
-    marker = out / "important"; marker.write_text("keep")
+    out = tmp_path / "output"
+    out.mkdir()
+    marker = out / "important"
+    marker.write_text("keep")
     with pytest.raises(FileExistsError):
         prepare(root, out)
     assert marker.read_text() == "keep"

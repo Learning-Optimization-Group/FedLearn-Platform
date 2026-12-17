@@ -1,5 +1,6 @@
 package com.federated.fl_platform_api.authz;
 
+import com.federated.fl_platform_api.exception.ResourceNotFoundException;
 import com.federated.fl_platform_api.model.MembershipRole;
 import com.federated.fl_platform_api.model.OrgRole;
 import com.federated.fl_platform_api.model.OrganizationMembership;
@@ -22,7 +23,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -48,8 +48,8 @@ import static org.mockito.Mockito.mock;
  *
  * <p>Reuses the same seeding/scope-binding pattern as {@link OrgIsolationTest}:
  * persist a real Project in ORG_B, authenticate a user scoped only to ORG_A,
- * run the real {@link OrgScopeFilter}, then assert each cross-org mutation is
- * blocked by the org gate (403 {@link AccessDeniedException}).
+ * run the real {@link OrgScopeFilter}, then assert each cross-org operation is
+ * blocked by the org gate (404 {@link ResourceNotFoundException} without leaking existence).
  */
 @SpringBootTest
 @ActiveProfiles("test")
@@ -121,19 +121,18 @@ class SiblingServiceOrgScopeTest {
         assertTrue(orgScope.allows(ORG_A));
         assertFalse(orgScope.allows(ORG_B), "alice must not be scoped to ORG_B");
 
-        // MembershipService.add — mutation, hard 403.
-        assertThrows(AccessDeniedException.class,
+        // MembershipService.add — masked 404 for out-of-org project.
+        assertThrows(ResourceNotFoundException.class,
                 () -> membershipService.add(bProj.getId(), victim.getUsername(), MembershipRole.CLIENT),
                 "adding a membership in an out-of-org project must be blocked");
 
-        // AccessRequestService.submit — mutation, hard 403.
-        assertThrows(AccessDeniedException.class,
+        // AccessRequestService.submit — masked 404 for out-of-org project.
+        assertThrows(ResourceNotFoundException.class,
                 () -> accessRequestService.submit(bProj.getId(), "let me in"),
                 "submitting an access request to an out-of-org project must be blocked");
 
-        // ClientApiService.getConnection — mutation, hard 403 (gate fires before
-        // the running-status / participant checks).
-        assertThrows(AccessDeniedException.class,
+        // ClientApiService.getConnection — masked 404 for out-of-org project.
+        assertThrows(ResourceNotFoundException.class,
                 () -> clientApiService.getConnection(bProj.getId()),
                 "getting a client connection for an out-of-org project must be blocked");
 
@@ -145,11 +144,9 @@ class SiblingServiceOrgScopeTest {
     }
 
     @Test
-    void membershipLessUser_isNotBlockedByOrgGate_onOwnDefaultOrgProject() throws Exception {
-        // The default-org fallback must keep working: a membership-less user
-        // owning a project in the DEFAULT org is NOT rejected by the org gate.
+    void membershipLessUser_failsClosedOnDefaultOrgProject_untilOrgMembershipExists() throws Exception {
         User carol = userRepository.save(new User("carol_sib", "carol_sib@example.com", "h"));
-        // No OrganizationMembership rows for carol -> scope falls back to {DEFAULT_ORG_ID}.
+        // No OrganizationMembership rows for carol -> empty scope (fail-closed).
         Project defProj = newProject("default-proj-sib", carol,
                 ProjectService.DEFAULT_ORG_ID, ProjectVisibility.PRIVATE);
 
@@ -158,13 +155,21 @@ class SiblingServiceOrgScopeTest {
         runFilter();
 
         assertFalse(orgScope.isUnrestricted());
-        assertTrue(orgScope.allows(ProjectService.DEFAULT_ORG_ID));
+        assertFalse(orgScope.allows(ProjectService.DEFAULT_ORG_ID));
+        assertTrue(orgScope.visibleOrgIds().isEmpty());
 
-        // listForProject on her own default-org project does not 404 on the org
-        // gate (carol is owner -> passes the participant check too).
-        assertDoesNotThrow(() -> accessRequestService.listForProject(defProj.getId(), null),
-                "membership-less owner must still reach their own default-org project");
-        assertDoesNotThrow(() -> membershipService.list(defProj.getId(), null),
-                "membership-less owner must still list memberships on their own project");
+        assertThrows(ResourceNotFoundException.class,
+                () -> accessRequestService.listForProject(defProj.getId(), null));
+        assertThrows(ResourceNotFoundException.class,
+                () -> membershipService.list(defProj.getId(), null));
+
+        // Granting explicit membership in DEFAULT_ORG_ID restores access.
+        orgMembershipRepository.save(new OrganizationMembership(
+                ProjectService.DEFAULT_ORG_ID, carol.getId(), OrgRole.OWNER));
+        runFilter();
+
+        assertTrue(orgScope.allows(ProjectService.DEFAULT_ORG_ID));
+        assertDoesNotThrow(() -> accessRequestService.listForProject(defProj.getId(), null));
+        assertDoesNotThrow(() -> membershipService.list(defProj.getId(), null));
     }
 }

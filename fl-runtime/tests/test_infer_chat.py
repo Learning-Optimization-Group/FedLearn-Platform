@@ -1,4 +1,5 @@
-import os, sys
+import os
+import sys
 SC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SC)
 import infer  # noqa

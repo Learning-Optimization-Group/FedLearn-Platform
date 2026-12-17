@@ -1,0 +1,12 @@
+# Build-context ignore for deploy/docker/frontend-web.Dockerfile (repo-root context)
+
+*
+!frontend/
+!deploy/docker/nginx/frontend.conf
+!deploy/docker/frontend-entrypoint.sh
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+frontend/.env.local
+frontend/.env.*.local
+**/.DS_Store

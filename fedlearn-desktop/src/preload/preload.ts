@@ -25,11 +25,13 @@ import type { UpdateInfo, ProgressInfo } from 'electron-updater';
 // ========== Validation Constants ==========
 
 const ALLOWED_HARDWARE_PROFILES = ['discrete', 'jetson', 'cpu', 'mps'] as const;
-const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const PROJECT_ID_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9_-]{1,128}$/;
 const MAX_IMAGE_BASE64_LEN = 14 * 1024 * 1024; // ~10 MB decoded
 const MAX_VECTOR_LEN = 100_000;
 const PARTITION_ID_PATTERN = /^[0-9]{1,10}$/;
-const SERVER_ADDRESS_PATTERN = /^[a-zA-Z0-9._:/-]{1,256}$/;
+const SERVER_ADDRESS_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9._:/-]{1,256}$/;
+const MODEL_TOKEN_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9_.-]{1,128}$/;
+const STRATEGY_TOKEN_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9_.-]{1,64}$/;
 const MAX_STRING_LENGTH = 256;
 
 // ========== Validation Helpers ==========
@@ -75,7 +77,7 @@ function isValidModelType(val: unknown): boolean {
     console.error(`[Preload:Validation] Model type is not a string: ${typeof val}`);
     return false;
   }
-  const valid = /^[a-zA-Z0-9_\-.]{1,128}$/.test(val);
+  const valid = MODEL_TOKEN_PATTERN.test(val);
   if (!valid) {
     console.error(`[Preload:Validation] Rejected model type failing pattern: "${val}"`);
   }
@@ -146,6 +148,17 @@ function isShapedLikeCertificatePem(val: unknown): boolean {
   return val.startsWith('-----BEGIN CERTIFICATE-----') && val.trimEnd().endsWith('-----END CERTIFICATE-----');
 }
 
+function isValidServerCertFingerprint(val: unknown): boolean {
+  if (val === undefined || val === null || val === '') {
+    return true;
+  }
+  if (typeof val !== 'string' || val.length > MAX_STRING_LENGTH) {
+    console.error('[Preload:Validation] Server certificate fingerprint is not a bounded string');
+    return false;
+  }
+  return /^[0-9a-fA-F]{64}$/.test(val.replace(/[:\s]/g, ''));
+}
+
 // ========== Secure API exposed to Renderer ==========
 
 export interface TrainingConfigInput {
@@ -159,9 +172,10 @@ export interface TrainingConfigInput {
   connectionToken?: string;
   strategy?: string;
   trainingArm?: string;
-  // Server trust from the connection payload: whether to dial TLS, and the certificate to verify the server with.
+  // Server trust from the connection payload: whether to dial TLS, and the certificate + optional SHA-256 fingerprint to verify the server with.
   grpcTls?: boolean | null;
   grpcServerCertPem?: string | null;
+  grpcServerCertFingerprint?: string | null;
   // Execution contract v1 from the connection payload: the active run, its contract state and, when READY, the
   // contract as ProtoJSON.
   runId?: string | null;
@@ -225,7 +239,7 @@ contextBridge.exposeInMainWorld('fedLearnAPI', {
     if (!isValidModelType(config.modelType)) {
       return { success: false, error: 'Invalid model type' };
     }
-    if (config.modelName !== undefined && (typeof config.modelName !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(config.modelName))) {
+    if (config.modelName !== undefined && (typeof config.modelName !== 'string' || !MODEL_TOKEN_PATTERN.test(config.modelName))) {
       return { success: false, error: 'Invalid model name' };
     }
     if (!isValidDatasetPath(config.datasetPath)) {
@@ -236,7 +250,7 @@ contextBridge.exposeInMainWorld('fedLearnAPI', {
     }
     // strategy is optional (a bounded token from the backend connection payload); reject a malformed
     // one rather than forwarding garbage. Main re-validates with the same pattern (defense in depth).
-    if (config.strategy !== undefined && !/^[a-zA-Z0-9_\-.]{1,64}$/.test(config.strategy)) {
+    if (config.strategy !== undefined && (typeof config.strategy !== 'string' || !STRATEGY_TOKEN_PATTERN.test(config.strategy))) {
       return { success: false, error: 'Invalid strategy' };
     }
     if (config.grpcTls !== undefined && config.grpcTls !== null && typeof config.grpcTls !== 'boolean') {
@@ -244,6 +258,9 @@ contextBridge.exposeInMainWorld('fedLearnAPI', {
     }
     if (!isShapedLikeCertificatePem(config.grpcServerCertPem)) {
       return { success: false, error: 'Invalid server certificate' };
+    }
+    if (!isValidServerCertFingerprint(config.grpcServerCertFingerprint)) {
+      return { success: false, error: 'Invalid server certificate fingerprint' };
     }
     // Main validates the contract fully and writes it to a file; reject what cannot be what the backend sent.
     if (config.runId !== undefined && config.runId !== null
@@ -273,6 +290,7 @@ contextBridge.exposeInMainWorld('fedLearnAPI', {
       trainingArm: config.trainingArm,
       grpcTls: config.grpcTls ?? undefined,
       grpcServerCertPem: config.grpcServerCertPem ?? undefined,
+      grpcServerCertFingerprint: config.grpcServerCertFingerprint ?? undefined,
       runId: config.runId ?? undefined,
       contractState: config.contractState ?? undefined,
       executionContract: config.executionContract ?? undefined,
@@ -397,10 +415,17 @@ contextBridge.exposeInMainWorld('fedLearnAPI', {
   },
 
   /**
-   * Load the saved credentials to pre-fill the login form. { success: false } when none stored.
+   * Load non-secret saved-credential metadata (username and presence flag). { success: false } when none stored.
    */
-  getSavedCredentials: async (): Promise<{ success: boolean; username?: string; password?: string }> => {
+  getSavedCredentials: async (): Promise<{ success: boolean; username?: string; hasSavedPassword?: boolean }> => {
     return ipcRenderer.invoke('auth:get-credentials');
+  },
+
+  /**
+   * Re-authenticate inside Main using the stored credential blob without returning passwords over IPC.
+   */
+  loginWithSavedCredentials: async (): Promise<{ success: boolean; username?: string }> => {
+    return ipcRenderer.invoke('auth:login-saved');
   },
 
   /**

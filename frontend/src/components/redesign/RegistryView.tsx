@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Package, Download, Fingerprint, AlertCircle, Loader2, Clock } from 'lucide-react';
 import { cn } from '../../lib/utils';
+import { formatDateTime as formatDate, shortSha } from '../../lib/format';
 import * as api from '../../services/apiServices';
 import { errorMessage } from '../../services/apiServices';
 import type { Project } from '../../services/apiServices';
@@ -20,19 +21,6 @@ import { Card, Button, Select, Skeleton, FormField, SectionLabel } from '../ui';
 import { PageHeader } from './PageHeader';
 import { RegistryEvalCard } from './RegistryEvalCard';
 import { RegistryLineage } from './RegistryLineage';
-
-/** Short, human-scannable form of a 64-hex content address. */
-function shortSha(sha: string): string {
-    return sha.length > 12 ? sha.slice(0, 12) : sha;
-}
-
-/** Format an ISO instant for display; falls back to the raw string if unparseable. */
-function formatDate(iso: string | null): string {
-    if (!iso) return '—';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso;
-    return d.toLocaleString();
-}
 
 /** A small neutral badge — reused for kind / license chips. */
 function Chip({ children }: { children: React.ReactNode }) {

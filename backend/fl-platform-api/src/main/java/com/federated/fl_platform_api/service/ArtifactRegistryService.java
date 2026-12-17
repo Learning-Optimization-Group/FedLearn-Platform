@@ -3,7 +3,6 @@ package com.federated.fl_platform_api.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.federated.fl_platform_api.model.ArtifactBlob;
 import com.federated.fl_platform_api.model.ArtifactKind;
 import com.federated.fl_platform_api.model.ArtifactLineage;
 import com.federated.fl_platform_api.model.LineageRelationship;
@@ -198,9 +197,7 @@ public class ArtifactRegistryService {
 
     private String putBlob(byte[] content) {
         String sha256 = blobStore.put(content);
-        if (!blobs.existsById(sha256)) {
-            blobs.save(new ArtifactBlob(sha256, content.length, blobStore.backendId(), Instant.now()));
-        }
+        blobs.insertIfAbsent(sha256, blobStore.backendId(), content.length, Instant.now());
         return sha256;
     }
 

@@ -33,6 +33,7 @@ import {
   type StatusKind,
 } from '../ui';
 import { useAuth } from '../../context/AuthContext';
+import { formatDate } from '../../lib/format';
 import { PageHeader } from './PageHeader';
 
 const PAGE_SIZE = 25;
@@ -77,14 +78,6 @@ function relativeTime(iso?: string): string {
   return new Date(t).toLocaleDateString();
 }
 
-/** Absolute date for the identity block ("Member since"). */
-function formatDate(iso?: string): string {
-  if (!iso) return '—';
-  const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return '—';
-  return new Date(t).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-}
-
 /** Quiet, non-interactive role chip — deliberately NOT a live select (FE). */
 function RoleChip({ role }: { role: Role }) {
   return (
@@ -109,9 +102,10 @@ interface CreateClientModalProps {
   onClose: () => void;
   onSubmit: (data: RegisterData) => void;
   isLoading?: boolean;
+  error?: string;
 }
 
-function CreateClientModal({ isOpen, onClose, onSubmit, isLoading }: CreateClientModalProps) {
+function CreateClientModal({ isOpen, onClose, onSubmit, isLoading, error }: CreateClientModalProps) {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -152,6 +146,15 @@ function CreateClientModal({ isOpen, onClose, onSubmit, isLoading }: CreateClien
       <p className="-mt-1 mb-5 text-body text-fg-muted">
         Create a platform account so this person can sign in and join training runs.
       </p>
+      {error && (
+        <div
+          role="alert"
+          className="mb-4 flex items-center gap-2 px-4 py-3 rounded-md border border-danger/30 bg-danger/10 text-danger text-body font-medium"
+        >
+          <AlertCircle className="w-4 h-4 flex-shrink-0" strokeWidth={1.5} />
+          {error}
+        </div>
+      )}
       <form id="add-user-form" onSubmit={handleSubmit} className="flex flex-col gap-5">
         <FormField label="Username">
           <Input
@@ -207,6 +210,7 @@ export function NodeNetwork() {
   // Add-user modal.
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
 
   // Manage drawer. Only the id is stored — the row object is re-derived from
   // the current page so the drawer always reflects the latest server state
@@ -308,11 +312,12 @@ export function NodeNetwork() {
   const handleCreate = async (data: RegisterData) => {
     try {
       setIsCreating(true);
+      setCreateError('');
       await api.createUser(data);
       setIsModalOpen(false);
       load();
     } catch (err) {
-      setError(errorMessage(err, 'Failed to add user.'));
+      setCreateError(errorMessage(err, 'Failed to add user.'));
     } finally {
       setIsCreating(false);
     }
@@ -392,7 +397,12 @@ export function NodeNetwork() {
   return (
     <div className="flex-1 flex flex-col h-screen overflow-hidden bg-canvas text-fg font-sans">
       <PageHeader title="Users" subtitle="Search, filter, and manage every platform account.">
-        <Button onClick={() => setIsModalOpen(true)}>
+        <Button
+          onClick={() => {
+            setCreateError('');
+            setIsModalOpen(true);
+          }}
+        >
           <Plus strokeWidth={2} className="w-[18px] h-[18px]" />
           Add user
         </Button>
@@ -455,7 +465,7 @@ export function NodeNetwork() {
                 </Card>
               ))}
             </div>
-          ) : !isLoading && total === 0 && !isFiltered ? (
+          ) : !isLoading && !error && pageData && total === 0 && !isFiltered ? (
             <div className="flex flex-col items-center justify-center text-center gap-4 pt-16 md:pt-24">
               <div className="grid h-12 w-12 place-items-center rounded-pill bg-surface-2 text-fg-muted">
                 <Users className="h-6 w-6" strokeWidth={1.5} />
@@ -467,7 +477,7 @@ export function NodeNetwork() {
                 </p>
               </div>
             </div>
-          ) : (
+          ) : pageData ? (
             <>
               <Card padding="none" className="overflow-hidden">
                 <div className="overflow-x-auto">
@@ -550,15 +560,21 @@ export function NodeNetwork() {
                 </div>
               </div>
             </>
-          )}
+          ) : null}
         </div>
       </div>
 
       <CreateClientModal
         isOpen={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
+        onClose={() => {
+          if (!isCreating) {
+            setCreateError('');
+            setIsModalOpen(false);
+          }
+        }}
         onSubmit={handleCreate}
         isLoading={isCreating}
+        error={createError}
       />
 
       {/* Manage drawer */}
@@ -595,7 +611,10 @@ export function NodeNetwork() {
                   )
                 }
               />
-              <IdentityField label="Member since" value={formatDate(managed.createdAt)} />
+              <IdentityField
+                label="Member since"
+                value={formatDate(managed.createdAt, { year: 'numeric', month: 'short', day: 'numeric' }, '—')}
+              />
               <IdentityField label="Last login" value={relativeTime(managed.lastLoginAt)} />
             </div>
 

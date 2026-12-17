@@ -4,11 +4,14 @@ import { getOrCreateClientId } from '../lib/clientId';
 import { joinRun } from '../lib/runJoin';
 
 jest.mock('../lib/restClient', () => ({ api: { get: jest.fn(), post: jest.fn() } }));
-jest.mock('../lib/nativeCore', () => ({ __esModule: true, default: { registerClient: jest.fn() } }));
+jest.mock('../lib/nativeCore', () => ({
+  __esModule: true,
+  default: { registerClient: jest.fn(), setExpectedCaFingerprint: jest.fn().mockResolvedValue(undefined) },
+}));
 jest.mock('../lib/clientId', () => ({ getOrCreateClientId: jest.fn() }));
 
 const mApi = api as unknown as { get: jest.Mock; post: jest.Mock };
-const mCore = nativeCore as unknown as { registerClient: jest.Mock };
+const mCore = nativeCore as unknown as { registerClient: jest.Mock; setExpectedCaFingerprint: jest.Mock };
 const mClientId = getOrCreateClientId as jest.Mock;
 
 const MANIFEST = {
@@ -182,17 +185,30 @@ describe('joinRun — server trust from enrollment', () => {
       ...extra,
     }});
 
-  test('dials TLS when the backend says the FL server requires it, trusting the certificate it sent', async () => {
+  test('dials TLS when the backend says the FL server requires it, pinning caFingerprint before registerClient', async () => {
     stubHappyPath();
-    enrollWith({ grpcTls: true, grpcServerCertPem: 'SERVER-PEM' });
+    enrollWith({ grpcTls: true, grpcServerCertPem: 'SERVER-PEM', caFingerprint: 'sha256:deadbeef' });
     await joinRun({ projectId: 'p1' });
+    expect(mCore.setExpectedCaFingerprint).toHaveBeenCalledWith('sha256:deadbeef');
+    expect(mCore.setExpectedCaFingerprint.mock.invocationCallOrder[0]).toBeLessThan(
+      mCore.registerClient.mock.invocationCallOrder[0]!,
+    );
     expect(mCore.registerClient).toHaveBeenCalledWith('host:50001', 'r1', 'device-uuid', 'tok-123', true, 'SERVER-PEM');
   });
 
-  test('a plaintext deployment dials plaintext and passes no certificate', async () => {
+  test('passes empty caFingerprint when TLS is enabled without a fingerprint', async () => {
     stubHappyPath();
-    enrollWith({ grpcTls: false, grpcServerCertPem: null });
+    enrollWith({ grpcTls: true, grpcServerCertPem: 'SERVER-PEM', caFingerprint: null });
     await joinRun({ projectId: 'p1' });
+    expect(mCore.setExpectedCaFingerprint).toHaveBeenCalledWith('');
+    expect(mCore.registerClient).toHaveBeenCalledWith('host:50001', 'r1', 'device-uuid', 'tok-123', true, 'SERVER-PEM');
+  });
+
+  test('a plaintext deployment dials plaintext, clears expected caFingerprint, and passes no certificate', async () => {
+    stubHappyPath();
+    enrollWith({ grpcTls: false, grpcServerCertPem: null, caFingerprint: 'ignored-fp' });
+    await joinRun({ projectId: 'p1' });
+    expect(mCore.setExpectedCaFingerprint).toHaveBeenCalledWith('');
     expect(mCore.registerClient).toHaveBeenCalledWith('host:50001', 'r1', 'device-uuid', 'tok-123', false, '');
   });
 
