@@ -1,0 +1,39 @@
+FedLearn Platform
+Copyright 2024 Learning Optimization Group, Rochester Institute of Technology
+
+This product includes software developed by the Learning Optimization Group
+at Rochester Institute of Technology, licensed under the Apache License,
+Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party & Adapted Components (Apache License, Version 2.0)
+================================================================================
+
+1. pytorch/opacus (https://github.com/pytorch/opacus)
+   Licensed under the Apache License, Version 2.0.
+   Adapted in: framework/src/fedlearn/privacy/dp_accountant.py
+
+   Modifications and adaptations:
+   - Zero-Opacus-dependency implementation of the Sampled Gaussian Mechanism (SGM)
+     Rényi Differential Privacy (RDP) analysis (Mironov, Talwar, Zhang, 2019)
+     using the Python standard library (``math``) and NumPy array plumbing only.
+   - Added stdlib asymptotic positive-tail expansion in ``_log_erfc`` so no
+     SciPy dependency is required.
+   - Added bounded iteration safety cap (``_MAX_FRAC_TERMS``) for fractional-order
+     series evaluation.
+   - Uses the classic Mironov (2017) RDP-to-(epsilon, delta) conversion bound in
+     ``get_epsilon`` for intentionally conservative privacy-loss reporting.
+
+2. DeComFL (https://github.com/ZidongLiu/DeComFL)
+   Licensed under the Apache License, Version 2.0.
+   Adapted in:
+   - framework/src/fedlearn/server/decomfl_strategy.py
+   - framework/src/fedlearn/client/decomfl_client.py
+   - framework/src/fedlearn/estimators/zeroth_order.py
+   - framework/src/fedlearn/estimators/perturbation.py
+
+   Modifications and adaptations:
+   - Integrated DeComFL zeroth-order optimization protocols (Algorithms 2-4,
+     ICLR 2025) with FedLearn's gRPC transport, safetensors serialization,
+     CPU-canonical shared-seed perturbation generation, and multi-round
+     client rebuild synchronization.

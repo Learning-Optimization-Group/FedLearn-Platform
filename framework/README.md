@@ -27,7 +27,7 @@ never `torch.save`/pickle.
 - 🔐 **Deterministic safetensors wire** — float32, byte-identical across Python and the mobile C++ core
 - 🧪 **In-process simulator** — thousands of clients in one process, no gRPC and no port pool
 - 🛡️ **Byzantine-robust aggregation** — coordinate-wise median / trimmed mean + norm clipping
-- 🔏 **Central DP** — a from-scratch RDP accountant (no Opacus/TF-Privacy at runtime)
+- 🔏 **Central DP** — zero-Opacus-dependency RDP accountant adapted from Opacus (Apache-2.0, see [NOTICE](../NOTICE); no Opacus/TF-Privacy at runtime)
 - 🤖 **Multi-model** — CNNs, Transformers, LoRA-adapted LLMs
 - 📊 **Non-IID partitioning** — Dirichlet, pathological, shard, IID
 
@@ -232,8 +232,7 @@ on, no secret) fails *closed*. `security/identity.py` additionally pins one toke
 
 ## Privacy
 
-`privacy/dp_accountant.py` is a **from-scratch, pure-Python + numpy** Rényi-DP accountant for the
-Sampled Gaussian Mechanism (Mironov et al., [arXiv:1908.10530](https://arxiv.org/abs/1908.10530)) —
+`privacy/dp_accountant.py` is a **zero-Opacus-dependency, pure-Python + numpy** Rényi-DP accountant adapted from Opacus's Sampled Gaussian Mechanism analysis (Apache-2.0, see [NOTICE](../NOTICE); Mironov et al., [arXiv:1908.10530](https://arxiv.org/abs/1908.10530)) —
 no Opacus or TF-Privacy at runtime. Per-order RDP matches Opacus to ~1e-9; the RDP→(ε, δ) conversion
 uses the classic Mironov (2017) bound rather than the tighter Balle bound, so the reported ε is
 deliberately **conservative** (never under-reports loss).

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import random
+import secrets
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
@@ -131,7 +132,7 @@ def exponential_mechanism_select(
         validated_utils.append(uf)
 
     if rng is None:
-        rng = random.Random(seed) if seed is not None else random.Random()
+        rng = random.Random(seed) if seed is not None else secrets.SystemRandom()
 
     num_draws = min(k, len(candidates))
     eps_per_draw = eps / float(num_draws)
@@ -166,7 +167,7 @@ class TextDPMechanism:
         self._rounds_executed: int = 0
         self._history: List[TextDPRoundRecord] = []
         self._rng = (
-            random.Random(config.seed) if config.seed is not None else random.Random()
+            random.Random(config.seed) if config.seed is not None else secrets.SystemRandom()
         )
 
     @property

@@ -138,7 +138,7 @@ def _banded_loss(workload: np.ndarray, coeffs: np.ndarray) -> float:
 
     # Build B^-1 lower-triangular Toeplitz and compute C = A @ B^-1
     b_inv = build_banded_toeplitz(t, h)
-    c_mat = workload @ b_inv
+    c_mat = np.dot(workload, b_inv)
     c_frob_sq = float(np.sum(c_mat * c_mat))
     # max_j ||B_{:, j}||_2^2 is attained at column 0 since T >= 1 and we include up to min(T, b) entries
     col0_norm_sq = float(np.sum(coeffs[:bw] ** 2))
@@ -169,7 +169,7 @@ class BandMFFactorization:
 
     def reconstruction_error(self) -> float:
         """Max entrywise error ||A - C @ B||_inf."""
-        return float(np.max(np.abs(self.workload - self.decoder @ self.encoder)))
+        return float(np.max(np.abs(self.workload - np.dot(self.decoder, self.encoder))))
 
     def sensitivity(
         self,

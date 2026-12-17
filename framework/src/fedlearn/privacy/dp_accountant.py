@@ -1,9 +1,22 @@
+# Copyright 2024 Learning Optimization Group, Rochester Institute of Technology
+# Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
+#
+# Apache-2.0 Section 4(b)/(c) Notice of Modification and Adaptation:
+# This file contains a zero-Opacus-dependency implementation adapted from
+# pytorch/opacus (https://github.com/pytorch/opacus, Apache-2.0, see NOTICE).
+# Modifications relative to upstream Opacus include: (1) pure Python stdlib
+# ``math`` scalar evaluation with no ``opacus`` or ``scipy`` runtime dependency
+# (using an asymptotic positive-tail expansion in ``_log_erfc``), (2) a bounded
+# fractional-order series cap (``_MAX_FRAC_TERMS``), and (3) classic Mironov
+# (2017) RDP-to-(epsilon, delta) conversion in ``get_epsilon``.
+
 """Rényi Differential Privacy (RDP) accountant for the Sampled Gaussian Mechanism.
 
 Reference: Mironov, Talwar, Zhang, "Rényi Differential Privacy of the Sampled
 Gaussian Mechanism" (2019), https://arxiv.org/abs/1908.10530 — the analysis Opacus
-and TF-Privacy implement. This module is a self-contained re-implementation using
-only the Python standard library and numpy (numpy is used only for array plumbing in
+and TF-Privacy implement. This module is a zero-Opacus-dependency implementation
+adapted from Opacus's SGM RDP analysis (Apache-2.0, see NOTICE), using only the
+Python standard library and numpy (numpy is used only for array plumbing in
 ``compute_rdp`` / ``get_epsilon``; the scalar RDP math is pure ``math``). There is NO
 opacus / tensorflow-privacy runtime dependency.
 

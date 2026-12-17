@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import math
+import secrets
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -115,14 +116,16 @@ class FedWatermarkRegistry:
         self, param_dim: int, *, watermark_bits: int = 64, fingerprint_bits: int = 128,
         max_colluders: int = 3, fp_fraction: float = 0.25,
         main_idx: Optional[Sequence[int]] = None, fp_idx: Optional[Sequence[int]] = None,
-        seed: int = 0,
+        seed: Optional[int] = None,
     ) -> None:
         if param_dim < 2 or watermark_bits < 1 or fingerprint_bits < 1:
             raise ValueError("param_dim >= 2 and positive bit counts required")
+        if seed is not None and isinstance(seed, bool):
+            raise ValueError(f"seed must be an int or None, got {seed!r}")
         self.param_dim = int(param_dim)
         self.watermark_bits = int(watermark_bits)
         self.fingerprint_bits = int(fingerprint_bits)
-        self.seed = int(seed)
+        self.seed = secrets.randbits(128) if seed is None else int(seed)
         rng = np.random.default_rng(self.seed)
 
         self.main_idx, self.fp_idx = self._partition(param_dim, fp_fraction, main_idx, fp_idx, rng)
@@ -134,7 +137,9 @@ class FedWatermarkRegistry:
             (self.fingerprint_bits, len(self.fp_idx))
         ) / math.sqrt(len(self.fp_idx))
         self.codebook = TardosCodebook(
-            code_len=self.fingerprint_bits, max_colluders=max_colluders, seed=self.seed + 1
+            code_len=self.fingerprint_bits,
+            max_colluders=max_colluders,
+            seed=None if seed is None else self.seed + 1,
         )
         self._anchor_main: Optional[np.ndarray] = None
 

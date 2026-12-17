@@ -7,8 +7,9 @@ single traitors and bounded colluder coalitions achieve high positive z-scores.
 from __future__ import annotations
 
 import math
+import secrets
 from dataclasses import dataclass
-from typing import Dict, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -49,15 +50,17 @@ class TraitorAttribution:
 class TardosCodebook:
     """Symmetric arcsine-biased Tardos collusion-resistant fingerprinting codebook."""
 
-    def __init__(self, code_len: int = 128, max_colluders: int = 3, *, seed: int = 0) -> None:
+    def __init__(self, code_len: int = 128, max_colluders: int = 3, *, seed: Optional[int] = None) -> None:
         if isinstance(code_len, bool) or int(code_len) < 1:
             raise ValueError(f"code_len must be >= 1, got {code_len!r}")
         if isinstance(max_colluders, bool) or int(max_colluders) < 1:
             raise ValueError(f"max_colluders must be >= 1, got {max_colluders!r}")
+        if seed is not None and isinstance(seed, bool):
+            raise ValueError(f"seed must be an int or None, got {seed!r}")
 
         self.code_len = int(code_len)
         self.max_colluders = int(max_colluders)
-        self.seed = int(seed)
+        self.seed = secrets.randbits(128) if seed is None else int(seed)
         self._rng = np.random.default_rng(self.seed)
 
         cutoff = min(0.25, 1.0 / (300.0 * self.max_colluders))

@@ -121,37 +121,101 @@ def _get_ntt(ring_dim: int, prime: int) -> _NegacyclicNTT:
 
 
 def _prg_uniform_mod_q(seed: bytes, length: int, prime: int) -> np.ndarray:
-    """Expand a 32-byte seed deterministically into uniform [0, prime)^length."""
-    blocks: List[bytes] = []
-    need_bytes = length * 8
+    """Expand a 32-byte seed deterministically into uniform [0, prime)^length via rejection sampling."""
+    if length < 0:
+        raise ValueError(f"length must be >= 0, got {length}")
+    if prime <= 0:
+        raise ValueError(f"prime must be > 0, got {prime}")
+    if length == 0:
+        return np.empty(0, dtype=np.int64)
+    p = int(prime)
+    limit = (1 << 64) - ((1 << 64) % p)
+    out = np.empty(length, dtype=np.int64)
+    pos = 0
     counter = 0
-    while len(blocks) * 64 < need_bytes:
-        blocks.append(hashlib.blake2b(seed + counter.to_bytes(4, "big"), digest_size=64).digest())
+    while pos < length:
+        digest = hashlib.blake2b(seed + counter.to_bytes(4, "big"), digest_size=64).digest()
         counter += 1
-    raw = np.frombuffer(b"".join(blocks)[:need_bytes], dtype=np.uint64)
-    return (raw % np.uint64(prime)).astype(np.int64)
+        words = np.frombuffer(digest, dtype="<u8")
+        accepted = words[words < limit]
+        if accepted.size == 0:
+            continue
+        take = min(length - pos, int(accepted.size))
+        out[pos : pos + take] = (accepted[:take] % np.uint64(p)).astype(np.int64)
+        pos += take
+    return out
 
 
-def _sample_ternary(length: int, rng: np.random.Generator) -> np.ndarray:
+def _csprng_integers(low: int, high_exclusive: int, length: int) -> np.ndarray:
+    """Unbiased uniform int64 draws in [low, high_exclusive) directly from ``os.urandom``."""
+    span = int(high_exclusive) - int(low)
+    if span <= 0:
+        raise ValueError(f"invalid integer range [{low}, {high_exclusive})")
+    if length <= 0:
+        return np.empty(0, dtype=np.int64)
+    if span == 1:
+        return np.full(length, int(low), dtype=np.int64)
+    if span <= (1 << 32):
+        word_dtype = np.dtype("<u4")
+        word_bytes = 4
+        modulus = 1 << 32
+    elif span <= (1 << 63):
+        word_dtype = np.dtype("<u8")
+        word_bytes = 8
+        modulus = 1 << 64
+    else:
+        raise ValueError(f"span {span} exceeds 63-bit signed integer range")
+
+    limit = modulus - (modulus % span)
+    out = np.empty(length, dtype=np.int64)
+    pos = 0
+    while pos < length:
+        rem = length - pos
+        batch = max(rem, min(rem * 2, 65_536))
+        raw = np.frombuffer(os.urandom(batch * word_bytes), dtype=word_dtype)
+        accepted = raw[raw < limit]
+        if accepted.size == 0:
+            continue
+        take = min(rem, int(accepted.size))
+        vals = (accepted[:take].astype(np.uint64) % np.uint64(span)).astype(np.int64)
+        out[pos : pos + take] = vals + int(low)
+        pos += take
+    return out
+
+
+def _sample_ternary(length: int, rng: Optional[np.random.Generator]) -> np.ndarray:
+    if rng is None:
+        return _csprng_integers(-1, 2, length)
     return rng.integers(-1, 2, size=length, dtype=np.int64)
 
 
-def _sample_bounded(length: int, bound: int, rng: np.random.Generator) -> np.ndarray:
+def _sample_bounded(length: int, bound: int, rng: Optional[np.random.Generator]) -> np.ndarray:
+    if rng is None:
+        return _csprng_integers(-int(bound), int(bound) + 1, length)
     return rng.integers(-bound, bound + 1, size=length, dtype=np.int64)
 
 
-def _csprng_rng() -> np.random.Generator:
-    return np.random.default_rng(int.from_bytes(os.urandom(16), "big"))
+def _sample_mod_q(length: int, prime: int, rng: Optional[np.random.Generator]) -> np.ndarray:
+    if rng is None:
+        return _csprng_integers(0, int(prime), length)
+    return rng.integers(0, prime, size=length, dtype=np.int64)
 
 
 @dataclass(frozen=True)
 class WillowConfig:
-    """Configuration for a Willow one-shot secure aggregation round."""
+    """Configuration for a Willow one-shot secure aggregation round.
+
+    Note:
+        The default ``ring_dim=512`` (paired with three 30-bit CRT primes for an ~90-bit
+        modulus) is a **prototype/benchmark parameterization** for fast unit verification and
+        throughput measurement, not a 128-bit cryptographic RLWE security level (production
+        deployments require larger ring dimensions such as ``ring_dim >= 4096``).
+    """
 
     num_clients: int = 10
     committee_size: int = 5
     threshold: int = 3
-    ring_dim: int = 512
+    ring_dim: int = 512  # Prototype/benchmark parameterization (not 128-bit production RLWE)
     quant_scale: int = 10_000
     data_delta: int = 1 << 24
     error_bound: int = 2
@@ -207,7 +271,7 @@ class WillowCommittee:
 
     def __init__(self, config: WillowConfig, rng: Optional[np.random.Generator] = None) -> None:
         self.config = config
-        self._rng = rng if rng is not None else _csprng_rng()
+        self._rng = rng
         self.primes_ahe = _CRT_PRIMES
         self.primes_data = _CRT_PRIMES[:2]
         self.q_ahe = math.prod(self.primes_ahe)
@@ -258,7 +322,7 @@ class WillowCommittee:
         coeffs_per_prime: List[List[np.ndarray]] = []
         for q in self.primes_ahe:
             c_list = [np.mod(self._sk, q)] + [
-                self._rng.integers(0, q, size=n_ring, dtype=np.int64)
+                _sample_mod_q(n_ring, q, self._rng)
                 for _ in range(config.threshold - 1)
             ]
             coeffs_per_prime.append(c_list)
@@ -287,9 +351,8 @@ class WillowCommittee:
         """Compute one committee member's smudged partial decryption share of ``u_sum``."""
         if member_id not in self._shares:
             raise ValueError(f"unknown committee member {member_id}")
-        gen = rng if rng is not None else _csprng_rng()
         n_ring = self.config.ring_dim
-        smudge = _sample_bounded(n_ring, self._smudge_bound, gen)
+        smudge = _sample_bounded(n_ring, self._smudge_bound, rng)
         share_tuple = self._shares[member_id]
         partials: List[np.ndarray] = []
         for idx, q in enumerate(self.primes_ahe):
@@ -383,7 +446,7 @@ class WillowClient:
         rng: Optional[np.random.Generator] = None,
     ) -> WillowClientPayload:
         """Quantize ``values`` and produce a single KAHE+AHE payload with zero interaction."""
-        gen = rng if rng is not None else _csprng_rng()
+        gen = rng
         cfg = self.params.config
         n_ring = cfg.ring_dim
 
@@ -543,7 +606,7 @@ def run_willow_round(
     """Execute a complete Willow one-shot round and return ``(recovered_sum, stats)``."""
     if not client_vectors:
         raise ValueError("client_vectors must be non-empty")
-    rng = np.random.default_rng(seed) if seed is not None else _csprng_rng()
+    rng = np.random.default_rng(seed) if seed is not None else None
     cfg = WillowConfig(
         num_clients=len(client_vectors),
         committee_size=committee_size,

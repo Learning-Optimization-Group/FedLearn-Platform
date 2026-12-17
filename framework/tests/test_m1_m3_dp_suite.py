@@ -389,7 +389,7 @@ def test_bandmf_correlator_o_b_streaming_and_finite_noise():
     assert corr.round_count == t
     xi_mat = torch.stack(xi_rows, dim=0).numpy()
     z_mat = torch.stack(z_rows, dim=0).numpy()
-    assert np.max(np.abs(fact.encoder @ xi_mat - z_mat)) < 1e-5
+    assert np.max(np.abs(np.dot(fact.encoder, xi_mat) - z_mat)) < 1e-5
 
     corr.reset()
     assert corr.round_count == 0 and len(corr._history) == 0
@@ -429,7 +429,7 @@ def test_blt_passivity_and_o_b_streaming():
         z_rows.append(z_t)
 
     b_mat = blt.encoder_matrix(t)
-    assert np.max(np.abs(b_mat @ torch.stack(xi_rows).numpy() - torch.stack(z_rows).numpy())) < 1e-5
+    assert np.max(np.abs(np.dot(b_mat, torch.stack(xi_rows).numpy()) - torch.stack(z_rows).numpy())) < 1e-5
     blt.reset()
     assert blt._buffers is None and blt.round_count == 0
 

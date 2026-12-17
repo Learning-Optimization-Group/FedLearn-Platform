@@ -60,7 +60,7 @@ Seven deployable units:
 | **FL Runtime**   | Python scripts           | The **executable layer** the backend shells out to (`fl_server.py`, `client.py`, `recipes.py`, `init_model.py`, `infer.py`) | Launched via `run_*.sh` wrappers; paths resolved from `application.properties` |
 | **FL Clients**   | Docker + Python          | Containerized training clients           | Heterogeneous: Jetson AGX Orin (L4T), Apple Silicon, x86 + CUDA |
 | **Desktop**      | Electron + TS + dockerode | Host-side orchestrator for FL clients   | Packaged for macOS / Linux / Windows (CPU + CUDA)   |
-| **Mobile**       | React Native 0.80 + native C++ (ExecuTorch) | On-device FL client that runs the DeComFL zeroth-order path natively | **Android**, over a TurboModule bridge. The JS app builds on iOS, but the **iOS native core is not wired yet** (MO-14 — the podspec still vendors libtorch-lite; see [`mobile_client/README.md`](mobile_client/README.md)) |
+| **Mobile**       | React Native 0.80 + native C++ (ExecuTorch) | On-device FL client that runs the DeComFL zeroth-order path natively | **Android**, over a TurboModule bridge. On **iOS**, [`mobile_client/ios/FedLearnCore.podspec`](mobile_client/ios/FedLearnCore.podspec) targets **ExecuTorch** (not `libtorch-lite`), gated behind opt-in `FEDLEARN_NATIVE_IOS=1` with cross-compiled ExecuTorch + gRPC xcframeworks (see [`mobile_client/README.md`](mobile_client/README.md)) |
 
 The backend never runs `framework/` directly — it spawns `fl-runtime/` scripts through the
 `FlServerManager` → `FlServerProcessRunner` → `LocalProcessFlServerRunner` seam.
@@ -81,7 +81,7 @@ Browser
   → round results persisted, surfaced as sparklines + telemetry
 ```
 
-Live demo deployment: **https://fedlearn.duckdns.org** (`ec2demo` Spring profile). See [`deploy/TLS.md`](deploy/TLS.md) and [`scripts/deploy-to-aws.sh`](scripts/deploy-to-aws.sh).
+Example production deployment: **https://fl.example.com** (`ec2demo` Spring profile). See [`deploy/TLS.md`](deploy/TLS.md) and [`scripts/deploy-to-aws.sh`](scripts/deploy-to-aws.sh).
 
 ---
 
@@ -96,9 +96,13 @@ the same default it replaced) and verified **byte-identical per partition**, so 
 before the swap remain comparable. Dropping it also lifted the transitive `cryptography<45.0.0` and
 `protobuf<5.0.0` caps that were holding the security floors down.
 
-**Aggregation strategies** — registered in
-[`server/strategy_factory.py`](framework/src/fedlearn/server/strategy_factory.py) and matched
-case-insensitively (`fed_avg` == `FedAvg`):
+**Aggregation strategies** — three execution tiers across the stack:
+
+1. **12 UI / REST strategies** (`StartProject` / `GET /api/strategies`): `FedAvg`, `FedProx`, `FedOpt`, `ADFedAdam`, `FedLoRA`, `DeComFL`, `Robust`, `FoT`, `FedBuff`, `SCAFFOLD`, `FedNova`, and `XgbBagging`.
+2. **5 + 1 `ExecutionContract` strategies** ([`proto/fedlearn/contract/v1/execution_contract.proto`](proto/fedlearn/contract/v1/execution_contract.proto)): 5 neural/zeroth-order (`STRATEGY_DECOMFL`, `STRATEGY_FEDAVG`, `STRATEGY_FEDPROX`, `STRATEGY_FEDOPT`, `STRATEGY_ROBUST`) + 1 tree (`STRATEGY_XGB_BAGGING`).
+3. **19 CLI strategies + M9–M20 library primitives**: `fl-runtime/fl_server.py --strategy` accepts 19 strategies (`fedavg`, `decomfl`, `hiso`, `fedlora`, `flora`, `flexlora`, `fedsvd`, `fedprox`, `fedopt`, `adfedadam`, `robust`, `fedbuff`, `scaffold`, `fednova`, `ditto`, `fedrep`, `pfedgraph`, `feddrift`, `fedctta`, while `FoT` runs on `fl-runtime/fl_fot_server.py`), backed by M9–M20 framework primitives registered in [`server/strategy_factory.py`](framework/src/fedlearn/server/strategy_factory.py) and `fedlearn.*` modules (`privacy`, `security`, `tree`, `unlearning`, `valuation`, `compression`, `vfl`, `heterogeneous`, `personalization`, `split`, `topology`, `fedrag`, `watermarking`, `selection`, `readiness`, `chaos`, `hardware`).
+
+Core registered strategies in [`server/strategy_factory.py`](framework/src/fedlearn/server/strategy_factory.py) (matched case-insensitively, e.g. `fed_avg` == `FedAvg`):
 
 | Strategy    | What it does                                                                    |
 | ----------- | ------------------------------------------------------------------------------- |
@@ -109,8 +113,7 @@ case-insensitively (`fed_avg` == `FedAvg`):
 | `decomfl`   | Dimension-free communication — O(1) scalars + seeds per round, zeroth-order      |
 | `robust`    | Byzantine-robust: coordinate-wise median / β-trimmed mean, with a breakdown-point guard |
 
-`FedAvg`, `FedProx`, `FedOpt`, `Robust` and `DeComFL` are selectable end-to-end from the dashboard;
-`FedLoRA` is chosen automatically for LoRA recipes, and `FoT` runs on its own separate server.
+`FedAvg`, `FedProx`, `FedOpt`, `ADFedAdam`, `Robust`, `DeComFL`, `FedBuff`, `SCAFFOLD`, `FedNova`, `FoT`, and `XgbBagging` are selectable from the dashboard; `FedLoRA` is chosen automatically for `LLM_LORA` recipes, and `FoT` runs on its own separate server.
 
 **Other capabilities**:
 
@@ -123,7 +126,7 @@ case-insensitively (`fed_avg` == `FedAvg`):
   coordinator and strategies by direct method call; determinism derives from `(seed, client_id, round)`.
 - **Non-IID partitioning** — Dirichlet, pathological, shard and IID splitters
   ([`simulation/partition.py`](framework/src/fedlearn/simulation/partition.py)).
-- **Central differential privacy** with a from-scratch RDP accountant (no Opacus dependency).
+- **Central differential privacy** with a zero-Opacus-dependency RDP accountant adapted from Opacus (Apache-2.0, see [NOTICE](NOTICE)).
 - **Support for CNNs, Transformers, and LLMs** (LoRA fine-tuning of Qwen2.5-0.5B / TinyLlama-1.1B).
 
 **See**: [`framework/README.md`](framework/README.md) · [`fl-runtime/README.md`](fl-runtime/README.md)
@@ -451,7 +454,7 @@ SPRING_PROFILES_ACTIVE=dev ./gradlew bootRun
 # Frontend — three modes, all mirror Spring profiles 1:1
 cd frontend && npm install
 npm run dev               # full-local: backend on localhost:8081
-npm run dev:ec2demo       # frontend-local, backend on https://fedlearn.duckdns.org via Vite proxy
+npm run dev:ec2demo       # frontend-local, backend on https://fl.example.com via Vite proxy
 npm run build             # production bundle
 
 # FL framework (Python) — torch is intentionally NOT installed by setup.py;
@@ -570,7 +573,7 @@ If you use FedLearn Platform in your research, please cite the DeComFL paper:
 
 - ✅ Raw data never leaves client devices
 - ✅ Only model updates (FedAvg) or O(1) gradient scalars + seeds (DeComFL) are transmitted
-- ✅ **Central differential privacy** on FedLoRA aggregation — per-client L2 clipping plus calibrated Gaussian noise, accounted by a **from-scratch Rényi-DP accountant** for the Sampled Gaussian Mechanism ([`framework/src/fedlearn/privacy/`](framework/src/fedlearn/privacy/)). No Opacus or TF-Privacy dependency: the per-order RDP matches Opacus to ~1e-9, and the ε→δ conversion deliberately uses the classic Mironov bound, so the ε reported here is *conservative* rather than optimistic. Drive it from a target budget (`--dp-target-epsilon --dp-delta --dp-rounds`) and the accountant solves for the noise multiplier.
+- ✅ **Central differential privacy** on FedLoRA aggregation — per-client L2 clipping plus calibrated Gaussian noise, accounted by a **zero-Opacus-dependency Rényi-DP accountant adapted from Opacus (Apache-2.0, see [NOTICE](NOTICE))** for the Sampled Gaussian Mechanism ([`framework/src/fedlearn/privacy/`](framework/src/fedlearn/privacy/)). No Opacus or TF-Privacy dependency: the per-order RDP matches Opacus to ~1e-9, and the ε→δ conversion deliberately uses the classic Mironov bound, so the ε reported here is *conservative* rather than optimistic. Drive it from a target budget (`--dp-target-epsilon --dp-delta --dp-rounds`) and the accountant solves for the noise multiplier.
 
 ### Robustness
 
@@ -616,7 +619,7 @@ python run_client.py --id 1     # terminal 3
 
 ### EC2 demo (`ec2demo` profile)
 
-Live at **https://fedlearn.duckdns.org**. The deployed shape:
+Example deployment at **https://fl.example.com**. The deployed shape:
 
 - AWS EC2 (Ubuntu 24.04 LTS, `r5.large`)
 - nginx terminates TLS on `:443`, proxies to Spring Boot on `127.0.0.1:8081`
@@ -631,11 +634,11 @@ root-only (`0600`) `EnvironmentFile`**, never inline in the unit; only the non-s
 
 ```bash
 # EnvironmentFile (0600 root:root) — secrets
-APP_JWT_SECRET=<openssl rand -base64 64>
+APP_JWT_SECRET=<openssl rand -base64 48 | tr -d '\n'>
 APP_INTERNAL_API_KEY=<openssl rand -hex 32>
 
 # fedlearn.service — non-secret
-CORS_ALLOWED_ORIGINS=https://fedlearn.duckdns.org,http://localhost:5173
+CORS_ALLOWED_ORIGINS=https://fl.example.com,http://localhost:5173
 APP_AUTH_COOKIE_SECURE=true
 ```
 

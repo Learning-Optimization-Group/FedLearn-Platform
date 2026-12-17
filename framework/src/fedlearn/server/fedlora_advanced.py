@@ -12,10 +12,11 @@ Uses NumPy linear algebra and conforms to ``Strategy``.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
-from collections import OrderedDict
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from collections import OrderedDict, deque
+from typing import Callable, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -25,7 +26,7 @@ from fedlearn.privacy.dp_accountant import (
     get_epsilon,
     required_noise_multiplier,
 )
-from fedlearn.privacy.dp_mechanism import ADJACENCY_SENSITIVITY_FACTOR
+from fedlearn.privacy.dp_mechanism import ADJACENCY_SENSITIVITY_FACTOR, sample_gaussian_noise
 from fedlearn.privacy.gdp_accountant import (
     gdp_epsilon,
     gdp_required_noise_multiplier,
@@ -784,13 +785,149 @@ def _orthonormal_basis_from_cohort_flat(
     return vt[:k, :].T
 
 
+_DP_BASIS_MODES = ("causal", "prg", "public")
+
+
+def _derive_basis_rng(subspace_seed: int, step: int, key: str) -> np.random.Generator:
+    """Derive an isolated PRG generator for public/causal DP subspace bases."""
+    payload = f"fedsvd-basis|{int(subspace_seed)}|{int(step)}|{key}".encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    return np.random.default_rng(int.from_bytes(digest, "big"))
+
+
+def _prg_orthonormal_columns(dim: int, k: int, rng: np.random.Generator) -> np.ndarray:
+    """Sample a canonical orthonormal matrix of shape ``(dim, k)`` from ``rng``."""
+    k_eff = max(1, min(int(k), int(dim)))
+    g = rng.standard_normal((int(dim), k_eff)).astype(np.float64, copy=False)
+    q, r = np.linalg.qr(g, mode="reduced")
+    diag_signs = np.sign(np.diag(r))
+    diag_signs = np.where(diag_signs == 0.0, 1.0, diag_signs)
+    return q * diag_signs[np.newaxis, :]
+
+
+def _orthonormal_complete(
+    cols: np.ndarray,
+    dim: int,
+    target_k: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Orthonormalize ``cols`` and complete to ``target_k`` columns via ``rng`` exploration."""
+    d = int(dim)
+    k_tgt = max(1, min(int(target_k), d))
+    arr = np.asarray(cols, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] != d:
+        raise ValueError(f"Expected 2D array with {d} rows, got shape {arr.shape}")
+
+    if arr.shape[1] == 0:
+        return _prg_orthonormal_columns(d, k_tgt, rng)
+
+    u_c, s_c, _ = np.linalg.svd(arr, full_matrices=False)
+    if s_c.size == 0 or float(s_c[0]) <= 1e-15:
+        q_base = np.empty((d, 0), dtype=np.float64)
+    else:
+        tol = max(1e-12 * float(s_c[0]), 1e-15)
+        keep = min(int(np.sum(s_c > tol)), k_tgt)
+        q_base = u_c[:, :keep]
+
+    for _attempt in range(16):
+        if q_base.shape[1] >= k_tgt:
+            break
+        need = k_tgt - q_base.shape[1]
+        cand = rng.standard_normal((d, need + 2)).astype(np.float64, copy=False)
+        if q_base.shape[1] > 0:
+            cand = cand - np.dot(q_base, np.dot(q_base.T, cand))
+            cand = cand - np.dot(q_base, np.dot(q_base.T, cand))
+        u_e, s_e, _ = np.linalg.svd(cand, full_matrices=False)
+        valid = int(np.sum(s_e > 1e-10))
+        if valid <= 0:
+            continue
+        take = min(need, valid)
+        new_cols = u_e[:, :take]
+        if q_base.shape[1] > 0:
+            new_cols = new_cols - np.dot(q_base, np.dot(q_base.T, new_cols))
+            new_cols = new_cols - np.dot(q_base, np.dot(q_base.T, new_cols))
+            new_cols, r_new = np.linalg.qr(new_cols, mode="reduced")
+            diag_signs = np.sign(np.diag(r_new))
+            diag_signs = np.where(diag_signs == 0.0, 1.0, diag_signs)
+            new_cols = new_cols * diag_signs[np.newaxis, :]
+        q_base = new_cols if q_base.shape[1] == 0 else np.hstack([q_base, new_cols])
+
+    if q_base.shape[1] < k_tgt:
+        for idx in range(d):
+            if q_base.shape[1] >= k_tgt:
+                break
+            e_vec = np.zeros((d, 1), dtype=np.float64)
+            e_vec[idx, 0] = 1.0
+            if q_base.shape[1] > 0:
+                e_vec = e_vec - np.dot(q_base, np.dot(q_base.T, e_vec))
+                e_vec = e_vec - np.dot(q_base, np.dot(q_base.T, e_vec))
+            norm = float(np.linalg.norm(e_vec))
+            if norm > 1e-10:
+                col = e_vec / norm
+                q_base = col if q_base.shape[1] == 0 else np.hstack([q_base, col])
+
+    return q_base[:, :k_tgt]
+
+
+def _validate_orthonormal_matrix(mat: np.ndarray, expected_rows: int, *, label: str) -> np.ndarray:
+    arr = np.asarray(mat, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] != expected_rows or arr.shape[1] < 1 or arr.shape[1] > expected_rows:
+        raise ValueError(
+            f"{label} must be 2D of shape ({expected_rows}, k) with 1 <= k <= {expected_rows}, "
+            f"got {arr.shape}"
+        )
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{label} contains non-finite values")
+    gram = np.dot(arr.T, arr)
+    eye = np.eye(arr.shape[1], dtype=np.float64)
+    if not np.allclose(gram, eye, atol=1e-4, rtol=1e-4):
+        raise ValueError(f"{label} columns must be orthonormal (Q^T Q == I)")
+    return arr.copy()
+
+
+def _validate_and_normalize_public_bases(
+    public_bases: Mapping[str, object],
+    initial_parameters: Mapping[str, object],
+) -> Dict[str, Tuple[str, Tuple[int, ...], Tuple[Optional[np.ndarray], ...]]]:
+    if not isinstance(public_bases, Mapping):
+        raise ValueError("public_bases must be a mapping from parameter key to basis")
+    normalized: Dict[str, Tuple[str, Tuple[int, ...], Tuple[Optional[np.ndarray], ...]]] = {}
+    for key, raw_basis in public_bases.items():
+        if key not in initial_parameters:
+            raise ValueError(f"public_bases key {key!r} is not present in initial_parameters")
+        shape = tuple(_to_numpy(initial_parameters[key]).shape)
+        if len(shape) == 2:
+            if not isinstance(raw_basis, (tuple, list)) or len(raw_basis) != 2:
+                raise ValueError(
+                    f"public_bases[{key!r}] for 2D parameter {shape} must be a (U, V) pair"
+                )
+            u_mat = _validate_orthonormal_matrix(
+                _to_numpy(raw_basis[0]), shape[0], label=f"public_bases[{key!r}][0]"
+            )
+            v_mat = _validate_orthonormal_matrix(
+                _to_numpy(raw_basis[1]), shape[1], label=f"public_bases[{key!r}][1]"
+            )
+            normalized[key] = ("2d", shape, (u_mat, v_mat))
+        else:
+            dim = int(np.prod(shape))
+            val = raw_basis[0] if (isinstance(raw_basis, (tuple, list)) and len(raw_basis) == 1) else raw_basis
+            b_mat = _validate_orthonormal_matrix(
+                _to_numpy(val), dim, label=f"public_bases[{key!r}]"
+            )
+            normalized[key] = ("flat", shape, (b_mat,))
+    return normalized
+
+
 class FedSVDStrategy(Strategy):
     """FedSVD: Adaptive SVD orthogonalization before DP clipping/noising (Lee et al., NeurIPS 2025).
 
-    Extracts orthonormal principal components via NumPy SVD on LoRA parameter updates prior
-    to joint L2 clipping and calibrated Gaussian DP perturbation inside the signal subspace,
-    reducing injected noise variance relative to ambient-space DP while maintaining RDP/GDP
-    privacy accounting.
+    Extracts orthonormal principal components prior to joint L2 clipping and calibrated
+    Gaussian DP perturbation inside the signal subspace, reducing injected noise variance
+    relative to ambient-space DP while maintaining RDP/GDP privacy accounting.
+
+    When ``dp_enabled=True``, basis selection NEVER reads current-round raw private client
+    deltas (``dp_basis_mode`` selects ``"causal"`` prior-release SVD + PRG exploration,
+    ``"prg"`` seed-derived orthonormal subspaces, or explicit orthonormal ``"public"`` bases).
     """
 
     def __init__(
@@ -813,7 +950,21 @@ class FedSVDStrategy(Strategy):
         dp_rounds: Optional[int] = None,
         dp_adjacency: str = "add_remove",
         dp_accountant: str = "rdp",
+        dp_basis_mode: str = "causal",
+        public_bases: Optional[Mapping[str, object]] = None,
+        subspace_seed: int = 42,
+        dp_history_window: int = 4,
+        dp_fixed_denominator: Optional[float] = None,
+        dp_strict_cohort_check: Optional[bool] = None,
     ) -> None:
+        if isinstance(min_fit_clients, bool) or not isinstance(min_fit_clients, int) or min_fit_clients < 1:
+            raise ValueError(f"min_fit_clients must be an int >= 1, got {min_fit_clients!r}")
+        if clients_per_round is not None and (
+            isinstance(clients_per_round, bool)
+            or not isinstance(clients_per_round, int)
+            or clients_per_round < 1
+        ):
+            raise ValueError(f"clients_per_round must be an int >= 1, got {clients_per_round!r}")
         if svd_rank is not None and (isinstance(svd_rank, bool) or int(svd_rank) < 1):
             raise ValueError(f"svd_rank must be >= 1, got {svd_rank!r}")
         if energy_threshold is not None and (
@@ -822,6 +973,32 @@ class FedSVDStrategy(Strategy):
             raise ValueError(
                 f"energy_threshold must be in (0.0, 1.0], got {energy_threshold!r}"
             )
+        if dp_basis_mode not in _DP_BASIS_MODES:
+            raise ValueError(
+                f"dp_basis_mode must be one of {_DP_BASIS_MODES}, got {dp_basis_mode!r}"
+            )
+        if isinstance(subspace_seed, bool) or not isinstance(subspace_seed, int):
+            raise ValueError(f"subspace_seed must be an int, got {subspace_seed!r}")
+        if isinstance(dp_history_window, bool) or not isinstance(dp_history_window, int) or dp_history_window < 1:
+            raise ValueError(f"dp_history_window must be an int >= 1, got {dp_history_window!r}")
+        if dp_fixed_denominator is not None and (
+            isinstance(dp_fixed_denominator, bool)
+            or not math.isfinite(float(dp_fixed_denominator))
+            or float(dp_fixed_denominator) <= 0.0
+        ):
+            raise ValueError(
+                f"dp_fixed_denominator must be finite and > 0, got {dp_fixed_denominator!r}"
+            )
+        if dp_seed is not None and isinstance(dp_seed, bool):
+            raise ValueError(f"dp_seed must be an int or None, got {dp_seed!r}")
+        if dp_delta is not None and (
+            not math.isfinite(float(dp_delta)) or not (0.0 < float(dp_delta) < 1.0)
+        ):
+            raise ValueError(f"dp_delta must be in (0, 1), got {dp_delta!r}")
+        if dp_rounds is not None and (isinstance(dp_rounds, bool) or int(dp_rounds) < 1):
+            raise ValueError(f"dp_rounds must be an int >= 1, got {dp_rounds!r}")
+        if dp_num_clients is not None and (isinstance(dp_num_clients, bool) or int(dp_num_clients) < 1):
+            raise ValueError(f"dp_num_clients must be an int >= 1, got {dp_num_clients!r}")
 
         self.initial_parameters = initial_parameters
         self.evaluate_fn = evaluate_fn
@@ -830,6 +1007,11 @@ class FedSVDStrategy(Strategy):
         self.clients_per_round = (
             int(clients_per_round) if clients_per_round is not None else int(min_fit_clients)
         )
+        if dp_num_clients is not None and int(dp_num_clients) < self.clients_per_round:
+            raise ValueError(
+                f"dp_num_clients ({dp_num_clients}) must be >= clients_per_round ({self.clients_per_round})"
+            )
+
         self.svd_rank = None if svd_rank is None else int(svd_rank)
         self.energy_threshold = None if energy_threshold is None else float(energy_threshold)
         self.freeze_lora_A = bool(freeze_lora_A)
@@ -848,30 +1030,59 @@ class FedSVDStrategy(Strategy):
         self.dp_rounds = None if dp_rounds is None else int(dp_rounds)
         self.dp_adjacency = dp_adjacency
         self.dp_accountant = dp_accountant
+        self.dp_basis_mode = dp_basis_mode
+        self.subspace_seed = int(subspace_seed)
+        self.dp_history_window = int(dp_history_window)
+        self.dp_fixed_denominator = (
+            None if dp_fixed_denominator is None else float(dp_fixed_denominator)
+        )
+        self.dp_strict_cohort_check = (
+            (self.dp_fixed_denominator is None)
+            if dp_strict_cohort_check is None
+            else bool(dp_strict_cohort_check)
+        )
+
         self.dp_accounted_epsilon: Optional[float] = None
         self.dp_q: Optional[float] = None
         self.epsilon_spent: Optional[float] = None
         self.rounds_executed: int = 0
         self.privacy_history: List[Dict[str, object]] = []
         self.last_svd_stats: Dict[str, object] = {}
-
-        if self.dp_enabled:
-            self._configure_dp()
+        self.last_bases: Dict[str, Tuple[str, Tuple[int, ...], Tuple[Optional[np.ndarray], ...]]] = {}
 
         self._frozen_a: OrderedDict[str, torch.Tensor] = (
             OrderedDict((k, v.clone()) for k, v in initial_parameters.items() if _is_lora_a_key(k))
             if self.freeze_lora_A
             else OrderedDict()
         )
+        self._public_bases = (
+            _validate_and_normalize_public_bases(public_bases, initial_parameters)
+            if public_bases is not None
+            else None
+        )
+        if self.dp_enabled and self.dp_basis_mode == "public":
+            if not self._public_bases:
+                raise ValueError("dp_basis_mode='public' requires non-empty public_bases")
+            agg_init_keys = [k for k in initial_parameters.keys() if k not in self._frozen_a]
+            missing_public = [k for k in agg_init_keys if k not in self._public_bases]
+            if missing_public:
+                raise ValueError(
+                    f"dp_basis_mode='public' missing public_bases for keys: {sorted(missing_public)}"
+                )
+
+        if self.dp_enabled:
+            self._configure_dp()
+
         self._global: Dict[str, np.ndarray] = {
             k: _to_numpy(v) for k, v in initial_parameters.items()
         }
         self._allowed_keys = set(initial_parameters.keys())
-        self._rng = (
-            np.random.default_rng(self.dp_seed)
-            if self.dp_seed is not None
-            else np.random.default_rng()
-        )
+        self._dp_delta_history: Dict[str, Deque[np.ndarray]] = {
+            k: deque(maxlen=self.dp_history_window) for k in initial_parameters.keys()
+        }
+        self._dp_generator: Optional[torch.Generator] = None
+        if self.dp_enabled and self.dp_seed is not None:
+            self._dp_generator = torch.Generator(device="cpu").manual_seed(int(self.dp_seed))
 
     def _configure_dp(self) -> None:
         if not math.isfinite(self.dp_clip_norm) or self.dp_clip_norm <= 0.0:
@@ -943,6 +1154,144 @@ class FedSVDStrategy(Strategy):
             )[0]
         )
 
+    def _resolve_dp_basis(
+        self,
+        key: str,
+        shape: Tuple[int, ...],
+        step: int,
+    ) -> Tuple[str, Tuple[int, ...], Tuple[Optional[np.ndarray], ...]]:
+        """Resolve orthonormal projection basis without inspecting current-round private deltas."""
+        if self._public_bases is not None and key in self._public_bases:
+            return self._public_bases[key]
+        if self.dp_basis_mode == "public":
+            raise ValueError(f"dp_basis_mode='public' missing public basis for key {key!r}")
+
+        hist = list(self._dp_delta_history.get(key, ()))
+        if len(shape) == 2:
+            m, n = shape
+            if self.svd_rank is not None and self.svd_rank >= m and self.svd_rank >= n:
+                return ("2d_identity", shape, ())
+
+            rng_l = _derive_basis_rng(self.subspace_seed, step, f"{key}:left")
+            rng_r = _derive_basis_rng(self.subspace_seed, step, f"{key}:right")
+
+            if self.dp_basis_mode == "prg" or not hist:
+                if self.svd_rank is None:
+                    return ("2d_identity", shape, ())
+                target_l = min(self.svd_rank, m)
+                target_r = min(self.svd_rank, n)
+                u_k = None if target_l == m else _prg_orthonormal_columns(m, target_l, rng_l)
+                v_k = None if target_r == n else _prg_orthonormal_columns(n, target_r, rng_r)
+                if u_k is None and v_k is None:
+                    return ("2d_identity", shape, ())
+                return ("2d", shape, (u_k, v_k))
+
+            if self.svd_rank is None and (self.energy_threshold is None or self.energy_threshold >= 1.0):
+                return ("2d_identity", shape, ())
+
+            stacked_left = np.hstack(hist)
+            stacked_right = np.hstack([d.T for d in hist])
+            u_full, s_left, _ = np.linalg.svd(stacked_left, full_matrices=False)
+            v_full, s_right, _ = np.linalg.svd(stacked_right, full_matrices=False)
+
+            if float(np.sum(np.square(s_left))) <= _ZERO_SV_EPS:
+                u_base = np.empty((m, 0), dtype=np.float64)
+            else:
+                k_l = _select_adaptive_rank(
+                    s_left, svd_rank=self.svd_rank, energy_threshold=self.energy_threshold
+                )
+                u_base = u_full[:, :k_l]
+
+            if float(np.sum(np.square(s_right))) <= _ZERO_SV_EPS:
+                v_base = np.empty((n, 0), dtype=np.float64)
+            else:
+                k_r = _select_adaptive_rank(
+                    s_right, svd_rank=self.svd_rank, energy_threshold=self.energy_threshold
+                )
+                v_base = v_full[:, :k_r]
+
+            explore = (self.rounds_executed % 2) == 1
+            if self.svd_rank is not None:
+                target_l = min(self.svd_rank, m)
+                if target_l == m:
+                    u_k = None
+                elif explore or u_base.shape[1] == 0:
+                    u_k = _orthonormal_complete(u_base, m, target_l, rng_l)
+                else:
+                    u_k = u_base
+
+                target_r = min(self.svd_rank, n)
+                if target_r == n:
+                    v_k = None
+                elif explore or v_base.shape[1] == 0:
+                    v_k = _orthonormal_complete(v_base, n, target_r, rng_r)
+                else:
+                    v_k = v_base
+            else:
+                if u_base.shape[1] == 0:
+                    u_k = None
+                elif explore and u_base.shape[1] < m:
+                    target_l = min(m, u_base.shape[1] + 1)
+                    u_k = None if target_l == m else _orthonormal_complete(u_base, m, target_l, rng_l)
+                else:
+                    u_k = u_base
+
+                if v_base.shape[1] == 0:
+                    v_k = None
+                elif explore and v_base.shape[1] < n:
+                    target_r = min(n, v_base.shape[1] + 1)
+                    v_k = None if target_r == n else _orthonormal_complete(v_base, n, target_r, rng_r)
+                else:
+                    v_k = v_base
+
+            if u_k is None and v_k is None:
+                return ("2d_identity", shape, ())
+            return ("2d", shape, (u_k, v_k))
+
+        # Non-2D parameter tensor
+        dim = int(np.prod(shape))
+        if self.svd_rank is not None and self.svd_rank >= dim:
+            return ("flat_identity", shape, ())
+
+        rng_f = _derive_basis_rng(self.subspace_seed, step, f"{key}:flat")
+        if self.dp_basis_mode == "prg" or not hist:
+            if self.svd_rank is None:
+                return ("flat_identity", shape, ())
+            target_k = min(self.svd_rank, dim)
+            return ("flat", shape, (_prg_orthonormal_columns(dim, target_k, rng_f),))
+
+        if self.svd_rank is None and (self.energy_threshold is None or self.energy_threshold >= 1.0):
+            return ("flat_identity", shape, ())
+
+        flat_hist = np.vstack([d.reshape(1, -1) for d in hist])
+        _u, s, vt = np.linalg.svd(flat_hist, full_matrices=False)
+        if float(np.sum(np.square(s))) <= _ZERO_SV_EPS:
+            base_cols = np.empty((dim, 0), dtype=np.float64)
+        else:
+            k_hist = _select_adaptive_rank(
+                s, svd_rank=self.svd_rank, energy_threshold=self.energy_threshold
+            )
+            base_cols = vt[:k_hist, :].T
+
+        explore = (self.rounds_executed % 2) == 1
+        if self.svd_rank is not None:
+            target_k = min(self.svd_rank, dim)
+            if explore or base_cols.shape[1] == 0:
+                basis = _orthonormal_complete(base_cols, dim, target_k, rng_f)
+            else:
+                basis = base_cols
+        else:
+            if base_cols.shape[1] == 0:
+                return ("flat_identity", shape, ())
+            if explore and base_cols.shape[1] < dim:
+                target_k = min(dim, base_cols.shape[1] + 1)
+                if target_k == dim:
+                    return ("flat_identity", shape, ())
+                basis = _orthonormal_complete(base_cols, dim, target_k, rng_f)
+            else:
+                basis = base_cols
+        return ("flat", shape, (basis,))
+
     def initialize_parameters(self) -> Optional[OrderedDict[str, torch.Tensor]]:
         return self.initial_parameters
 
@@ -954,13 +1303,40 @@ class FedSVDStrategy(Strategy):
         if not results:
             return None
 
+        if self.dp_enabled:
+            raw_norm = normalize_updates(list(results))
+            for cid, _params, num_examples in raw_norm:
+                if (
+                    isinstance(num_examples, bool)
+                    or not isinstance(num_examples, (int, np.integer))
+                    or int(num_examples) <= 0
+                ):
+                    raise ValueError(
+                        f"FedSVDStrategy client {cid} num_examples must be a positive integer under DP, "
+                        f"got {num_examples!r}"
+                    )
+
         sanitized, _weights, device = _sanitized_updates(results, weighted=False)
         n = len(sanitized)
-        if self.dp_enabled and self._explicit_clients_per_round and n != self.clients_per_round:
-            raise ValueError(
-                f"received {n} updates but clients_per_round is {self.clients_per_round}; "
-                "cohort size mismatch alters DP sensitivity"
+        if self.dp_enabled:
+            if self.dp_adjacency == "replace_one":
+                if n != self.clients_per_round:
+                    raise ValueError(
+                        f"received {n} updates but clients_per_round is {self.clients_per_round}; "
+                        "cohort size mismatch alters DP sensitivity"
+                    )
+            elif self.dp_strict_cohort_check and n != self.clients_per_round:
+                raise ValueError(
+                    f"received {n} updates but clients_per_round is {self.clients_per_round}; "
+                    "cohort size mismatch alters DP sensitivity"
+                )
+            denom = (
+                float(self.dp_fixed_denominator)
+                if self.dp_fixed_denominator is not None
+                else float(self.clients_per_round)
             )
+        else:
+            denom = float(n)
 
         for cid, params, _num in sanitized:
             extra = set(params.keys()) - self._allowed_keys
@@ -993,91 +1369,167 @@ class FedSVDStrategy(Strategy):
             for key in agg_keys
         }
 
-        # Step 1: Extract orthogonal principal components via SVD and project client updates.
-        bases: Dict[str, Tuple[str, Tuple[int, ...], Tuple[np.ndarray, ...]]] = {}
+        # Step 1: Select orthonormal bases and project client updates.
+        # Under DP, basis selection strictly depends only on public/PRG or prior DP releases.
+        bases: Dict[str, Tuple[str, Tuple[int, ...], Tuple[Optional[np.ndarray], ...]]] = {}
         projected_per_client: List[List[np.ndarray]] = [[] for _ in range(n)]
         per_key_ranks: Dict[str, Tuple[int, ...]] = {}
         ambient_dim = 0
         subspace_dim = 0
+        basis_step = self.rounds_executed + 1
 
         for key in agg_keys:
             deltas = per_key_deltas[key]
             shape = self._global[key].shape
             ambient_dim += int(np.prod(shape))
-            if len(shape) == 2:
+
+            if self.dp_enabled:
+                entry = self._resolve_dp_basis(key, shape, step=basis_step)
+            elif len(shape) == 2:
                 u_k, v_k = _orthonormal_columns_from_cohort_2d(
                     deltas,
                     svd_rank=self.svd_rank,
                     energy_threshold=self.energy_threshold,
                 )
-                bases[key] = ("2d", shape, (u_k, v_k))
-                per_key_ranks[key] = (int(u_k.shape[1]), int(v_k.shape[1]))
-                subspace_dim += int(u_k.shape[1] * v_k.shape[1])
-                for i, d_mat in enumerate(deltas):
-                    proj = (u_k.T @ d_mat @ v_k).reshape(-1)
-                    projected_per_client[i].append(proj)
+                entry = ("2d", shape, (u_k, v_k))
             else:
                 basis = _orthonormal_basis_from_cohort_flat(
                     deltas,
                     svd_rank=self.svd_rank,
                     energy_threshold=self.energy_threshold,
                 )
-                bases[key] = ("flat", shape, (basis,))
+                entry = ("flat", shape, (basis,))
+
+            kind, _entry_shape, mats = entry
+            bases[key] = entry
+
+            if kind == "2d_identity":
+                per_key_ranks[key] = (shape[0], shape[1])
+                subspace_dim += int(shape[0] * shape[1])
+                for i, d_mat in enumerate(deltas):
+                    projected_per_client[i].append(d_mat.reshape(-1))
+            elif kind == "2d":
+                u_k, v_k = mats
+                k_l = shape[0] if u_k is None else int(u_k.shape[1])
+                k_r = shape[1] if v_k is None else int(v_k.shape[1])
+                per_key_ranks[key] = (k_l, k_r)
+                subspace_dim += k_l * k_r
+                for i, d_mat in enumerate(deltas):
+                    tmp = d_mat if u_k is None else np.dot(u_k.T, d_mat)
+                    proj = (tmp if v_k is None else np.dot(tmp, v_k)).reshape(-1)
+                    projected_per_client[i].append(proj)
+            elif kind == "flat_identity":
+                dim = int(np.prod(shape))
+                per_key_ranks[key] = (dim,)
+                subspace_dim += dim
+                for i, d_arr in enumerate(deltas):
+                    projected_per_client[i].append(d_arr.reshape(-1))
+            else:
+                (basis,) = mats
+                assert basis is not None
                 per_key_ranks[key] = (int(basis.shape[1]),)
                 subspace_dim += int(basis.shape[1])
                 for i, d_arr in enumerate(deltas):
-                    proj = basis.T @ d_arr.reshape(-1)
+                    proj = np.dot(basis.T, d_arr.reshape(-1))
                     projected_per_client[i].append(proj)
 
         # Step 2: Joint L2 clipping inside the orthogonal subspace.
         clipped_vectors: List[np.ndarray] = []
         for i in range(n):
             z_i = np.concatenate(projected_per_client[i], axis=0)
+            if not np.isfinite(z_i).all():
+                raise ValueError("Non-finite projected client vector encountered in FedSVDStrategy")
             if self.dp_enabled:
                 z_norm = float(np.linalg.norm(z_i))
+                if not math.isfinite(z_norm):
+                    raise ValueError("Non-finite projected client norm encountered in FedSVDStrategy")
                 scale = min(1.0, self.dp_clip_norm / (z_norm + _NORM_EPS))
                 z_i = z_i * scale
             clipped_vectors.append(z_i)
 
-        # Step 3: Uniform average + calibrated Gaussian DP perturbation in subspace.
-        mean_z = np.mean(np.vstack(clipped_vectors), axis=0)
+        # Step 3: Uniform average over fixed denominator + calibrated Gaussian DP perturbation.
+        sum_z = np.sum(np.vstack(clipped_vectors), axis=0)
+        mean_z = sum_z / denom
+        if not np.isfinite(mean_z).all():
+            raise ValueError("Non-finite aggregated subspace vector encountered in FedSVDStrategy")
+
         noise_std = 0.0
         if self.dp_enabled:
             assert self.dp_noise_multiplier is not None
             c_adj = ADJACENCY_SENSITIVITY_FACTOR[self.dp_adjacency]
-            noise_std = c_adj * self.dp_noise_multiplier * self.dp_clip_norm / float(n)
+            noise_std = c_adj * self.dp_noise_multiplier * self.dp_clip_norm / denom
+            if not math.isfinite(noise_std) or noise_std < 0.0:
+                raise ValueError(f"Non-finite or negative noise_std: {noise_std!r}")
             if noise_std > 0.0:
-                noise = self._rng.normal(loc=0.0, scale=noise_std, size=mean_z.shape[0])
+                noise_t = sample_gaussian_noise(
+                    (int(mean_z.shape[0]),),
+                    noise_std,
+                    generator=self._dp_generator if self.dp_seed is not None else None,
+                    device=torch.device("cpu"),
+                    dtype=torch.float64,
+                    csprng=(self.dp_seed is None),
+                    high_precision=(self.dp_seed is not None),
+                )
+                noise = noise_t.detach().cpu().numpy()
+                if not np.isfinite(noise).all():
+                    raise ValueError("Non-finite DP noise generated in FedSVDStrategy")
                 noisy_z = mean_z + noise
             else:
                 noisy_z = mean_z
         else:
             noisy_z = mean_z
 
-        # Step 4: Reconstruct parameter-space updates and advance global state.
-        aggregated: OrderedDict[str, torch.Tensor] = OrderedDict()
+        if not np.isfinite(noisy_z).all():
+            raise ValueError("Non-finite noisy subspace vector encountered in FedSVDStrategy")
+
+        # Step 4: Reconstruct parameter-space updates into staging buffers for atomic commit.
+        staged_aggregated: OrderedDict[str, torch.Tensor] = OrderedDict()
+        staged_global: Dict[str, np.ndarray] = {}
+        staged_recon_deltas: Dict[str, np.ndarray] = {}
         offset = 0
         for key in agg_keys:
             kind, shape, mats = bases[key]
-            if kind == "2d":
+            if kind == "2d_identity":
+                sz = int(shape[0] * shape[1])
+                recon_delta = noisy_z[offset : offset + sz].reshape(shape)
+            elif kind == "2d":
                 u_k, v_k = mats
-                k_l, k_r = u_k.shape[1], v_k.shape[1]
+                k_l = shape[0] if u_k is None else int(u_k.shape[1])
+                k_r = shape[1] if v_k is None else int(v_k.shape[1])
                 sz = k_l * k_r
                 z_slice = noisy_z[offset : offset + sz].reshape((k_l, k_r))
-                recon_delta = u_k @ z_slice @ v_k.T
+                tmp = z_slice if u_k is None else np.dot(u_k, z_slice)
+                recon_delta = tmp if v_k is None else np.dot(tmp, v_k.T)
+            elif kind == "flat_identity":
+                sz = int(np.prod(shape))
+                recon_delta = noisy_z[offset : offset + sz].reshape(shape)
             else:
                 (basis,) = mats
-                sz = basis.shape[1]
+                assert basis is not None
+                sz = int(basis.shape[1])
                 z_slice = noisy_z[offset : offset + sz]
-                recon_delta = (basis @ z_slice).reshape(shape)
+                recon_delta = np.dot(basis, z_slice).reshape(shape)
             offset += sz
+
+            if not np.isfinite(recon_delta).all():
+                raise ValueError(f"Non-finite reconstructed delta for {key!r} in FedSVDStrategy")
             updated = self._global[key] + recon_delta
-            self._global[key] = updated
-            aggregated[key] = _to_torch(updated, device)
+            if not np.isfinite(updated).all():
+                raise ValueError(f"Non-finite updated global parameter for {key!r} in FedSVDStrategy")
+            staged_recon_deltas[key] = recon_delta.copy()
+            staged_global[key] = updated
+            staged_aggregated[key] = _to_torch(updated, device)
 
         if self.freeze_lora_A:
             for key, frozen in self._frozen_a.items():
-                aggregated[key] = frozen.clone().to(device=device)
+                staged_aggregated[key] = frozen.clone().to(device=device)
+
+        # Atomic state commit after all validation and finiteness checks pass.
+        for key, updated in staged_global.items():
+            self._global[key] = updated
+        if self.dp_enabled:
+            for key, recon_delta in staged_recon_deltas.items():
+                self._dp_delta_history[key].append(recon_delta)
 
         self.rounds_executed += 1
         if self.dp_enabled and self.dp_delta is not None:
@@ -1092,6 +1544,7 @@ class FedSVDStrategy(Strategy):
                 }
             )
 
+        self.last_bases = bases
         self.last_svd_stats = {
             "server_round": int(server_round),
             "ambient_dim": ambient_dim,
@@ -1101,8 +1554,9 @@ class FedSVDStrategy(Strategy):
             ),
             "noise_std_subspace": noise_std,
             "per_key_ranks": per_key_ranks,
+            "dp_basis_mode": self.dp_basis_mode if self.dp_enabled else "cohort_svd",
         }
-        return aggregated
+        return staged_aggregated
 
     def evaluate(
         self,

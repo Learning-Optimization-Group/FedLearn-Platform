@@ -12,7 +12,13 @@ from typing import Dict, Iterable, Optional, Sequence, Tuple
 
 import torch
 
-from fedlearn.privacy.dp_mechanism import ADJACENCY_SENSITIVITY_FACTOR, dp_aggregate
+from fedlearn.hardware.precision import assert_dp_fp32
+from fedlearn.privacy.dp_mechanism import (
+    ADJACENCY_SENSITIVITY_FACTOR,
+    dp_aggregate,
+    dp_fp32_matmul_scope,
+    sample_gaussian_noise,
+)
 from fedlearn.privacy.subspace import SubspaceProjector
 from fedlearn.server._update_normalize import normalize_updates
 
@@ -31,6 +37,8 @@ def subspace_dp_aggregate(
     generator: Optional[torch.Generator] = None,
     public_cohort: Optional[int] = None,
     subspace_basis: Optional[torch.Tensor] = None,
+    csprng_noise: Optional[bool] = None,
+    high_precision_noise: bool = False,
 ) -> "OrderedDict[str, torch.Tensor]":
     """Central Differential Privacy in an intrinsic subspace R^k (Yu et al. 2021).
 
@@ -55,12 +63,14 @@ def subspace_dp_aggregate(
         raise ValueError(f"adjacency must be one of {sorted(ADJACENCY_SENSITIVITY_FACTOR)}, got {adjacency!r}")
     if not results:
         raise ValueError("subspace_dp_aggregate requires at least one client update.")
-    if clip_norm is None or clip_norm <= 0:
-        raise ValueError(f"clip_norm (C) must be positive, got {clip_norm}")
-    if noise_multiplier is None or noise_multiplier < 0:
-        raise ValueError(f"noise_multiplier (z) must be >= 0, got {noise_multiplier}")
+    if clip_norm is None or not math.isfinite(clip_norm) or clip_norm <= 0:
+        raise ValueError(f"clip_norm (C) must be positive and finite, got {clip_norm}")
+    if noise_multiplier is None or not math.isfinite(noise_multiplier) or noise_multiplier < 0:
+        raise ValueError(f"noise_multiplier must be non-negative and finite, got {noise_multiplier}")
     if subspace_dim is None or subspace_dim < 1:
         raise ValueError(f"subspace_dim (k) must be >= 1, got {subspace_dim}")
+
+    use_csprng = (generator is None) if csprng_noise is None else bool(csprng_noise)
 
     keys = sorted(aggregatable_keys)
     if not keys:
@@ -87,72 +97,80 @@ def subspace_dp_aggregate(
             generator=generator,
             adjacency=adjacency,
             public_cohort=public_cohort,
+            csprng_noise=use_csprng,
+            high_precision_noise=high_precision_noise,
         )
 
-    projector = SubspaceProjector(
-        in_dim=d,
-        subspace_dim=subspace_dim,
-        base_seed=subspace_seed,
-        rotating=rotating_subspace,
-        basis=subspace_basis,
-    )
+    with dp_fp32_matmul_scope():
+        projector = SubspaceProjector(
+            in_dim=d,
+            subspace_dim=subspace_dim,
+            base_seed=subspace_seed,
+            rotating=rotating_subspace,
+            basis=subspace_basis,
+        )
 
-    # Reference parameters in CPU float32
-    ref: "OrderedDict[str, torch.Tensor]" = OrderedDict()
-    for k in keys:
-        if k not in global_params:
-            raise KeyError(f"aggregatable key {k!r} missing from global_params.")
-        ref[k] = global_params[k].detach().float().cpu()
-
-    # Project and clip each client's delta in R^k
-    clipped_z = []
-    for _cid, params, _num_examples in normalized:
-        delta = OrderedDict((k, params[k].detach().float().cpu() - ref[k]) for k in keys)
-        # Verify finite
+        # Reference parameters in CPU float32
+        ref: "OrderedDict[str, torch.Tensor]" = OrderedDict()
         for k in keys:
-            if not torch.isfinite(delta[k]).all():
-                raise ValueError("Non-finite client update delta encountered in subspace_dp_aggregate.")
-        z_i = projector.project_dict(delta, keys, server_round=server_round)
-        if not torch.isfinite(z_i).all():
-            raise ValueError("Non-finite projected coordinates encountered in subspace_dp_aggregate.")
-        z_norm = float(torch.linalg.vector_norm(z_i.double()).item())
-        if math.isnan(z_norm) or math.isinf(z_norm):
-            raise ValueError("Non-finite projected norm encountered in subspace_dp_aggregate.")
-        scale = min(1.0, float(clip_norm) / (z_norm + 1e-12))
-        clipped_z.append(z_i * scale)
+            if k not in global_params:
+                raise KeyError(f"aggregatable key {k!r} missing from global_params.")
+            ref[k] = global_params[k].detach().float().cpu()
+        assert_dp_fp32(ref, name="subspace_dp_reference")
 
-    # Uniform average in R^k
-    sum_z = torch.zeros(subspace_dim, dtype=torch.float32)
-    for z in clipped_z:
-        sum_z = sum_z + z
-    mean_z = sum_z / float(n)
+        # Project and clip each client's delta in R^k
+        clipped_z = []
+        for _cid, params, _num_examples in normalized:
+            delta = OrderedDict((k, params[k].detach().float().cpu() - ref[k]) for k in keys)
+            # Verify finite
+            for k in keys:
+                if not torch.isfinite(delta[k]).all():
+                    raise ValueError("Non-finite client update delta encountered in subspace_dp_aggregate.")
+            assert_dp_fp32(delta, name="subspace_dp_delta")
+            z_i = projector.project_dict(delta, keys, server_round=server_round)
+            if not torch.isfinite(z_i).all():
+                raise ValueError("Non-finite projected coordinates encountered in subspace_dp_aggregate.")
+            z_norm = float(torch.linalg.vector_norm(z_i.double()).item())
+            if math.isnan(z_norm) or math.isinf(z_norm):
+                raise ValueError("Non-finite projected norm encountered in subspace_dp_aggregate.")
+            scale = min(1.0, float(clip_norm) / (z_norm + 1e-12))
+            clipped_z.append(z_i * scale)
 
-    # Add calibrated Gaussian DP noise in R^k: sensitivity is c * C / n
-    if noise_multiplier is None or not math.isfinite(noise_multiplier) or noise_multiplier < 0.0:
-        raise ValueError(f"noise_multiplier must be non-negative and finite, got {noise_multiplier}")
-    if clip_norm is None or not math.isfinite(clip_norm) or clip_norm <= 0.0:
-        raise ValueError(f"clip_norm must be positive and finite, got {clip_norm}")
+        # Uniform average in R^k
+        sum_z = torch.zeros(subspace_dim, dtype=torch.float32)
+        for z in clipped_z:
+            sum_z = sum_z + z
+        mean_z = sum_z / float(n)
 
-    std = ADJACENCY_SENSITIVITY_FACTOR[adjacency] * float(noise_multiplier) * float(clip_norm) / float(n)
-    if not math.isfinite(std) or std < 0.0:
-        raise ValueError(f"std must be non-negative and finite, got {std}")
-    if std > 0.0:
-        if generator is None:
-            generator = torch.Generator()
-            generator.seed()
-        noise = torch.empty(subspace_dim, dtype=torch.float32)
-        noise.normal_(mean=0.0, std=std, generator=generator)
-        noisy_z = mean_z + noise
-    else:
-        noisy_z = mean_z
+        # Add calibrated Gaussian DP noise in R^k: sensitivity is c * C / n
+        std = ADJACENCY_SENSITIVITY_FACTOR[adjacency] * float(noise_multiplier) * float(clip_norm) / float(n)
+        if not math.isfinite(std) or std < 0.0:
+            raise ValueError(f"std must be non-negative and finite, got {std}")
+        if std > 0.0:
+            if generator is None and not use_csprng:
+                generator = torch.Generator()
+                generator.seed()
+            noise = sample_gaussian_noise(
+                (subspace_dim,),
+                std,
+                generator=generator,
+                device=mean_z.device,
+                dtype=torch.float32,
+                csprng=use_csprng,
+                high_precision=high_precision_noise,
+            )
+            noisy_z = mean_z + noise
+        else:
+            noisy_z = mean_z
 
-    # Reconstruct update delta in R^d: Delta_global = P_t * noisy_z
-    recon_delta = projector.reconstruct_dict(noisy_z, ref, keys, server_round=server_round)
+        # Reconstruct update delta in R^d: Delta_global = P_t * noisy_z
+        recon_delta = projector.reconstruct_dict(noisy_z, ref, keys, server_round=server_round)
 
-    out: "OrderedDict[str, torch.Tensor]" = OrderedDict()
-    for k in keys:
-        out[k] = ref[k] + recon_delta[k]
-        if "running_var" in k or k.endswith(".var"):
-            out[k] = torch.clamp(out[k], min=1e-6)
+        out: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+        for k in keys:
+            out[k] = ref[k] + recon_delta[k]
+            if "running_var" in k or k.endswith(".var"):
+                out[k] = torch.clamp(out[k], min=1e-6)
 
-    return out
+        assert_dp_fp32(out, name="subspace_dp_output")
+        return out
