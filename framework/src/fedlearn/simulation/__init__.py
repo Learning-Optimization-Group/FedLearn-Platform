@@ -21,22 +21,47 @@ Two design commitments, both load-bearing:
   can route any fraction of clients through the real safetensors encode/decode path, so
   simulation never silently stops testing serialization.
 """
+from __future__ import annotations
 
-from .partition import (
-    dirichlet_partition,
-    iid_partition,
-    partition_report,
-    pathological_partition,
-    shard_partition,
-)
-from .rng import ClientRng, RunRng
+from importlib import import_module
+
+_EXPORTS = {
+    "SimulatedFederation": ".federation",
+    "SimulationResult": ".federation",
+    "RoundRecord": ".federation",
+    "dirichlet_partition": ".partition",
+    "iid_partition": ".partition",
+    "partition_report": ".partition",
+    "pathological_partition": ".partition",
+    "patient_iid_partition": ".partition",
+    "shard_partition": ".partition",
+    "ClientRng": ".rng",
+    "RunRng": ".rng",
+}
 
 __all__ = [
+    "SimulatedFederation",
+    "SimulationResult",
+    "RoundRecord",
     "dirichlet_partition",
     "iid_partition",
     "pathological_partition",
+    "patient_iid_partition",
     "shard_partition",
     "partition_report",
     "ClientRng",
     "RunRng",
 ]
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = import_module(_EXPORTS[name], __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
