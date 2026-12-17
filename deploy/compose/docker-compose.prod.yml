@@ -61,7 +61,7 @@ services:
       - ${GRPC_TLS_CERT_FILE:?GRPC_TLS_CERT_FILE is required}:/etc/fedlearn/grpc/server.crt:ro
       - ${GRPC_TLS_KEY_FILE:?GRPC_TLS_KEY_FILE is required}:/etc/fedlearn/grpc/server.key:ro
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/actuator/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/actuator/health/readiness"]
       interval: 15s
       timeout: 5s
       retries: 5
