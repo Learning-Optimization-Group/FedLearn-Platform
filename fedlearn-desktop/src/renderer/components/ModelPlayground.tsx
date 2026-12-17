@@ -78,6 +78,7 @@ const ModelPlayground: React.FC = () => {
     setTextInput('');
     setPrompt('');
     setStreamingText('');
+    streamingRef.current = '';
     setStopped(false);
     setMessages([]);
   }, [selectedId]);
@@ -140,8 +141,12 @@ const ModelPlayground: React.FC = () => {
         maxNewTokens,
         temperature,
       });
-      setMessages((m) => [...m, { role: 'assistant', content: streamingRef.current }]);
+      const finalText = streamingRef.current || (res.success && res.result ? ((res.result as GenerationResult).generatedText ?? '') : '');
+      if (res.success || finalText.length > 0) {
+        setMessages((m) => [...m, { role: 'assistant', content: finalText }]);
+      }
       setStreamingText('');
+      streamingRef.current = '';
       if (res.success && res.result && (res.result as GenerationResult).finishReason === 'stopped') {
         setStopped(true);
       } else if (!res.success) {
