@@ -10,8 +10,8 @@
 #
 # Modes:
 #   ./deploy/scripts/verify_tls_checklist.sh --dry-run
-#   ./deploy/scripts/verify_tls_checklist.sh --host fedlearn.example.org
-#   ./deploy/scripts/verify_tls_checklist.sh --host fedlearn.example.org --ssh ubuntu@1.2.3.4 --grpc-port 50000
+#   ./deploy/scripts/verify_tls_checklist.sh --host fl.example.com
+#   ./deploy/scripts/verify_tls_checklist.sh --host fl.example.com --ssh ubuntu@192.0.2.10 --grpc-port 50000
 # =============================================================================
 set -euo pipefail
 
@@ -142,7 +142,7 @@ check_local_template_and_tools() {
 }
 
 run_dry_plan() {
-    local preview_host="${HOST:-fedlearn.duckdns.org}"
+    local preview_host="${HOST:-fl.example.com}"
     echo ""
     echo "=== FedLearn TLS Checklist (DRY-RUN) ==="
     echo "No live network connections executed (pass --host <domain> for live checks)."

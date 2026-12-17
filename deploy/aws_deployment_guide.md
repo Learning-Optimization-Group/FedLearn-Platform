@@ -81,7 +81,8 @@ Open your local terminal (on your Mac/PC, not the server) and run these commands
 
 ```bash
 # 1. Tell your terminal where your server is
-export EC2_HOST=<your-ec2-public-ipv4>  # from the EC2 console, e.g. 54.123.45.67
+export EC2_HOST=<your-ec2-public-ipv4>  # from the EC2 console, e.g. 192.0.2.10
+export FEDLEARN_DOMAIN=fl.example.com
 
 # 2. Tell your terminal where your downloaded .pem key is
 export EC2_KEY_PATH=~/.ssh/fedlearn-key.pem  # Replace with where you saved the file
@@ -102,7 +103,8 @@ This runs `ec2-bootstrap.sh` remotely to install Java 21 JRE, Python 3, CPU-only
 
 ```bash
 # Set these once in your shell session (or add to ~/.zshrc)
-export EC2_HOST=54.123.45.67
+export EC2_HOST=192.0.2.10
+export FEDLEARN_DOMAIN=fl.example.com
 export EC2_KEY_PATH=~/.ssh/fedlearn-key.pem
 
 ./scripts/deploy-to-aws.sh
@@ -139,7 +141,8 @@ sudo nano /etc/systemd/system/fedlearn.service
 
 4. **Uncomment them** (delete the `#` at the start of the line) and fill in your actual values:
    - `CORS_ALLOWED_ORIGINS`: If testing locally with frontend, leave it as `http://localhost:5173`. If you have a hosted frontend on Vercel, put that URL here.
-   - `APP_JWT_SECRET`: Run `openssl rand -base64 64` in your local terminal and paste the output here.
+   - `APP_JWT_SECRET`: Run `openssl rand -base64 48 | tr -d '\n'` in your local terminal and paste the output here.
+   - `APP_FL_TOKEN_SECRET`: Run `openssl rand -base64 48 | tr -d '\n'` again for a distinct FL token secret.
    - `APP_INTERNAL_API_KEY`: Run `openssl rand -hex 32` in your local terminal and paste the output here.
 
 5. Save the file and exit nano:
@@ -211,7 +214,7 @@ If you genuinely don't need HTTPS (e.g., a school project), host the SPA on the 
 
 #### Path A — nginx + Let's Encrypt on the same EC2 (cheapest)
 
-Use this when you already have a DNS name pointing at the EC2 IP (DuckDNS, your own domain, etc.) and you want HTTPS. Run on the instance:
+Use this when you already have a DNS name pointing at the EC2 IP (e.g. `fl.example.com`) and you want HTTPS. Run on the instance:
 
 ```bash
 sudo apt-get install -y nginx certbot python3-certbot-nginx

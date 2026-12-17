@@ -40,9 +40,8 @@ FRAMEWORK_SRC="$REPO_ROOT/framework"
 REQUIREMENTS_SRC="$REPO_ROOT/framework/requirements.txt"
 BOOTSTRAP_SCRIPT="$REPO_ROOT/scripts/ec2-bootstrap.sh"
 NGINX_CONF_SRC="$REPO_ROOT/deploy/nginx/fedlearn.conf"
-# Public domain the demo is served on — only used for the post-deploy hints
-# here; ec2-bootstrap.sh reads the same variable when provisioning HTTPS.
-FEDLEARN_DOMAIN="${FEDLEARN_DOMAIN:-fedlearn.duckdns.org}"
+# Public domain the demo is served on (required).
+FEDLEARN_DOMAIN="${FEDLEARN_DOMAIN:-}"
 
 # ── Parse CLI flags ───────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -50,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     --host)        EC2_HOST="$2"; shift 2 ;;
     --key)         EC2_KEY_PATH="$2"; shift 2 ;;
     --user)        EC2_USER="$2"; shift 2 ;;
+    --domain)      FEDLEARN_DOMAIN="$2"; shift 2 ;;
     --skip-build)  SKIP_BUILD=true; shift ;;
     --bootstrap)   RUN_BOOTSTRAP=true; shift ;;
     --restart)     RESTART_SERVICE=true; shift ;;
@@ -62,6 +62,13 @@ if [[ -z "$EC2_HOST" ]]; then
   echo "[ERROR] EC2_HOST is not set."
   echo "        Export it: export EC2_HOST=<public-ip>"
   echo "        Or pass:   --host <public-ip>"
+  exit 1
+fi
+
+if [[ -z "$FEDLEARN_DOMAIN" ]]; then
+  echo "[ERROR] FEDLEARN_DOMAIN is not set."
+  echo "        Export it: export FEDLEARN_DOMAIN=<your-domain>  (e.g. fl.example.com)"
+  echo "        Or pass:   --domain <your-domain>"
   exit 1
 fi
 
@@ -157,7 +164,7 @@ if [[ "$RUN_BOOTSTRAP" == true ]]; then
   echo ""
   echo "[3/5] Running ec2-bootstrap.sh on remote (one-time setup)..."
   scp_cmd "$BOOTSTRAP_SCRIPT" "$EC2_TARGET:~/ec2-bootstrap.sh"
-  ssh_cmd "chmod +x ~/ec2-bootstrap.sh && sudo ~/ec2-bootstrap.sh"
+  ssh_cmd "chmod +x ~/ec2-bootstrap.sh && sudo FEDLEARN_DOMAIN=$(printf '%q' "$FEDLEARN_DOMAIN") ~/ec2-bootstrap.sh"
   echo "      ✓ Bootstrap complete"
 else
   echo ""
@@ -215,10 +222,23 @@ echo ""
 if [[ "$RESTART_SERVICE" == true ]]; then
   echo "[5/5] Restarting fedlearn systemd service..."
   ssh_cmd "sudo systemctl restart fedlearn"
-  sleep 3
+  echo "      Waiting for http://127.0.0.1:8081/actuator/health (bounded smoke gate)..."
+  SMOKE_OK=false
+  for _attempt in $(seq 1 24); do
+    if ssh_cmd "curl -fsS --max-time 5 http://127.0.0.1:8081/actuator/health >/dev/null 2>&1"; then
+      SMOKE_OK=true
+      break
+    fi
+    sleep 5
+  done
+  if [[ "$SMOKE_OK" != true ]]; then
+    echo "[ERROR] Backend health smoke gate failed after 120s on 127.0.0.1:8081/actuator/health" >&2
+    ssh_cmd "sudo systemctl status fedlearn --no-pager -l || true; sudo journalctl -u fedlearn -n 80 --no-pager || true" >&2
+    exit 1
+  fi
   echo "      Service status:"
   ssh_cmd "sudo systemctl status fedlearn --no-pager -l" || true
-  echo "      ✓ Service restarted"
+  echo "      ✓ Service restarted and health smoke gate passed"
 else
   echo "[5/5] Skipping automatic restart (use --restart to enable)"
   echo ""
@@ -229,6 +249,8 @@ else
   echo "      # Secrets are already provisioned by ec2-bootstrap.sh into"
   echo "      # /etc/fedlearn/secrets.env (0600 root:root) and loaded by the"
   echo "      # unit via EnvironmentFile= — do NOT edit secrets into the unit."
+  echo "      # To rotate Base64 JWT/FL secrets manually, generate single-line keys:"
+  echo "      #   openssl rand -base64 48 | tr -d '\\n'"
   echo "      # One-time: set the non-secret CORS origin in the unit, then:"
   echo "      sudo nano /etc/systemd/system/fedlearn.service   # CORS_ALLOWED_ORIGINS"
   echo "      sudo systemctl daemon-reload"

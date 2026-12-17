@@ -21,7 +21,6 @@ ARCHIVE_MANIFEST_PATHS: Tuple[str, ...] = (
     "fl-runtime/benchmarks_persistent_worker.py",
     "fl-runtime/results/worker_persistence_benchmark.json",
     "framework/benchmarks/timing_profiling_benchmark.py",
-    "framework/benchmarks/dp_epsilon_accuracy.py",
     "framework/benchmarks/dp_snr_crossing.py",
     "framework/run_local_test.py",
     "framework/run_full_test_suite.py",
@@ -29,7 +28,6 @@ ARCHIVE_MANIFEST_PATHS: Tuple[str, ...] = (
     "framework/examples/simple_federation/run_server_debug.py",
     "scripts/test-multi-client.sh",
     "scripts/update_txt_dumps.py",
-    "scripts/launch_clients_interactive.sh",
     "scripts/misc",
 )
 
@@ -71,7 +69,10 @@ def _discover_example_artifacts(repo_root: Path, covered_dirs: Iterable[Path]) -
     return found
 
 
-_LIVE_SCAN_SUFFIXES = frozenset({".py", ".sh", ".java", ".yml", ".yaml", ".ts", ".tsx", ".gradle"})
+_LIVE_SCAN_SUFFIXES = frozenset({
+    ".py", ".sh", ".java", ".yml", ".yaml", ".ts", ".tsx", ".gradle",
+    ".properties", ".toml", ".json", ".mjs", ".js",
+})
 _SKIP_SCAN_PARTS = frozenset({
     ".git", ".venv", "node_modules", "build", "dist", "research",
     "__pycache__", ".gradle", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -85,7 +86,25 @@ def _collect_live_sources(
     excluded = {(repo_root / p).resolve() for p in manifest_paths}
     excluded.add(Path(__file__).resolve())
     corpus: List[Tuple[Path, str]] = []
-    for root_name in (".github", "backend", "frontend", "framework", "fl-runtime", "client-docker", "fedlearn-desktop", "scripts"):
+    for src in sorted(repo_root.glob("*.sh")):
+        if not src.is_file():
+            continue
+        resolved = src.resolve()
+        if any(ex == resolved or ex in resolved.parents for ex in excluded):
+            continue
+        corpus.append((resolved, src.read_text(encoding="utf-8", errors="ignore")))
+    for root_name in (
+        ".github",
+        "backend",
+        "frontend",
+        "framework",
+        "fl-runtime",
+        "client-docker",
+        "fedlearn-desktop",
+        "mobile_client",
+        "deploy",
+        "scripts",
+    ):
         root = repo_root / root_name
         if not root.exists():
             continue

@@ -79,13 +79,13 @@ npm run dev
 
 ## 4. Connect VPN
 
-1. Install Cisco Secure Client from `vpn03b.rit.edu`
-2. Open Cisco Secure Client → Enter `vpn.rit.edu` → Connect
-3. Log in with RIT credentials + Duo push
+1. Install the VPN client from your campus portal (e.g. `vpn.example.edu`)
+2. Open the VPN client → Enter `vpn.example.edu` → Connect
+3. Log in with your campus credentials + MFA push
 4. Find your Mac's Wi-Fi IP:
    ```bash
    ifconfig | grep 'inet '
-   # Look for the 10.117.x.x address (NOT the 10.100.x.x VPN address)
+   # Look for the campus Wi-Fi/LAN address (e.g. 192.0.2.x), NOT the tunnel-only VPN address (e.g. 198.51.100.x)
    ```
 
 ---
@@ -145,7 +145,7 @@ pip install -r requirements.txt
 6. Note the **port number** (e.g., `61386`) — it's dynamically assigned each time
 
 ### 6.4 Run the Federated Client
-Ensure your MacBook is connected to the **RIT VPN(vpn.rit.edu)** to get an internal address (e.g., `129.21.x.x` or `10.117.x.x`).
+Ensure your MacBook is connected to the **campus VPN (`vpn.example.edu`)** to get a reachable internal address (e.g., `192.0.2.x`).
 
 Start a Federated Learning project from your React Dashboard on your Mac. When the API spawns the Python aggregation server, run this command on `<lab-host>` to assign it to the network:
 
@@ -175,6 +175,6 @@ PYTHONPATH=.. python3 client.py \
 | `No module 'flwr_datasets'` | Not installed on Mac system Python | `pip3 install flwr-datasets` |
 | `No module 'fedlearn'` on `<lab-host>` | Python couldn't find parent package | Prefix with `PYTHONPATH=..` |
 | `No module 'torchvision'` on `<lab-host>` | PyTorch commented out in requirements.txt | `pip install torch torchvision torchaudio` |
-| VPN IP refused connections | RIT VPN blocks inbound traffic | Use Wi-Fi IP (`10.117.x.x`) instead |
+| VPN IP refused connections | VPN tunnel blocks inbound traffic | Use reachable Wi-Fi/LAN IP (`192.0.2.x`) instead |
 | `.bat` scripts on Mac | Windows scripts configured by default | Switch to `.sh` in `application.properties` |
 | AWS venv path on Mac | Scripts hardcoded to `/home/ec2-user/...` | Comment out `source` and `deactivate` |

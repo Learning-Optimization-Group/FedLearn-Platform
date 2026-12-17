@@ -24,7 +24,7 @@ deployment, what is automated, and what still needs a real host to verify.
   (TLS 1.2/1.3, Mozilla intermediate ciphers, HSTS `max-age=31536000`) and
   proxies to `127.0.0.1:8081`, with a dedicated `/ws-logs` location doing the
   WebSocket upgrade for STOMP log streaming. `__FEDLEARN_DOMAIN__` tokens are
-  rendered by bootstrap from `FEDLEARN_DOMAIN` (default `fedlearn.duckdns.org`).
+  rendered by bootstrap from `FEDLEARN_DOMAIN` (required, e.g. `fl.example.com`).
 - `scripts/deploy-to-aws.sh` ships the template to the instance;
   `scripts/ec2-bootstrap.sh` step 6 installs nginx + certbot, obtains the cert
   with `certbot certonly --webroot` (two-phase: HTTP-only config first, because

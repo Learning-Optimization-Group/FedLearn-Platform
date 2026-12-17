@@ -1,22 +1,37 @@
-# Build-context ignore for `docker build -f client-docker/Dockerfile .` (context = repo root).
-# The client image COPYs framework/ and fl-runtime/ only; keep it lean by dropping dev-only
-# data/tests/cache. Datasets are volume-mounted (docker run -v ...) or downloaded at runtime,
-# never baked into the image (parity with the pre-DA-5 client-docker/scripts/ fork).
+# Repo-root Docker build-context ignore.
+# Keeps fl-runtime/ecg_data/, fl-runtime/benchmarks.py, and
+# framework/tests/fixtures/decomfl_golden/ in the build context while dropping
+# heavy local build artifacts, virtualenvs, node_modules, and non-container trees.
 
-# fl-runtime: exclude the heavy dev-only DATA trees from the client image.
-# NB: data/ and ecg_data/ are data files (no __init__.py) — `import data` resolves to data.py,
-# so excluding the dirs is safe. Do NOT exclude fl-runtime/models/ — it is a tracked CODE package
-# (models/__init__.py exports CnnNet; `from models import CnnNet` resolves to it, not models.py).
+.git/
+**/node_modules/
+.venv*
+venv/
+backend/fl-platform-api/build/
+.gradle/
+**/.gradle/
+frontend/dist/
+frontend/coverage/
+mobile_client/
+wikis/
+design/
+
+# Keep ecg_data/ and benchmarks.py; exclude dev-only data/tests/logs.
 fl-runtime/data/
-fl-runtime/ecg_data/
 fl-runtime/tests/
-fl-runtime/benchmarks.py
 fl-runtime/fl_server_deep_debug.log
 
-# Python / VCS / OS cruft (context-wide, safe)
+# Keep framework/tests/fixtures/decomfl_golden/ while trimming unrelated test trees.
+framework/tests/*
+!framework/tests/fixtures/
+framework/tests/fixtures/*
+!framework/tests/fixtures/decomfl_golden/
+framework/.pytest_cache/
+framework/.coverage
+
+# Python / VCS / OS cruft (context-wide)
 **/__pycache__/
 **/*.py[cod]
 **/*.so
-.git/
 **/*.log
 **/.DS_Store
