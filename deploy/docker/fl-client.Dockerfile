@@ -69,7 +69,8 @@ RUN /opt/venv/bin/pip install --no-cache-dir \
         psutil
 
 COPY --chown=${APP_UID}:${APP_GID} fl-runtime/ /app/fl-runtime/
-COPY --chown=${APP_UID}:${APP_GID} --chmod=755 client-docker/entrypoint.sh /app/entrypoint.sh
+COPY --chown=${APP_UID}:${APP_GID} client-docker/entrypoint.sh /app/entrypoint.sh
+RUN chmod 755 /app/entrypoint.sh
 
 ENV PYTHONPATH=/app/framework/src:/app/fl-runtime \
     HOME=/home/fedlearn \
@@ -117,7 +118,8 @@ RUN /opt/venv/bin/pip install --no-cache-dir \
         nvidia-ml-py==12.575.51
 
 COPY --chown=${APP_UID}:${APP_GID} fl-runtime/ /app/fl-runtime/
-COPY --chown=${APP_UID}:${APP_GID} --chmod=755 client-docker/entrypoint.sh /app/entrypoint.sh
+COPY --chown=${APP_UID}:${APP_GID} client-docker/entrypoint.sh /app/entrypoint.sh
+RUN chmod 755 /app/entrypoint.sh
 
 ENV PYTHONPATH=/app/framework/src:/app/fl-runtime \
     HOME=/home/fedlearn \
