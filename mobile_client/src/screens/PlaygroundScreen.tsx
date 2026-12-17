@@ -359,6 +359,12 @@ function ChatPanel({ model }: { model: InferableModel }) {
       await stopGeneration(model.projectId);
     } catch {
       /* best-effort */
+    } finally {
+      setGenerating(false);
+      setMessages((prev) =>
+        prev.map((m) => (m.streaming ? { role: m.role, content: m.content || streamRef.current } : m)),
+      );
+      streamRef.current = '';
     }
   }, [model.projectId]);
 
