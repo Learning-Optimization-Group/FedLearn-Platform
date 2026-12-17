@@ -994,7 +994,15 @@ def test_m15_decor_sporadic_gossip_cancellation_nan_guard_and_rdp_bounds():
     rdp_rep = decor_rdp_per_round(adj, 1.0, 0.7, 1.5, orders=orders, adjacency="replace_one")
     rdp_add = decor_rdp_per_round(adj, 1.0, 0.7, 1.5, orders=orders, adjacency="add_remove")
     assert rdp_rep == pytest.approx([4.0 * v for v in rdp_add], rel=1e-12)
-    assert "scipy" not in sys.modules
+    proc = _run_clean_python(
+        "import sys, numpy as np\n"
+        "from fedlearn.topology import decor_rdp_per_round\n"
+        "adj = np.array([[0,1,0,1],[1,0,1,0],[0,1,0,1],[1,0,1,0]], dtype=float)\n"
+        "vals = decor_rdp_per_round(adj, 1.0, 0.7, 1.5, orders=[2.0, 4.0], exact=True)\n"
+        "assert len(vals) == 2 and all(v > 0 for v in vals)\n"
+        "assert 'scipy' not in sys.modules and 'torch' not in sys.modules\n"
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 # ==============================================================================
@@ -1029,7 +1037,6 @@ def test_m16_vfl_zero_crypto_torch_scipy_subprocess():
     proc = _run_clean_python(script)
     assert proc.returncode == 0, proc.stderr
     assert "Crypto" not in sys.modules
-    assert "scipy" not in sys.modules
 
 
 def test_m16_ecdh_psi_p256_montgomery_2party_3party_and_rejections():
