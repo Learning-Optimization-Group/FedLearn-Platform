@@ -161,6 +161,17 @@ jobs:
             ${{ matrix.eb-cmd }}
           fi
 
+      - name: Stage per-target checksums
+        working-directory: fedlearn-desktop
+        shell: bash
+        run: |
+          if [ -f release/SHA256SUMS.txt ]; then
+            cp release/SHA256SUMS.txt "release/SHA256SUMS-${{ matrix.name }}.txt"
+          else
+            echo "::error::Missing fedlearn-desktop/release/SHA256SUMS.txt"
+            exit 1
+          fi
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -174,6 +185,7 @@ jobs:
             fedlearn-desktop/release/*.zip
             fedlearn-desktop/release/*.blockmap
             fedlearn-desktop/release/latest*.yml
+            fedlearn-desktop/release/SHA256SUMS-${{ matrix.name }}.txt
           if-no-files-found: warn
           retention-days: 5
 
@@ -185,6 +197,7 @@ jobs:
     # manual cancel so partial artifacts aren't silently shipped.
     if: always() && !cancelled()
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     name: Publish GitHub Release
 
     steps:
@@ -276,6 +289,7 @@ jobs:
             artifacts/**/*.rpm
             artifacts/**/*.AppImage
             artifacts/**/*.zip
+            artifacts/**/SHA256SUMS-*.txt
           fail_on_unmatched_files: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

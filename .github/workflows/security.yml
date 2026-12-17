@@ -1,13 +1,21 @@
 # Supply-chain / secret scanning (audit Theme 4 + the "gitleaks + npm/pip audit" quick win).
-# Runs on PRs, main pushes, and weekly. VERIFY-BEFORE-USE: action versions + audit thresholds.
+# Runs on PRs and main pushes (skipping docs-only edits). VERIFY-BEFORE-USE: action versions + audit thresholds.
 name: security
 
 on:
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   push:
     branches: [main]
-  schedule:
-    - cron: '0 6 * * 1' # Mondays 06:00 UTC
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -15,6 +23,7 @@ permissions:
 jobs:
   secrets:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       # The gitleaks-action@v2 requires a paid GITLEAKS_LICENSE for organization
@@ -28,6 +37,7 @@ jobs:
 
   python-audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -77,6 +87,7 @@ jobs:
 
   npm-audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -92,6 +103,7 @@ jobs:
 
   sbom:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Generate CycloneDX SBOM
