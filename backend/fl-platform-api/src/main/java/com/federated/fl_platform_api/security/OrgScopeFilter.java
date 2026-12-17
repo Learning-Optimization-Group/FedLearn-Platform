@@ -4,6 +4,7 @@ import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.User;
 import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
+import com.federated.fl_platform_api.service.ProjectService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -26,9 +27,12 @@ import java.util.stream.Collectors;
  * {@code SecurityConfig}) so the {@code SecurityContext} is already set when we
  * resolve the user's org memberships.
  *
- * <p>Users with no explicit {@code organization_memberships} rows receive an
- * empty visible org set (fail-closed tenant isolation). Platform admins are
- * marked {@code unrestricted} and see every org.
+ * <p>Registered users are not added to {@code organization_memberships}
+ * automatically; only the bootstrap admin is seeded. A user with no memberships
+ * therefore falls back to the single bootstrap org
+ * ({@link ProjectService#DEFAULT_ORG_ID}), which keeps the single-org deployment
+ * working, while a user with explicit memberships sees exactly those orgs.
+ * Platform admins are marked {@code unrestricted} and see every org.
  */
 @Component
 public class OrgScopeFilter extends OncePerRequestFilter {
@@ -75,11 +79,13 @@ public class OrgScopeFilter extends OncePerRequestFilter {
     }
 
     /**
-     * The organization IDs the user explicitly belongs to (empty when unassociated, failing closed).
+     * The org ids the user belongs to, or {@code {DEFAULT_ORG_ID}} when the user has no
+     * memberships (see class javadoc).
      */
     private Set<UUID> resolveVisibleOrgIds(User user) {
-        return orgMembershipRepository.findByUserId(user.getId()).stream()
+        Set<UUID> orgIds = orgMembershipRepository.findByUserId(user.getId()).stream()
                 .map(OrganizationMembership::getOrgId)
                 .collect(Collectors.toUnmodifiableSet());
+        return orgIds.isEmpty() ? Set.of(ProjectService.DEFAULT_ORG_ID) : orgIds;
     }
 }
