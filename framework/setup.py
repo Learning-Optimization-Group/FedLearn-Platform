@@ -61,8 +61,12 @@ EXTRAS_REQUIRE = {
         'xgboost==3.4.1; platform_system != "Linux"',
     ],
     "compression": [
+        "lz4>=4.3,<5.0",
         "msgpack>=1.0,<2.0",
         "xxhash>=3.0,<4.0",
+    ],
+    "vfl": [
+        "pycryptodome>=3.19,<4.0",
     ],
     "byzfl": ["byzfl==0.0.11"],
     "audit": [

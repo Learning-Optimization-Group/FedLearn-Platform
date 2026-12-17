@@ -26,19 +26,27 @@ from __future__ import annotations
 from importlib import import_module
 
 _EXPORTS = {
+    "SimulatedFederation": ".federation",
+    "SimulationResult": ".federation",
+    "RoundRecord": ".federation",
     "dirichlet_partition": ".partition",
     "iid_partition": ".partition",
     "partition_report": ".partition",
     "pathological_partition": ".partition",
+    "patient_iid_partition": ".partition",
     "shard_partition": ".partition",
     "ClientRng": ".rng",
     "RunRng": ".rng",
 }
 
 __all__ = [
+    "SimulatedFederation",
+    "SimulationResult",
+    "RoundRecord",
     "dirichlet_partition",
     "iid_partition",
     "pathological_partition",
+    "patient_iid_partition",
     "shard_partition",
     "partition_report",
     "ClientRng",
