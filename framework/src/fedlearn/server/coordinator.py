@@ -2,13 +2,16 @@ import logging
 from inspect import getattr_static
 import math
 import os
+import random
+import secrets
 import threading
 from collections import OrderedDict
 import torch
-from typing import Optional, List, Tuple, Dict
+from typing import Optional, List, Sequence, Tuple, Dict
 import time
 from threading import Lock
 from .strategy import Strategy
+from .fedbuff import FedBuff
 from .robust_aggregation import clip_l2_norm
 from .decomfl_strategy import DeComFL   # FR-6: typed dispatch (no circular import — decomfl_strategy doesn't import coordinator)
 
@@ -61,10 +64,29 @@ class FLCoordinator:
                  client_update_l2_clip: Optional[float] = None,
                  num_rounds: Optional[int] = None,
                  async_round_completion: bool = False,
-                 checkpoint_store=None):
+                 checkpoint_store=None,
+                 async_buffer_mode: Optional[bool] = None,
+                 sampling_rate: Optional[float] = None,
+                 sampling_seed: Optional[int] = None):
         self.strategy = strategy
         self.min_clients = min_clients_for_aggregation
         self.clients_per_round = clients_per_round
+        self.async_buffer_mode = (
+            isinstance(strategy, FedBuff) if async_buffer_mode is None else bool(async_buffer_mode)
+        )
+        if sampling_rate is not None:
+            q_val = float(sampling_rate)
+            if not math.isfinite(q_val) or not (0.0 < q_val <= 1.0):
+                raise ValueError(f"sampling_rate must be finite and in (0, 1], got {sampling_rate}")
+            self.sampling_rate: Optional[float] = q_val
+        else:
+            self.sampling_rate = None
+        self._sampling_rng = (
+            random.Random(int(sampling_seed)) if sampling_seed is not None else secrets.SystemRandom()
+        )
+        self._sampled_decisions: Dict[str, bool] = {}
+        self._sampled_cohort: Optional[set[str]] = set() if self.sampling_rate is not None else None
+        self._cohort_sampled_explicitly = False
         self._allowed_client_order = None
         self._fixed_head_layout = None
         undeclared = object()
@@ -92,7 +114,7 @@ class FLCoordinator:
         self._publication_lock = threading.Lock()
         self.checkpoint_store = checkpoint_store
         if checkpoint_store is not None:
-            from .strategy_checkpoint import validate_checkpoint_strategy
+            from .recovery import validate_checkpoint_strategy
             validate_checkpoint_strategy(strategy)
             if type(num_rounds) is not int or num_rounds < 1:
                 raise ValueError("checkpoint recovery requires a fixed positive round budget")
@@ -130,7 +152,8 @@ class FLCoordinator:
         self._round_complete_event = threading.Event()
 
         self._global_model_params: Optional[OrderedDict[str, torch.Tensor]] = None
-        self._client_updates_received: List[Tuple[OrderedDict[str, torch.Tensor], int]] = []
+        self._client_updates_received: List[Tuple[str, OrderedDict[str, torch.Tensor], int]] = []
+        self._client_update_rounds: List[int] = []
         self._registered_clients: set[str] = set()
         # SE-15: pin one connection-token partition to one wire client_id (a 1:1 bijection), so a
         # single valid token cannot be replayed under many client_ids to Sybil the cohort / dominate
@@ -169,6 +192,57 @@ class FLCoordinator:
         # the verified-partition context lives. Returns None when the round is not secure.
         self._secure_session_provider = None
 
+    def _draw_cohort_locked(self, clients: Optional[Sequence[str]] = None) -> Optional[set[str]]:
+        """Draw a fresh Poisson client sampling mask for the current round. Caller holds self._lock."""
+        if self.sampling_rate is None:
+            self._sampled_decisions.clear()
+            self._sampled_cohort = None
+            return None
+        if clients is not None:
+            pool = [str(cid) for cid in clients]
+        elif self._allowed_client_order is not None:
+            pool = list(self._allowed_client_order)
+        else:
+            pool = sorted(self._registered_clients)
+        self._sampled_decisions = {
+            cid: (self._sampling_rng.random() < self.sampling_rate) for cid in pool
+        }
+        self._sampled_cohort = {cid for cid, picked in self._sampled_decisions.items() if picked}
+        return set(self._sampled_cohort)
+
+    def sample_cohort(self, clients: Optional[Sequence[str]] = None) -> Optional[set[str]]:
+        """Opt-in server-side Poisson client sampling mask for the current round."""
+        with self._lock:
+            if self.sampling_rate is None:
+                return None
+            self._cohort_sampled_explicitly = True
+            return self._draw_cohort_locked(clients)
+
+    def _ensure_client_sampling_decision_locked(self, client_id: str) -> bool:
+        """Return whether ``client_id`` is included in the current round's Poisson cohort mask."""
+        if self.sampling_rate is None:
+            return True
+        if client_id not in self._sampled_decisions:
+            picked = self._sampling_rng.random() < self.sampling_rate
+            self._sampled_decisions[client_id] = picked
+            if self._sampled_cohort is None:
+                self._sampled_cohort = set()
+            if picked:
+                self._sampled_cohort.add(client_id)
+        return self._sampled_decisions[client_id]
+
+    def is_client_sampled(self, client_id: str) -> bool:
+        """Check (or lazily draw once for this round) whether ``client_id`` is in the Poisson mask."""
+        with self._lock:
+            return self._ensure_client_sampling_decision_locked(client_id)
+
+    def get_sampled_cohort(self) -> Optional[set[str]]:
+        """Return the current round's sampled cohort mask, or None when sampling is disabled."""
+        with self._lock:
+            if self._sampled_cohort is None:
+                return None
+            return set(self._sampled_cohort)
+
     def start_round(self, round_number=None):
         """Called by the main loop to begin a new round."""
         with self._lock:
@@ -180,6 +254,9 @@ class FLCoordinator:
                     self._round_complete_event.set()
                 return  # the worker already opened this round atomically
             self._client_updates_received.clear()  # Prevent stale state leakage across rounds
+            self._client_update_rounds.clear()
+            self._cohort_sampled_explicitly = False
+            self._draw_cohort_locked()
             self._round_started_at = time.monotonic()  # Reset the dropout deadline for this round
             self._round_started_wall = time.time()
             self._round_started_number = self.current_round
@@ -485,26 +562,38 @@ class FLCoordinator:
         with self._lock:
             if self.training_complete or self.stop_requested or self._past_last_round() or self._aggregation_in_progress:
                 return False  # the run is over: a late update belongs to no round that will aggregate
-            if trained_on_round < self.current_round:
-                return False  # Ignore stale updates
+            if trained_on_round < 1:
+                return False
+            if not self.async_buffer_mode and trained_on_round < self.current_round:
+                return False  # Ignore stale updates in synchronous mode
 
             if trained_on_round > self.current_round:
                 # Client is ahead, something is wrong. Ignore.
                 return False
+
+            if self.async_buffer_mode and isinstance(self.strategy, FedBuff):
+                max_stale = getattr(self.strategy, "max_staleness", None)
+                if max_stale is not None and (self.current_round - trained_on_round) > max_stale:
+                    return False
 
             if self._allowed_client_order is not None:
                 if (client_id not in self._allowed_client_order
                         or client_id not in self._registered_clients):
                     return False
 
-            # FR-5: dedup. A retried FedAvg submit (ABORTED/UNAVAILABLE/DEADLINE_EXCEEDED are
-            # client-retryable, so the server can see the same client's update twice in a round)
-            # must be counted ONCE — a second append both inflates that client's weight in the
-            # weighted average AND can trip the clients_per_round aggregation trigger with fewer
-            # than N distinct clients. First accepted update wins; a duplicate is an idempotent
-            # no-op. Mirrors the DeComFL submit path; derived from the pending list so it resets
-            # with it each round.
-            if any(cid == client_id for cid, _p, _n in self._client_updates_received):
+            if not self._ensure_client_sampling_decision_locked(client_id):
+                return False
+
+            # FR-5: dedup. In synchronous mode, one update per client per round; in async buffer
+            # mode, reject duplicate (client_id, trained_on_round) in the active buffer.
+            if self.async_buffer_mode:
+                duplicate = any(
+                    cid == client_id and r == trained_on_round
+                    for (cid, _p, _n), r in zip(self._client_updates_received, self._client_update_rounds)
+                )
+            else:
+                duplicate = any(cid == client_id for cid, _p, _n in self._client_updates_received)
+            if duplicate:
                 log.warning(
                     "Ignoring duplicate update from %s in round %d (already counted)",
                     client_id, self.current_round,
@@ -578,24 +667,37 @@ class FLCoordinator:
             if self.client_update_l2_clip is not None and self._global_model_params is not None:
                 params = self._clip_update_delta(client_id, params)
 
-            log.debug("Received update from %s for round %d", client_id, self.current_round)
-            if client_metrics:
+            log.debug("Received update for round %d", self.current_round)
+            private_run = self.is_privacy_protected()
+            if client_metrics and not private_run:
                 self._round_client_timings[client_id] = dict(client_metrics)
-            if wire_decode_s is not None:
+            if wire_decode_s is not None and not private_run:
                 self._round_wire_decode_times[client_id] = float(wire_decode_s)
-            if self.update_recorder is not None:
+            if self.update_recorder is not None and not private_run:
                 self.update_recorder.record_model(self.current_round, client_id, params, num_examples, timings=client_metrics)
             # SE-3: tag with the client identity so a poisoned update is attributable (and consistent
             # with the DeComFL path). Strategy aggregators accept this 3-tuple form.
             self._client_updates_received.append((client_id, params, num_examples))
+            self._client_update_rounds.append(trained_on_round)
 
-            if len(self._client_updates_received) == self.clients_per_round:
+            if self._round_ready_to_aggregate_locked():
                 log.info(
-                    "All %d clients reported for round %d; aggregating",
-                    self.clients_per_round, self.current_round,
+                    "All %d required client update(s) reported for round %d; aggregating",
+                    len(self._client_updates_received), self.current_round,
                 )
                 self._trigger_aggregation_and_evaluation()
             return True
+
+    def _round_ready_to_aggregate_locked(self) -> bool:
+        """Determine whether accumulated updates satisfy the round's completion trigger."""
+        if self.async_buffer_mode:
+            target = getattr(self.strategy, "buffer_size", None) or self.clients_per_round
+            return len(self._client_updates_received) >= int(target)
+        if (self.sampling_rate is not None and self._sampled_cohort is not None
+                and (self._cohort_sampled_explicitly or len(self._sampled_decisions) >= self.clients_per_round)):
+            return (len(self._sampled_cohort) > 0
+                    and len(self._client_updates_received) >= len(self._sampled_cohort))
+        return len(self._client_updates_received) == self.clients_per_round
 
     @staticmethod
     def _tensor_is_finite(t: "torch.Tensor") -> bool:
@@ -635,10 +737,16 @@ class FLCoordinator:
 
         clipped, orig_norm = clip_l2_norm(delta, self.client_update_l2_clip)
         if orig_norm > self.client_update_l2_clip:
-            log.warning(
-                "Clipped update delta from %s: L2 norm %.4g -> %.4g (SE-3 poisoning defense)",
-                client_id, orig_norm, self.client_update_l2_clip,
-            )
+            if self.is_privacy_protected():
+                log.warning(
+                    "Clipped a client update delta to L2 budget %.4g (SE-3 poisoning defense)",
+                    self.client_update_l2_clip,
+                )
+            else:
+                log.warning(
+                    "Clipped update delta from %s: L2 norm %.4g -> %.4g (SE-3 poisoning defense)",
+                    client_id, orig_norm, self.client_update_l2_clip,
+                )
 
         out: "OrderedDict[str, torch.Tensor]" = OrderedDict()
         for k, v in params.items():
@@ -662,11 +770,28 @@ class FLCoordinator:
         else:
             self._trigger_aggregation_and_evaluation()
 
+    def is_privacy_protected(self) -> bool:
+        """True when central differential privacy noise or secure aggregation is active."""
+        if getattr(self, "secure_aggregation", False) is True or self._secure_session_provider is not None:
+            return True
+        strat = self.strategy
+        if strat is None:
+            return False
+        if getattr(strat, "dp_enabled", False) is True:
+            return True
+        for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier"):
+            val = getattr(strat, attr, None)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0.0:
+                return True
+        return False
+
     def _compute_round_timings(self, aggregation_s: float, eval_s: float) -> dict[str, float]:
         timings: dict[str, float] = {
             "time_aggregation_s": round(float(aggregation_s), 6),
             "time_eval_s": round(float(eval_s), 6),
         }
+        if self.is_privacy_protected():
+            return timings
         if self._round_wire_decode_times:
             timings["time_wire_decode_s"] = round(
                 sum(self._round_wire_decode_times.values()) / len(self._round_wire_decode_times), 6
@@ -708,6 +833,7 @@ class FLCoordinator:
 
         results = self._ordered_client_updates()
         self._client_updates_received.clear()
+        self._client_update_rounds.clear()
 
         t_agg_start = time.perf_counter()
         aggregated_parameters = self.strategy.aggregate_fit(self.current_round, results)
@@ -778,6 +904,7 @@ class FLCoordinator:
         round_number = self.current_round
         results = self._ordered_client_updates()
         self._client_updates_received.clear()
+        self._client_update_rounds.clear()
         self._aggregation_in_progress = True
 
         def complete():
@@ -837,11 +964,13 @@ class FLCoordinator:
                 self._round_started_number = self.current_round
                 self._round_started_at = time.monotonic()
                 self._round_started_wall = time.time()
+                self._cohort_sampled_explicitly = False
+                self._draw_cohort_locked()
             self._round_complete_event.set()
 
     def _capture_checkpoint(self, round_number, parameters, metrics):
         """Capture a frozen numerical boundary while the coordinator lock is held."""
-        from .strategy_checkpoint import capture_round
+        from .recovery import capture_round
         history = dict(self._completed_round_metrics)
         history[round_number] = metrics
         return capture_round(
@@ -852,7 +981,7 @@ class FLCoordinator:
 
     def restore_checkpoint(self, snapshot):
         """Restore only into a fresh coordinator, before accepting any clients."""
-        from .strategy_checkpoint import restore_strategy
+        from .recovery import restore_strategy
         with self._lock:
             if (self.checkpoint_store is None or self._aggregation_in_progress
                     or self._completed_round_number or self._client_updates_received
@@ -862,8 +991,13 @@ class FLCoordinator:
             if snapshot.total_rounds != self.num_rounds:
                 raise ValueError("checkpoint round budget does not match the configured run")
             restore_strategy(self.strategy, snapshot)
-            self.set_initial_parameters(OrderedDict((key, value.clone())
-                                                   for key, value in snapshot.parameters.items()))
+            target_device = next(
+                (t.device for t in self.strategy.initial_parameters.values() if isinstance(t, torch.Tensor)),
+                torch.device("cpu"),
+            )
+            self.set_initial_parameters(OrderedDict(
+                (key, value.to(target_device).clone()) for key, value in snapshot.parameters.items()
+            ))
             self._completed_round_number = snapshot.completed_round
             self._completed_round_metrics = dict(snapshot.history)
             self.latest_metrics = self._completed_round_metrics.get(snapshot.completed_round)
@@ -886,7 +1020,15 @@ class FLCoordinator:
 
     def _ordered_client_updates(self):
         """Keep fixed-cohort reduction independent of network arrival order."""
-        results = list(self._client_updates_received)
+        if self.async_buffer_mode and isinstance(self.strategy, FedBuff):
+            results = [
+                (cid, params, num_ex, trained_on_round)
+                for (cid, params, num_ex), trained_on_round in zip(
+                    self._client_updates_received, self._client_update_rounds
+                )
+            ]
+        else:
+            results = list(self._client_updates_received)
         if self._allowed_client_order is not None:
             results.sort(key=lambda update: self._allowed_client_order[update[0]])
         return results
@@ -923,6 +1065,8 @@ class FLCoordinator:
             if self._allowed_client_order is not None and client_id not in self._allowed_client_order:
                 return False
             self._registered_clients.add(client_id)
+            if self.sampling_rate is not None:
+                self._ensure_client_sampling_decision_locked(client_id)
             return True
 
     def bind_or_check_identity(self, partition_id: int, client_id: str) -> bool:
@@ -1015,6 +1159,8 @@ class FLCoordinator:
 
     def record_client_metrics(self, metrics: dict) -> None:
         """Store a client's per-round training telemetry (ReportClientMetrics, v2 §6.4)."""
+        if self.is_privacy_protected():
+            return
         with self.heartbeat_lock:
             self.client_metrics_log.append(metrics)
         self.latest_metrics = metrics
@@ -1023,15 +1169,21 @@ class FLCoordinator:
         """Get current server status."""
         with self._lock:
             received: Optional[int] = len(self._client_updates_received)
+            adj = getattr(self.strategy, "adjacency", None) or getattr(self.strategy, "dp_adjacency", None)
+            noise_z = getattr(self.strategy, "z", None)
+            if noise_z is None:
+                noise_z = getattr(self.strategy, "dp_noise_multiplier", 0.0) or 0.0
             if (getattr(self.strategy, "strict_dp_ledger", False)
-                    and getattr(self.strategy, "adjacency", None) == "add_remove"
-                    and getattr(self.strategy, "z", 0.0) > 0.0):
+                    and adj == "add_remove"
+                    and float(noise_z) > 0.0):
                 received = None
             return {
                 "training_complete": self.training_complete or self._past_last_round(),
+                "stop_requested": self.stop_requested,
+                "last_round_failed": self.last_round_failed,
                 "current_round": self.current_round,
                 "required_clients_for_round": self.min_clients,
-                "received_updates_this_round": received
+                "received_updates_this_round": received,
             }
 
     # Add to FLCoordinator class in coordinator.py
@@ -1076,6 +1228,9 @@ class FLCoordinator:
 
             if self._allowed_client_order is not None:
                 raise ValueError("fixed tensor head cohort does not accept DeComFL scalar updates")
+
+            if not self._ensure_client_sampling_decision_locked(client_id):
+                return
 
             log.debug(
                 "Received DeComFL update from %s for round %d (%d/%d)",
@@ -1124,21 +1279,28 @@ class FLCoordinator:
             # aggregate_fit (steps the real global model) and _calculate_average_gradients (feeds
             # gradient_history, which clients replay to rebuild locally) read identical values.
             tau = self.grad_clip_threshold
+            private_run = self.is_privacy_protected()
             if tau is not None:
                 if any(abs(g) > tau for row in gradient_scalars for g in row):
-                    log.warning(
-                        "Clamping out-of-range gradient scalars from %s to +/-%g (SE-3 poisoning defense)",
-                        client_id, tau,
-                    )
+                    if private_run:
+                        log.warning(
+                            "Clamping out-of-range gradient scalars to +/-%g (SE-3 poisoning defense)",
+                            tau,
+                        )
+                    else:
+                        log.warning(
+                            "Clamping out-of-range gradient scalars from %s to +/-%g (SE-3 poisoning defense)",
+                            client_id, tau,
+                        )
                 gradient_scalars = [[max(-tau, min(tau, g)) for g in row] for row in gradient_scalars]
 
-            if client_metrics:
+            if client_metrics and not private_run:
                 self._round_client_timings[client_id] = dict(client_metrics)
-            if wire_decode_s is not None:
+            if wire_decode_s is not None and not private_run:
                 self._round_wire_decode_times[client_id] = float(wire_decode_s)
             # Store as tuple: (client_id, gradient_scalars, num_examples)
             self._client_updates_received.append((client_id, gradient_scalars, num_examples))
-            if self.update_recorder is not None:   # research-only; see update_recorder.py
+            if self.update_recorder is not None and not private_run:   # research-only; see update_recorder.py
                 self.update_recorder.record_decomfl(self.current_round, client_id, gradient_scalars, num_examples, timings=client_metrics)
 
             if len(self._client_updates_received) >= self.clients_per_round:
@@ -1162,6 +1324,7 @@ class FLCoordinator:
 
         results = self._ordered_client_updates()
         self._client_updates_received.clear()
+        self._client_update_rounds.clear()
 
         # Aggregate gradient scalars
         t_agg_start = time.perf_counter()

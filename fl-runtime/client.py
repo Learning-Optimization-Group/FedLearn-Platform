@@ -39,12 +39,15 @@ if __name__ == "__main__":
     dispatch_tree_cli("client")
 
 
+import json  # noqa: E402
 import os  # noqa: E402
+import platform  # noqa: E402
 import sys  # noqa: E402
-try:
-    import sklearn  # noqa: F401 - Pre-load sklearn to fix ARM64 static TLS block memory allocation issues with libgomp
-except (ImportError, OSError):
-    pass
+if platform.machine() == "aarch64" and sys.platform == "linux":
+    try:
+        import sklearn  # noqa: F401 - Pre-load sklearn for ARM64 libgomp static TLS
+    except (ImportError, OSError):
+        pass
 
 import argparse  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -65,95 +68,75 @@ from typing import Tuple  # noqa: E402
 from torch.utils.data import DataLoader  # noqa: E402
 import psutil  # noqa: E402
 import fedlearn as fl  # noqa: E402
-from fedlearn.client import DeComFLClient  # noqa: E402 - Import DeComFL client from framework
+from fedlearn.client import DeComFLClient  # noqa: E402
 
-from datasets import load_dataset  # noqa: E402
-from transformers import AutoTokenizer  # noqa: E402
+from config import DATASET_CONFIGS, ECG_NUM_CLIENTS, get_dataset_config  # noqa: E402
 from device import resolve_device  # noqa: E402
 
 
-try:
-    import pynvml
-    print('pynvml - ',pynvml.__version__)
-    PYNVML_AVAILABLE = True
-    pynvml.nvmlInit()
-    GPU_HANDLE = pynvml.nvmlDeviceGetHandleByIndex(0)
-except Exception:
-    PYNVML_AVAILABLE = False
+_PYNVML_STATE = {"checked": False, "available": False, "mod": None, "handle": None}
+
+
+def _sample_gpu_util_percent():
+    """Lazily initialize NVML on CUDA nodes and return GPU utilization or None."""
+    if not _PYNVML_STATE["checked"]:
+        _PYNVML_STATE["checked"] = True
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            _PYNVML_STATE["handle"] = pynvml.nvmlDeviceGetHandleByIndex(0)
+            _PYNVML_STATE["mod"] = pynvml
+            _PYNVML_STATE["available"] = True
+        except Exception:
+            _PYNVML_STATE["available"] = False
+    if not _PYNVML_STATE["available"]:
+        return None
+    try:
+        util = _PYNVML_STATE["mod"].nvmlDeviceGetUtilizationRates(_PYNVML_STATE["handle"])
+        return util.gpu
+    except Exception:
+        return None
 
 
 utilization_log = []
 
-# --- !! MANUAL FLAG TO SWITCH BETWEEN MODELS !! ---
 USE_LLM = True
-USE_MLP = False  # NEW: Flag for MLP/ECG
-USE_PNEUMONIA = False  # Flag for PneumoniaCNN (chest X-ray) recipe
-USE_LLM_LORA = False          # federated LoRA SEQ_CLS recipe
-# P1: TRAINING_ARM is the declared arm for this run ("FULL" or "FROZEN_HEAD"), resolved from the
-# recipe's supported_arms. USE_DERIVED is now DERIVED FROM IT rather than from a recipe-key
-# comparison — it means "this arm federates only a trainable subset", which is what all seven of
-# its use sites actually ask. Before P1 it was `USE_DERIVED = (mt == "FROZEN_DEMO")`, which gave
-# every recipe exactly one hard-coded arm and left results unable to say which arm produced them.
+USE_MLP = False
+USE_PNEUMONIA = False
+USE_LLM_LORA = False
 TRAINING_ARM = "FULL"
-MODEL_TYPE = None             # the selected recipe key, for arm resolution
-USE_DERIVED = False           # arm federates a trainable SUBSET (head-only / adapter-only)
-USE_WIRE_SUBSET = False       # the WIRE carries trainable_state only (arm subset OR recipe frozen by
-                              # construction); drives upload + load, never which params the arm trains
+MODEL_TYPE = None
+USE_DERIVED = False
+USE_WIRE_SUBSET = False
 LLM_LORA_AGGREGATION = "FFA_LORA"
 LLM_LORA_MODEL_NAME = "qwen2.5-0.5b"
 LLM_LORA_TASK_TYPE = "SEQ_CLASSIFICATION"
-# --------------------------------------------------
 
-# --- Configuration ---
+# Kept at 10 for CIFAR-10 default sharding parity (recipes.CNN_NUM_PARTITIONS);
+# --partition-id CLI acceptance is NOT capped to NUM_PARTITIONS.
 NUM_PARTITIONS = 10
 BATCH_SIZE = 32
-# TODO: Use torch.backends.mps.is_available() for Mac (MPS) and torch.cuda.is_available() for Nvidia (CUDA) directly in the future instead of hardcoding CPU.
-# DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 DEVICE = "cpu"
 MODEL_NAME = "facebook/opt-125m"
 
-# Dataset configurations (matching DeComFL paper)
-DATASET_CONFIGS = {
-    "cb": {
-        "num_classes": 3,
-        "learning_rate": 2e-6,
-        "local_epochs": 1,  # K=1 as per paper
-        "max_length": 256,
-        "dataset_key": "super_glue",
-        "dataset_name": "cb",
-        "text_column": "premise",
-        "text2_column": "hypothesis",
-        "label_column": "label",
-    },
-    "sst2": {
-        "num_classes": 2,
-        "learning_rate": 5e-5,
-        "local_epochs": 1,  # K=1 as per paper
-        "max_length": 128,
-        "dataset_key": "glue",
-        "dataset_name": "sst2",
-        "text_column": "sentence",
-        "text2_column": None,
-        "label_column": "label",
-    }
-}
-
-# Training hyperparameters
 LLM_WEIGHT_DECAY = 0.01
-LLM_MAX_GRAD_NORM = 1.0  # Standard value for transformers
-LLM_WARMUP_RATIO = 0.1  # 10% of steps for warmup
+LLM_MAX_GRAD_NORM = 1.0
 CNN_LEARNING_RATE = 1e-3
 
-# The run's execution contract once enforce_execution_contract accepts it; None for a legacy launch.
 EXECUTION_CONTRACT = None
 LOCAL_DATASET = None
-MLP_LEARNING_RATE = 1e-3  # Higher LR for zeroth-order optimization
+MLP_LEARNING_RATE = 1e-3
 
-# Global dataset selection (will be set via argparse)
 DATASET_NAME = "sst2"
 
-print(f"Client operating on {DEVICE}")
-print(f"--- RUNNING EXPERIMENT: {'LLM (OPT-125M)' if USE_LLM else 'MLP (ECG)' if USE_MLP else 'CNN (CIFAR-10)'} ---")
+
+def _dataset_attr(cfg, attr: str, legacy_key: str = None, default=None):
+    """Read a field from either a DatasetConfig dataclass or a legacy dict."""
+    if isinstance(cfg, dict):
+        if legacy_key and legacy_key in cfg:
+            return cfg[legacy_key]
+        return cfg.get(attr, default)
+    return getattr(cfg, attr, default)
 
 
 # ==============================================================================
@@ -177,10 +160,7 @@ def log_processing_usage(step_tag=""):
     if torch.cuda.is_available():
         entry["gpu_alloc_mb"] = torch.cuda.memory_allocated() / 1024**2
         entry["gpu_reserved_mb"] = torch.cuda.memory_reserved() / 1024**2
-
-        if PYNVML_AVAILABLE:
-            util = pynvml.nvmlDeviceGetUtilizationRates(GPU_HANDLE)
-            entry["gpu_util_percent"] = util.gpu
+        entry["gpu_util_percent"] = _sample_gpu_util_percent()
 
     utilization_log.append(entry)
 
@@ -297,97 +277,89 @@ def load_data(partition_id: int, dataset_name: str, dataset_path: str = None, nu
         return recipes.get_recipe("MLP").load_client_data(
             partition_id=partition_id, num_clients=num_clients, dataset_path=dataset_path)
     if USE_LLM:
-        from pathlib import Path
-        import pickle
+        from datasets import load_dataset
+        from transformers import AutoTokenizer
         from torch.utils.data import Subset
 
-        config = DATASET_CONFIGS[dataset_name]
-        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-
-        # Load dataset
-        if dataset_name == "cb":
-            raw_dataset = load_dataset(config["dataset_key"], config["dataset_name"], split="train")
+        config = DATASET_CONFIGS.get(dataset_name) or get_dataset_config(dataset_name)
+        hf_key = _dataset_attr(config, "dataset_name", "dataset_key")
+        hf_cfg = _dataset_attr(config, "dataset_config", "dataset_name") if not isinstance(config, dict) else config.get("dataset_name")
+        text_col = _dataset_attr(config, "text_column")
+        if isinstance(text_col, tuple):
+            text1_col, text2_col = text_col
         else:
-            raw_dataset = load_dataset(config["dataset_key"], config["dataset_name"], split="train")
+            text1_col = text_col
+            text2_col = _dataset_attr(config, "text2_column")
+        label_col = _dataset_attr(config, "label_column", default="label")
+        max_len = int(_dataset_attr(config, "max_length", default=128))
+        batch_train = int(_dataset_attr(config, "batch_size_train", default=8))
+        batch_test = int(_dataset_attr(config, "batch_size_test", default=8))
 
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        raw_dataset = load_dataset(hf_key, hf_cfg, split="train")
         print(f"Dataset {dataset_name} loaded: {len(raw_dataset)} samples")
 
-        # Tokenize
         def tokenize_function(examples):
-            if config["text2_column"]:
+            if text2_col:
                 tokenized = tokenizer(
-                    examples[config["text_column"]],
-                    examples[config["text2_column"]],
+                    examples[text1_col],
+                    examples[text2_col],
                     padding="max_length",
                     truncation=True,
-                    max_length=config["max_length"]
+                    max_length=max_len,
                 )
             else:
                 tokenized = tokenizer(
-                    examples[config["text_column"]],
+                    examples[text1_col],
                     padding="max_length",
                     truncation=True,
-                    max_length=config["max_length"]
+                    max_length=max_len,
                 )
-            tokenized['labels'] = examples[config["label_column"]]
+            tokenized["labels"] = examples[label_col]
             return tokenized
 
         tokenized_dataset = raw_dataset.map(
             tokenize_function,
             batched=True,
             num_proc=1,
-            remove_columns=raw_dataset.column_names
+            remove_columns=raw_dataset.column_names,
         ).with_format("torch")
 
-        # Get or create Dirichlet split
-        labels = np.array(raw_dataset[config["label_column"]])
+        labels = np.array(raw_dataset[label_col])
 
         cache_dir = Path("./data_splits")
         cache_dir.mkdir(exist_ok=True)
 
         alpha = 1.0
-        split_file = cache_dir / f"{dataset_name}_clients{num_clients}_alpha{alpha}.pkl"
+        split_file = cache_dir / f"{dataset_name}_clients{num_clients}_alpha{alpha}.json"
 
         if split_file.exists():
             print(f"Loading existing split from {split_file}")
-            with open(split_file, 'rb') as f:
-                client_indices_list = pickle.load(f)
+            with open(split_file, "r", encoding="utf-8") as f:
+                client_indices_list = json.load(f)
         else:
             print(f"Creating new Dirichlet split (alpha={alpha})")
             client_indices_list = dirichlet_split(labels, num_clients, alpha, seed=42)
-            with open(split_file, 'wb') as f:
-                pickle.dump(client_indices_list, f)
+            with open(split_file, "w", encoding="utf-8") as f:
+                json.dump([[int(idx) for idx in idxs] for idxs in client_indices_list], f)
 
-            # Print distribution
-            for i, indices in enumerate(client_indices_list):
-                client_labels = labels[indices]
-                dist = np.bincount(client_labels, minlength=3)
-                print(f"  Client {i}: {len(indices)} samples - Class dist: {dist}")
-
-        # Get this client's data
         client_indices = client_indices_list[partition_id]
         client_dataset = Subset(tokenized_dataset, client_indices)
 
-        # Print client's label distribution
-        client_labels = labels[client_indices]
-        dist = np.bincount(client_labels, minlength=3)
-        print(f"Client {partition_id} label distribution:")
-        print(f"  Class 0: {dist[0]} ({dist[0]/len(client_indices)*100:.1f}%)")
-        print(f"  Class 1: {dist[1]} ({dist[1]/len(client_indices)*100:.1f}%)")
-        print(f"  Class 2: {dist[2]} ({dist[2]/len(client_indices)*100:.1f}%)")
-
         train_loader = DataLoader(
             client_dataset,
-            batch_size=config.get("batch_size_train", 8),
+            batch_size=batch_train,
             shuffle=True,
-            num_workers=0
+            num_workers=0,
         )
 
         test_loader = DataLoader(
             client_dataset,
-            batch_size=config.get("batch_size_test", 8),
+            batch_size=batch_test,
             shuffle=False,
-            num_workers=0
+            num_workers=0,
         )
 
         return train_loader, test_loader
@@ -421,10 +393,9 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
     from local_snapshot import SeededSnapshotLoader
     # Get dataset-specific configuration
     if USE_LLM:
-        config = DATASET_CONFIGS[dataset_name]
-        learning_rate = config["learning_rate"]
+        config = DATASET_CONFIGS.get(dataset_name) or get_dataset_config(dataset_name)
+        learning_rate = float(_dataset_attr(config, "learning_rate"))
     elif USE_MLP:
-        from config import get_dataset_config
         config = get_dataset_config("ecg")
         learning_rate = config.learning_rate
     else:
@@ -522,100 +493,48 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
     total_forward_backward_s = 0.0
     total_optimizer_step_s = 0.0
     last_batch_time = time.perf_counter()
+    non_blocking = getattr(DEVICE, "type", str(DEVICE)) != "cpu"
 
     for epoch in range(epochs):
-        epoch_loss = 0.0
+        epoch_loss_t = None
         epoch_steps = 0
 
         for i, batch in enumerate(trainloader):
             batch_received_time = time.perf_counter()
             total_data_loading_s += (batch_received_time - last_batch_time)
-            if i == 0:
-                print("\n   [DEBUG] First batch info:")
-                if USE_LLM:
-                    print(f"     Batch keys: {list(batch.keys())}")
-                    print(f"     Input IDs shape: {batch['input_ids'].shape}")
-                    print(f"     Labels shape: {batch['labels'].shape}")
-                    print(f"     Sample labels: {batch['labels'][:5]}")
-                else:
-                    print(f"     Batch type: {type(batch)}")
             t_fb_start = time.perf_counter()
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
             if USE_LLM or USE_LLM_LORA:
-                # Move batch to device
-                batch = {k: v.to(DEVICE) for k, v in batch.items()}
-
-                if i == 0:
-                    print(f"     Keys passed to model: {list(batch.keys())}")
-                    print(f"     Input IDs device: {batch['input_ids'].device}")
-                    print(f"     Labels device: {batch['labels'].device}")
-                # Forward pass with labels
+                batch = {k: v.to(DEVICE, non_blocking=non_blocking) for k, v in batch.items()}
                 outputs = net(**batch)
                 loss = outputs.loss
-
-                if i == 0:
-                    print(f"     Loss: {loss.item():.4f}")
-                    print(f"     Logits shape: {outputs.logits.shape}")
-                    print(f"     Logits sample: {outputs.logits[0]}")
-                    print(f"     Predictions: {torch.argmax(outputs.logits, dim=-1)[:5]}")
-                    print(f"     True labels: {batch['labels'][:5]}")
-
-                    print("\n     [DETAILED DEBUG]")
-                    print(f"     Optimizer type: {type(optimizer).__name__}")
-                    print(f"     Optimizer LR: {optimizer.param_groups[0]['lr']:.2e}")
-                    print(f"     Model device: {next(net.parameters()).device}")
-                    print(f"     Input device: {batch['input_ids'].device}")
-                    print(f"     Model training mode: {net.training}")
             elif USE_MLP or isinstance(trainloader, SeededSnapshotLoader):
-                # Local snapshots carry prepared vector/image tensors as (inputs, labels).
                 features, labels = batch
-                features = features.to(DEVICE)
-                labels = labels.to(DEVICE)
+                features = features.to(DEVICE, non_blocking=non_blocking)
+                labels = labels.to(DEVICE, non_blocking=non_blocking)
                 outputs = net(features)
                 loss = criterion(outputs, labels)
             elif MODEL_TYPE in ("FROZEN_DEMO", "TINYNET_GOLDEN"):
-                # FROZEN_DEMO's synthetic shard and TINYNET_GOLDEN's golden fixture are both
-                # (features, labels) VECTOR tuples.
-                #
-                # Keyed on the recipe, not USE_DERIVED, for the same reason load_data is: the batch
-                # SHAPE is a property of the dataset, and the dataset follows the recipe. Branching
-                # on the arm sent a CIFAR batch (a dict of {"img","label"}) down this tuple path,
-                # where `features, labels = batch` unpacked the dict KEYS and produced
-                # `'str' object has no attribute 'to'`. The frozen backbone still gets no grad —
-                # that is the arm's job, applied at model build, not here.
                 features, labels = batch
-                features = features.to(DEVICE)
-                labels = labels.to(DEVICE)
+                features = features.to(DEVICE, non_blocking=non_blocking)
+                labels = labels.to(DEVICE, non_blocking=non_blocking)
                 outputs = net(features)
                 loss = criterion(outputs, labels)
             elif USE_PNEUMONIA:
-                # PneumoniaCNN: batch is (image, label) tuple
-                images, labels = batch[0].to(DEVICE), batch[1].to(DEVICE)
+                images, labels = batch[0].to(DEVICE, non_blocking=non_blocking), batch[1].to(DEVICE, non_blocking=non_blocking)
                 outputs = net(images)
                 loss = criterion(outputs, labels)
             else:
-                # CNN
-                images, labels = batch["img"].to(DEVICE), batch["label"].to(DEVICE)
+                images, labels = batch["img"].to(DEVICE, non_blocking=non_blocking), batch["label"].to(DEVICE, non_blocking=non_blocking)
                 outputs = net(images)
                 loss = criterion(outputs, labels)
 
-            # Contracted batches must execute on every runtime or fail the update.
-            if torch.isnan(loss) or torch.isinf(loss):
-                if EXECUTION_CONTRACT is not None:
-                    raise RuntimeError("Contracted training produced a non-finite loss")
-                print("   [Training] WARNING: Invalid loss detected (NaN/Inf), skipping batch")
-                continue
-
-            if EXECUTION_CONTRACT is None and loss.item() > 100.0:
-                print(f"   [Training] WARNING: Extremely high loss ({loss.item():.2f}), skipping batch")
-                continue
+            # Contracted batches must stay finite per step; uncontracted runs stay sync-free in the hot loop.
+            if EXECUTION_CONTRACT is not None and not torch.isfinite(loss):
+                raise RuntimeError("Contracted training produced a non-finite loss")
 
             loss.backward()
-
-            # FR-32 FedProx: add the proximal-term gradient mu*(w - w_global) AFTER backward and
-            # BEFORE optimizer.step(). No-op for FedAvg/FedOpt/Robust (mu=0). global_params is the
-            # round-start snapshot passed by ZOSLClient.fit.
             _apply_proximal_gradient(net, global_params, proximal_mu)
             t_fb_end = time.perf_counter()
             total_forward_backward_s += (t_fb_end - t_fb_start)
@@ -623,64 +542,36 @@ def train(net, trainloader, epochs: int, dataset_name: str, progress_callback=No
             if current_step % 10 == 0:
                 log_processing_usage(f"batch {current_step}")
 
-            if i == 0 and USE_LLM and not USE_LLM_LORA:
-                total_norm = 0
-                for p in net.parameters():
-                    if p.grad is not None:
-                        param_norm = p.grad.data.norm(2)
-                        total_norm += param_norm.item() ** 2
-                total_norm = total_norm ** 0.5
-                print(f"     Gradient norm: {total_norm:.4f}")
-
-                print(f"     Gradient clipping: {'YES (max_norm=1.0)' if False else 'NO'}")  # We removed clipping
-                print("\n     [WEIGHT UPDATE CHECK]")
-                # Get a reference weight before optimizer.step()
-                ref_weight_before = net.model.decoder.final_layer_norm.weight.clone()
-
             t_opt_start = time.perf_counter()
             optimizer.step()
-            # A contract's seeded dropout masks are per local step (contracted_dropout.SeededDropoutMasks).
             if dropout_masks is not None:
                 dropout_masks.advance()
             t_opt_end = time.perf_counter()
             total_optimizer_step_s += (t_opt_end - t_opt_start)
             last_batch_time = time.perf_counter()
 
-            if i == 0 and USE_LLM and not USE_LLM_LORA:
-                ref_weight_after = net.model.decoder.final_layer_norm.weight
-                weight_change = (ref_weight_after - ref_weight_before).abs().mean().item()
-                print(f"     Weight change after step: {weight_change:.6e}")
-                print(f"     LR × grad_norm = {optimizer.param_groups[0]['lr'] * total_norm:.6e} (expected change magnitude)")
-                # === END ADD ===
-
-            # Step scheduler for LLM
-            # if USE_LLM:
-            #     scheduler.step()
-
             current_step += 1
-            epoch_loss += loss.item()
+            loss_det = loss.detach().float()
+            epoch_loss_t = loss_det if epoch_loss_t is None else (epoch_loss_t + loss_det)
             epoch_steps += 1
 
-            # Update progress for heartbeat
             if progress_callback:
                 progress_callback(current_step, total_steps)
 
-            # Log progress every 10 steps
-            if (current_step % 10) == 0:
-                avg_loss = epoch_loss / epoch_steps
-                # current_lr = scheduler.get_last_lr()[0] if USE_LLM else optimizer.param_groups[0]['lr']
-                current_lr = optimizer.param_groups[0]['lr']
+            if (current_step % 10) == 0 and torch.isfinite(epoch_loss_t):
+                avg_loss = epoch_loss_t.item() / epoch_steps
+                current_lr = optimizer.param_groups[0]["lr"]
                 print(f"   [Training] Epoch {epoch+1}/{epochs}, "
-                       f"Step {current_step}/{total_steps}: "
-                       f"Loss = {loss.item():.4f}, "
-                       f"Avg Loss = {avg_loss:.4f}, "
-                       f"LR = {current_lr:.2e}")
+                      f"Step {current_step}/{total_steps}: "
+                      f"Avg Loss = {avg_loss:.4f}, "
+                      f"LR = {current_lr:.2e}")
 
-        # Epoch summary
-        avg_epoch_loss = epoch_loss / epoch_steps if epoch_steps > 0 else 0.0
-        print(f"   [Training] Epoch {epoch+1} complete. Average loss: {avg_epoch_loss:.4f}")
-        print(f"   [Training] Epoch {epoch+1} complete. Average loss: {avg_epoch_loss:.4f}")
-        print(f"   [Training] Total batches processed: {epoch_steps}")
+        if epoch_loss_t is not None and not torch.isfinite(epoch_loss_t):
+            print("   [Training] WARNING: Non-finite loss accumulated in epoch")
+            avg_epoch_loss = float("nan")
+        else:
+            avg_epoch_loss = epoch_loss_t.item() / epoch_steps if (epoch_steps > 0 and epoch_loss_t is not None) else 0.0
+        print(f"   [Training] Epoch {epoch+1} complete. Average loss: {avg_epoch_loss:.4f} ({epoch_steps} batches)")
 
     net._train_timings = {
         "time_data_loading_s": round(total_data_loading_s, 6),
@@ -992,90 +883,26 @@ class ZOSLClient(fl.Client):
         learning_rate_override = _coerce_learning_rate(config)
         _refuse_round_outside_contract(config)
 
-        if server_round == 1:
-            print(f"\n{'='*60}")
-            print("CLIENT RECEIVED PARAMETERS - ROUND 1")
-            print(f"{'='*60}")
-            print(f"Total parameters: {len(parameters)}")
-
-            if USE_LLM:
-                if 'score.weight' in parameters:
-                    print(f"✅ score.weight: {parameters['score.weight'].shape}")
-                    if parameters['score.weight'].shape[0] != 3:
-                        print(f"❌ WRONG! Expected [3, 768], got {parameters['score.weight'].shape}")
-                    else:
-                        print("✅ Correct shape [3, 768]")
-                else:
-                    print("❌ score.weight MISSING!")
-
-                # Bias might not exist
-                if 'score.bias' in parameters:
-                    print(f"✅ score.bias: {parameters['score.bias'].shape}")
-                else:
-                    print("ℹ️  score.bias not present (expected for OPT)")
-
-            print(f"{'='*60}\n")
-
-        parameters = OrderedDict({k: v.to(DEVICE) for k, v in parameters.items()})
-
-        initial_params = {k: v.clone() for k, v in parameters.items()}
-        print("\n[FIT DEBUG] Initial parameter stats:")
-        for name, param in list(parameters.items())[:3]:  # First 3 layers
-            print(f"  {name}: mean={param.mean().item():.6f}, std={param.std().item():.6f}")
-
+        non_blocking = getattr(DEVICE, "type", str(DEVICE)) != "cpu"
+        parameters = OrderedDict({k: v.to(DEVICE, non_blocking=non_blocking) for k, v in parameters.items()})
 
         if USE_LLM_LORA:
             from peft import set_peft_model_state_dict
-            # peft's set_peft_model_state_dict mutates its input dict in-place (deletes/remaps
-            # modules_to_save keys) — copy so the caller's parameters dict is not corrupted.
             set_peft_model_state_dict(self.net, OrderedDict(parameters))
         elif USE_DERIVED:
-            # DA-14 Ph3.3b: load the aggregated head non-strict — the frozen backbone stays local
-            # (the wire carried only the head). Mirrors the LLM_LORA non-full-state load above.
             self.net.load_state_dict(parameters, strict=False)
         else:
             load_federated_state(self.net, parameters)
 
-        # RIGHT AFTER: self.net.load_state_dict(parameters)
-
-        # Verify parameters were actually loaded
         if USE_LLM:
-            loaded_embed = self.net.model.decoder.embed_tokens.weight
-            loaded_score = self.net.score.weight
-
-            print("\n[VERIFY LOAD] After load_state_dict:")
-            print(f"  embed_tokens mean: {loaded_embed.mean().item():.6f}")
-            print(f"  embed_tokens std: {loaded_embed.std().item():.6f}")
-            print(f"  score.weight mean: {loaded_score.mean().item():.6f}")
-            print(f"  score.weight std: {loaded_score.std().item():.6f}")
-
-            # Compare with what was sent
-            if 'model.decoder.embed_tokens.weight' in parameters:
-                sent_embed = parameters['model.decoder.embed_tokens.weight']
-                print("\n[VERIFY LOAD] What was sent by server:")
-                print(f"  embed_tokens mean: {sent_embed.mean().item():.6f}")
-                print(f"  embed_tokens std: {sent_embed.std().item():.6f}")
-
-                if torch.allclose(loaded_embed, sent_embed):
-                    print("  ✅ MATCH: Parameters loaded correctly")
-                else:
-                    print("  ❌ MISMATCH: Parameters NOT loaded correctly!")
-
-        # Get local epochs from config or use dataset default
-        if USE_LLM:
-            local_epochs = _coerce_local_epochs(config, DATASET_CONFIGS[self.dataset_name]["local_epochs"])
-            print(f'Dataset: {self.dataset_name}')
-            print(f'Local epochs: {local_epochs}')
-            print(f'Batch size: {self.trainloader.batch_size}')
-            print(f'Num batches: {len(self.trainloader)}')
+            llm_cfg = DATASET_CONFIGS.get(self.dataset_name) or get_dataset_config(self.dataset_name)
+            local_epochs = _coerce_local_epochs(config, int(_dataset_attr(llm_cfg, "local_epochs", default=1)))
         elif USE_MLP:
-            from config import get_dataset_config
             ecg_config = get_dataset_config("ecg")
             local_epochs = _coerce_local_epochs(config, ecg_config.local_epochs)
         else:
             local_epochs = _coerce_local_epochs(config, 1)
 
-        # Define progress callback to update heartbeat status
         def progress_callback(current_step, total_steps):
             if self.grpc_client:
                 self.grpc_client.update_status("training", current_step, total_steps)
@@ -1083,15 +910,10 @@ class ZOSLClient(fl.Client):
         import gc
         gc.collect()
 
-        # FR-32 FedProx: snapshot the round's global weights AFTER loading them (above) and BEFORE
-        # local training, so the proximal term regularises toward w_global, not the live weights.
-        # Only when mu>0 (FedProx) — FedAvg/FedOpt/Robust skip the snapshot entirely.
         global_params = (
             [p.detach().clone() for p in self.net.parameters()] if proximal_mu > 0.0 else None
         )
 
-        # Train with progress updates. Under a contract that states dropout, the masks come from its seeded stream for
-        # this round, exactly as the device draws them, instead of torch's RNG.
         with _contracted_dropout(self.net, server_round) as dropout_masks:
             train(
                 self.net,
@@ -1105,69 +927,12 @@ class ZOSLClient(fl.Client):
                 dropout_masks=dropout_masks,
             )
 
-        # DEBUG: Check if parameters changed (skip for LLM_LORA — adapter key namespaces
-        # differ between the compacted peft upload form and net.state_dict(), causing KeyError)
-        if not USE_LLM_LORA:
-            final_params = self.net.state_dict()
-            print("\n[FIT DEBUG] Final parameter stats:")
-            for name, param in list(final_params.items())[:3]:  # First 3 layers
-                print(f"  {name}: mean={param.mean().item():.6f}, std={param.std().item():.6f}")
-
-            print("\n[FIT DEBUG] Parameter changes:")
-            total_change = 0
-            num_params = 0
-            for name in list(initial_params.keys())[:3]:
-                change = (final_params[name] - initial_params[name]).abs().mean().item()
-                print(f"  {name}: avg change = {change:.6e}")
-                total_change += change
-                num_params += 1
-            print(f"  Average parameter change: {total_change/num_params:.6e}")
-
-            if total_change/num_params < 1e-8:
-                print("  WARNING: Parameters barely changed! Model may not be training!")
-
-        # Logging after training
         log_processing_usage("after training finished")
-
-        # Right before: return self.net.state_dict(), len(self.trainloader.dataset)
-
-        # === ADD THIS ===
-        print(f"\n[JAVA CLIENT DEBUG] Training complete for round {server_round}")
-        print(f"  Total batches trained: {len(self.trainloader)}")
-
-        # Check if model actually learned
-        if USE_LLM:
-            final_score_weight = self.net.score.weight
-            print(f"  Final score.weight mean: {final_score_weight.mean().item():.6f}")
-            print(f"  Final score.weight std: {final_score_weight.std().item():.6f}")
-
-            # Most importantly - did the model's predictions change?
-            self.net.eval()
-            with torch.no_grad():
-                first_batch = next(iter(self.trainloader))
-                batch = {k: v.to(DEVICE) for k, v in first_batch.items()}
-                outputs = self.net(**batch)
-                predictions = torch.argmax(outputs.logits, dim=-1)
-                print(f"  Sample predictions after training: {predictions[:8]}")
-                print(f"  Sample labels: {batch['labels'][:8]}")
-                accuracy_on_batch = (predictions == batch['labels']).float().mean().item()*100
-                print(f"  Accuracy on first training batch: {accuracy_on_batch:.2f}%")
-            self.net.train()
-        # === END ADD ===
-
-        # ONE upload path. get_parameters() owns what this client federates for every arm: the
-        # LoRA adapter, the frozen head, or the FULL state_dict minus what the wire cannot carry.
-        #
-        # This used to fork, with the FULL arm returning self.net.state_dict() raw. That bypassed
-        # the wire filter, so a BatchNorm model's int64 num_batches_tracked re-entered the global
-        # model through the round-1 aggregate and the round-2 download then failed to serialise.
-        # A second path around a filter is how the arm broke too; there is now only one.
         self.latest_timings = getattr(self.net, "_train_timings", {})
         return self.get_parameters(), len(self.trainloader.dataset)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-ECG_DATASET_PATH = os.path.join(SCRIPT_DIR, "ecg_data", "ecg.csv")  # Hardcoded ECG dataset path
-ECG_NUM_CLIENTS = 5  # Hardcoded number of clients for ECG
+ECG_DATASET_PATH = os.path.join(SCRIPT_DIR, "ecg_data", "ecg.csv")
 
 
 def apply_ecg_run_settings(args):
@@ -1285,7 +1050,8 @@ def build_arg_parser():
     parser = argparse.ArgumentParser(description="FedLearn gRPC Client with Heartbeat")
     parser.add_argument("--project-id", type=str, required=True, help="Project ID")
     parser.add_argument("--server-address", type=str, required=True, help="gRPC server address")
-    parser.add_argument("--partition-id", type=int, required=True, choices=range(0, NUM_PARTITIONS), help="Client partition ID")
+    parser.add_argument("--partition-id", type=int, required=True, help="Client partition ID (>= 0)")
+    parser.add_argument("--num-clients", type=int, default=None, help="Total federated client count (defaults per recipe/FEDLEARN_NUM_CLIENTS)")
     parser.add_argument("--model-type", type=str, choices=recipes.catalog_keys(), help="Model type (recipe catalog key)")
     parser.add_argument("--model-name", type=str, help="Model name")
     parser.add_argument("--aggregation", type=str, default="FFA_LORA", choices=["FFA_LORA", "FEDIT"], help="LoRA aggregation sub-mode (LLM_LORA only)")
@@ -1294,7 +1060,7 @@ def build_arg_parser():
     parser.add_argument("--dataset-path", type=str, default=None,
                         help="Own vector CSV, image package ZIP or Android snapshot directory; requires a LOCAL_SNAPSHOT contract")
     parser.add_argument("--nih-source", type=str, help="Original image root for a local NIH client manifest CSV")
-    parser.add_argument("--strategy", type=str, default="FedAvg", help="FL strategy (FedAvg or DeComFL)")
+    parser.add_argument("--strategy", type=str, default="FedAvg", help="FL strategy (FedAvg, FedProx, FedOpt, FedLoRA, Robust, FedBuff, SCAFFOLD, FedNova, or DeComFL)")
     parser.add_argument("--training-arm", type=str, default=None,
                         help="Training arm: FULL (default) or FROZEN_HEAD. Must be one the "
                              "recipe declares in supported_arms; rejected at startup otherwise. "
@@ -1305,7 +1071,6 @@ def build_arg_parser():
                              "exactly what this client executes.")
     parser.add_argument("--run-id", type=str, default=None,
                         help="The run the execution contract must belong to, when known.")
-    parser.add_argument("--use-llm", action="store_true", help="Use LLM (deprecated, use --model-type TRANSFORMER)")
     parser.add_argument("--device", default=os.environ.get("FEDLEARN_DEVICE", "auto"),
                         choices=["auto", "cpu", "cuda", "mps"],
                         help="Compute device (default: auto — cuda>mps>cpu; FEDLEARN_DEVICE env fallback)")
@@ -1319,9 +1084,67 @@ def build_arg_parser():
     return parser
 
 
+class PersistentDaemonFLClient(fl.Client):
+    """fl.Client bridge delegating rounds to worker_daemon via safetensors HTTP IPC."""
+
+    def __init__(self, daemon_client, project_id: str, run_id: str, model_type: str,
+                 training_arm: str, dataset_name: str, partition_id: int, num_clients: int):
+        self.daemon = daemon_client
+        self.project_id = project_id
+        self.run_id = run_id
+        self.model_type = model_type
+        self.training_arm = training_arm
+        self.dataset_name = dataset_name
+        self.partition_id = partition_id
+        self.num_clients = num_clients
+        self.grpc_client = None
+        self.latest_timings = {}
+        self.daemon.init_model(
+            project_id=project_id,
+            run_id=run_id,
+            model_type=model_type,
+            training_arm=training_arm,
+            dataset_name=dataset_name,
+            partition_id=partition_id,
+            num_clients=num_clients,
+        )
+
+    def set_grpc_client(self, grpc_client):
+        self.grpc_client = grpc_client
+
+    def fit(self, parameters: OrderedDict[str, torch.Tensor], config: dict) -> Tuple[OrderedDict[str, torch.Tensor], int]:
+        from worker_daemon import serialize_state_dict, deserialize_state_dict
+        server_round = int(config.get("server_round", 0))
+        proximal_mu = _coerce_proximal_mu(config)
+        lr_override = _coerce_learning_rate(config)
+        weights_b64 = serialize_state_dict(parameters) if parameters else None
+        res = self.daemon.execute_round(
+            project_id=self.project_id,
+            run_id=self.run_id,
+            round_number=server_round,
+            weights_b64=weights_b64,
+            learning_rate=lr_override if lr_override is not None else 0.01,
+            local_epochs=int(config.get("local_epochs", 1) or 1),
+            proximal_mu=proximal_mu,
+        )
+        updated = OrderedDict(deserialize_state_dict(res["weights_b64"]))
+        self.latest_timings = res.get("timings") or {}
+        return updated, int(res["num_examples"])
+
+
 def parse_args(argv=None):
-    """Parse client arguments. ``argv=None`` reads sys.argv, as argparse does."""
-    return build_arg_parser().parse_args(argv)
+    """Parse client arguments and enforce non-negative partition bounds."""
+    args = build_arg_parser().parse_args(argv)
+    if args.partition_id < 0:
+        raise SystemExit(f"Invalid --partition-id {args.partition_id}: must be >= 0")
+    if args.num_clients is not None:
+        if args.num_clients <= 0:
+            raise SystemExit(f"Invalid --num-clients {args.num_clients}: must be >= 1")
+        if args.partition_id >= args.num_clients:
+            raise SystemExit(
+                f"Invalid --partition-id {args.partition_id} for --num-clients {args.num_clients}"
+            )
+    return args
 
 
 def enforce_execution_contract(args, model_type, training_arm):
@@ -1431,11 +1254,6 @@ def main():
         # Separate from USE_DERIVED on purpose: a recipe frozen by construction (TINYNET_GOLDEN)
         # federates a subset on the FULL arm, but must NOT go through the arm-freezing path.
         USE_WIRE_SUBSET = _r.federates_trainable_subset(mt, TRAINING_ARM)
-    elif args.use_llm:
-        USE_LLM = True
-        USE_MLP = False
-        USE_PNEUMONIA = False
-        USE_LLM_LORA = False
     else:
         USE_LLM = False
         USE_MLP = False
@@ -1469,7 +1287,7 @@ def main():
     elif USE_PNEUMONIA:
         args.dataset = "nih_pneumonia" if mt == "NIH_PNEUMONIA_CNN" else "pneumonia"
         dataset_path = None
-        num_clients = int(os.environ.get("FEDLEARN_NUM_CLIENTS", "2"))
+        num_clients = args.num_clients or int(os.environ.get("FEDLEARN_NUM_CLIENTS", "2"))
         print(f"\n{'='*60}")
         print(f"{mt} — chest X-ray federated training")
         if LOCAL_DATASET is not None:
@@ -1480,19 +1298,14 @@ def main():
         print(f"{'='*60}\n")
     else:
         dataset_path = None
-        num_clients = 2  # Default for CNN/LLM
-
-    # === END HARDCODED OVERRIDE ===
+        num_clients = args.num_clients or int(os.environ.get("FEDLEARN_NUM_CLIENTS", "2"))
 
     DATASET_NAME = args.dataset
 
-    # Set batch size based on model type
     if USE_LLM:
-        config = DATASET_CONFIGS[args.dataset]
-        BATCH_SIZE = config.get("batch_size_train", 8)  # Use config value, default 8
-        print(f"  Batch size: {BATCH_SIZE}")
+        config = DATASET_CONFIGS.get(args.dataset) or get_dataset_config(args.dataset)
+        BATCH_SIZE = int(_dataset_attr(config, "batch_size_train", default=8))
     elif USE_MLP:
-        from config import get_dataset_config
         config = get_dataset_config("ecg")
         BATCH_SIZE = config.batch_size_train
     elif USE_PNEUMONIA:
@@ -1502,7 +1315,11 @@ def main():
     else:
         BATCH_SIZE = 32
 
-    # Print configuration
+    if args.num_clients and args.partition_id >= num_clients:
+        raise SystemExit(
+            f"Refusing to start: --partition-id {args.partition_id} >= num_clients {num_clients}"
+        )
+
     print(f"\n{'='*60}")
     print("Starting FedLearn Client")
     print(f"{'='*60}")
@@ -1521,11 +1338,11 @@ def main():
     print(f"  Dataset: {args.dataset.upper()}")
 
     if USE_LLM:
-        print(f"  Num classes: {DATASET_CONFIGS[args.dataset]['num_classes']}")
-        print(f"  Learning rate: {DATASET_CONFIGS[args.dataset]['learning_rate']}")
-        print(f"  Local epochs: {DATASET_CONFIGS[args.dataset]['local_epochs']}")
+        config = DATASET_CONFIGS.get(args.dataset) or get_dataset_config(args.dataset)
+        print(f"  Num classes: {_dataset_attr(config, 'num_classes')}")
+        print(f"  Learning rate: {_dataset_attr(config, 'learning_rate')}")
+        print(f"  Local epochs: {_dataset_attr(config, 'local_epochs')}")
     elif USE_MLP:
-        from config import get_dataset_config
         config = get_dataset_config("ecg")
         print(f"  Num classes: {config.num_classes}")
         print(f"  Input dim: {config.input_dim}")
@@ -1580,29 +1397,25 @@ def main():
             # Wrap the loader to make it DeComFL-compatible
             trainloader = create_decomfl_compatible_loader(trainloader_original, is_llm=True)
 
-        elif args.model_type and args.model_type.upper() == 'TINYNET_GOLDEN':
-            # Golden DeComFL demo: a desktop client co-training the on-device TinyNet, with the
-            # phone as another client. Model + frozen backbone come from the SHARED recipe (single
-            # source of truth → keys match the server), and the 4-dim task data comes from the
-            # committed golden fixture, so this desktop trains the IDENTICAL task as the phone.
+        elif MODEL_TYPE and MODEL_TYPE == "TINYNET_GOLDEN":
             decomfl_config = get_decomfl_config("default")
             net = build_tinynet_golden_model(DEVICE)
             trainloader = build_tinynet_golden_decomfl_loader(partition_id=args.partition_id)
 
         else:
-            # CNN with DeComFL — DA-14 Phase 2: build via the recipe registry (single authority).
-            decomfl_config = get_decomfl_config("default")
             import recipes
-            net = recipes.get_recipe("CNN").build_model(DEVICE)
+            decomfl_config = get_decomfl_config("default")
+            key = MODEL_TYPE if recipes.is_recipe(MODEL_TYPE) else "CNN"
+            net = recipes.get_recipe(key).build_model(DEVICE)
 
             trainloader, _ = load_data(
                 partition_id=args.partition_id,
                 dataset_name=args.dataset,
-                dataset_path=None,
-                num_clients=num_clients
+                dataset_path=dataset_path,
+                num_clients=num_clients,
             )
 
-        # Create DeComFL client (works for all model types)
+        apply_declared_arm(net)
         client = build_decomfl_client(net, trainloader, decomfl_config.smoothing_param)
 
         client_id = f"project_{args.project_id}_client_{args.partition_id}"
@@ -1632,16 +1445,33 @@ def main():
             print(f"[{client_id}] Client disconnected.")
 
     else:
-        # Use standard FedAvg client
-        print("Using FedAvg client (standard parameter download)")
-
-        client = ZOSLClient(
-            partition_id=args.partition_id,
-            dataset_name=args.dataset,
-            dataset_path=dataset_path,
-            num_clients=num_clients
-        )
         client_id = f"project_{args.project_id}_client_{args.partition_id}"
+        if getattr(args, "worker_mode", "oneshot") == "persistent":
+            from worker_daemon import WorkerDaemonClient
+            daemon = WorkerDaemonClient(base_url=args.daemon_url)
+            if not daemon.ping():
+                raise SystemExit(
+                    f"Persistent worker daemon at {args.daemon_url} is not reachable"
+                )
+            print(f"Using persistent worker daemon at {args.daemon_url}")
+            client = PersistentDaemonFLClient(
+                daemon_client=daemon,
+                project_id=args.project_id,
+                run_id=args.run_id or f"run_{args.project_id}",
+                model_type=MODEL_TYPE or "CNN",
+                training_arm=TRAINING_ARM,
+                dataset_name=args.dataset,
+                partition_id=args.partition_id,
+                num_clients=num_clients,
+            )
+        else:
+            print("Using FedAvg client (standard parameter download)")
+            client = ZOSLClient(
+                partition_id=args.partition_id,
+                dataset_name=args.dataset,
+                dataset_path=dataset_path,
+                num_clients=num_clients,
+            )
 
         print(f"Connecting to gRPC server at {args.server_address}...")
 

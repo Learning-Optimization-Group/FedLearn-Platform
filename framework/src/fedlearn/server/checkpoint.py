@@ -15,10 +15,36 @@ import zipfile
 import numpy as np
 from safetensors.torch import load as load_tensors, save as save_tensors
 
-from .strategy_checkpoint import RoundSnapshot, capture_round, restore_strategy, validate_snapshot
+from .recovery import (
+    RoundSnapshot,
+    capture_round,
+    restore_strategy,
+    validate_checkpoint_strategy,
+    validate_snapshot,
+)
 
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_STATE_BYTES = 2 * 1024**3
+
+
+def _read_zip_member_bounded(archive: zipfile.ZipFile, name: str, max_bytes: int, chunk_size: int = 65536) -> bytes:
+    """Stream-read a ZIP archive member without trusting header-declared uncompressed size."""
+    info = archive.getinfo(name)
+    if info.file_size > max_bytes:
+        raise ValueError("checkpoint archive exceeds supported size")
+    buf = bytearray()
+    with archive.open(name, "r") as stream:
+        while True:
+            remaining = max_bytes + 1 - len(buf)
+            if remaining <= 0:
+                raise ValueError("checkpoint archive exceeds supported size")
+            chunk = stream.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError("checkpoint archive exceeds supported size")
+    return bytes(buf)
 
 
 @dataclass(frozen=True)
@@ -68,7 +94,7 @@ class RoundCheckpointStore:
         # Check the existing identity/integrity before appending a generation.
         if generations:
             self.load_latest()
-        tensors = {"torch_rng": snapshot.torch_rng_state.contiguous()}
+        tensors = {"torch_rng": snapshot.torch_rng_state.detach().cpu().contiguous()}
         layout = {}
         for group, values in {"parameters": snapshot.parameters, **snapshot.strategy_tensors}.items():
             layout[group] = []
@@ -128,11 +154,9 @@ class RoundCheckpointStore:
                 if (len(archive.infolist()) != 2
                         or set(archive.namelist()) != {"manifest.json", "state.safetensors"}):
                     raise ValueError("checkpoint archive members are invalid")
-                if (archive.getinfo("manifest.json").file_size > MAX_MANIFEST_BYTES
-                        or archive.getinfo("state.safetensors").file_size > MAX_STATE_BYTES):
-                    raise ValueError("checkpoint archive exceeds supported size")
-                manifest = json.loads(archive.read("manifest.json"))
-                state = archive.read("state.safetensors")
+                manifest_bytes = _read_zip_member_bounded(archive, "manifest.json", MAX_MANIFEST_BYTES)
+                state = _read_zip_member_bounded(archive, "state.safetensors", MAX_STATE_BYTES)
+                manifest = json.loads(manifest_bytes)
             if type(manifest["version"]) is not int or manifest["version"] != 1:
                 raise ValueError("checkpoint schema version is unsupported")
             expected_identity = {"run_id": self.identity.run_id,

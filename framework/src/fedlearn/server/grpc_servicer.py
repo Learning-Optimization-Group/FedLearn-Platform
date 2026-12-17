@@ -2,6 +2,7 @@ import hashlib
 import logging
 from inspect import getattr_static
 import os
+import threading
 import time
 from typing import List, Dict
 
@@ -21,7 +22,11 @@ SERVER_PROTOCOL_VERSION = 2
 # Import the business logic layer and helpers
 from .coordinator import FLCoordinator, MalformedDeComFLSubmission
 from fedlearn.communication.serializer import (
-    CHUNK_SIZE, proto_to_parameters, parameters_to_proto, chunks_to_parameters, state_dict_to_safetensors,
+    CHUNK_SIZE,
+    chunks_to_parameters,
+    parameters_to_chunks,
+    parameters_to_proto,
+    proto_to_parameters,
 )
 from fedlearn.server.decomfl_strategy import DeComFL
 
@@ -74,18 +79,15 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
         # that merely tolerates both cannot refuse a downgrade, and a privacy guarantee a client
         # can opt out of unilaterally is not a guarantee.
         self.secure_aggregation = bool(secure_aggregation)
-        # P2-2: one SecureAggregationSession per round, created lazily on first secure RPC.
         self._secure_sessions = {}
+        self._active_upload_lock = threading.Lock()
+        self._active_upload_streams = set()
 
-        # P2-2: let the coordinator reach this round's secure session on its deadline path. The
-        # servicer owns the sessions (it has the verified-partition context), so registration has
-        # to happen from here -- and it has to happen at construction, not on first secure use,
-        # or a round that times out before anyone publishes a key would take the plaintext
-        # resolution branch. Registered unconditionally: the provider returns None for a
-        # plaintext round, which is what keeps the secure branch inert on a plaintext server.
-        register = getattr(coordinator, "set_secure_session_provider", None)
-        if register is not None:
-            register(self.secure_session_if_present)
+        # Register secure session provider ONLY when secure aggregation is enabled.
+        if self.secure_aggregation:
+            register = getattr(coordinator, "set_secure_session_provider", None)
+            if register is not None:
+                register(self.secure_session_if_present)
         # Shamir reconstruction threshold. A POLICY knob, not a derived value: it must be set to a
         # majority of the expected cohort for the scheme to mean anything, and the servicer cannot
         # know the cohort size before clients arrive. The default of 2 is the minimum that
@@ -99,6 +101,27 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
         self._max_upload_bytes = int(os.environ.get("FEDLEARN_MAX_UPLOAD_BYTES", _DEFAULT_MAX_UPLOAD_BYTES))
         self._max_upload_chunks = int(os.environ.get("FEDLEARN_MAX_UPLOAD_CHUNKS", _DEFAULT_MAX_UPLOAD_CHUNKS))
         self._max_upload_seconds = float(os.environ.get("FEDLEARN_MAX_UPLOAD_SECONDS", _DEFAULT_MAX_UPLOAD_SECONDS))
+
+    def _is_private_run(self) -> bool:
+        """True when DP or secure aggregation is active on this server/coordinator."""
+        if self.secure_aggregation:
+            return True
+        checker = getattr(self.coordinator, "is_privacy_protected", None)
+        if callable(checker):
+            try:
+                if checker() is True:
+                    return True
+            except Exception:
+                pass
+        strat = getattr(self.coordinator, "strategy", None)
+        if strat is not None:
+            if getattr(strat, "dp_enabled", False) is True:
+                return True
+            for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier"):
+                val = getattr(strat, attr, None)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0.0:
+                    return True
+        return False
 
     def _enforce_client_identity(self, client_id, context):
         """SE-15: pin one connection-token partition to one wire client_id. No-op when identity
@@ -201,51 +224,29 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
 
             logging.info(f"[Server] Streaming global model to {request.client_id} for round {current_round}")
 
-
-
-
-            # FR-8 (download half): serialize the global model as a deterministic SAFETENSORS
-            # blob — the same libtorch-free wire the upload path and the mobile C++ core already
-            # use — instead of a torch.save pickle blob. F32-only and fail-loud (a non-float
-            # param raises here rather than shipping a silently-cast/corrupt model). The mobile
-            # FedLearnClient rejects any first chunk whose codec is not 'safetensors'; setting it
-            # (with total_bytes) is what makes the FedAvg download decode instead of throw.
-            data_to_send = state_dict_to_safetensors(params, num_examples=0)
-            download_codec = "safetensors"
-
-            # Declare the sha256 of the FULL payload so receivers can verify the reassembled
-            # blob. Set on EVERY chunk: the mobile C++ client reads it from the first chunk
-            # (FedLearnClient.cpp), the Python client from the final one. Integrity is
-            # verified format-agnostically, before any deserialization.
-            payload_sha256 = hashlib.sha256(data_to_send).hexdigest()
-
-            # Chunk the data at the upload path's size (FEDLEARN_CHUNK_SIZE_MB, 4 MB by default): a phone caps one
-            # message at 32 MB, and a 50 MB chunk sent ResNet-18's 42.7 MB state as one message it refused.
-            chunk_size = CHUNK_SIZE
-            total_size = len(data_to_send)
-            num_chunks = (total_size + chunk_size - 1) // chunk_size
-
+            chunks = list(parameters_to_chunks(params, num_examples=0, chunk_size=CHUNK_SIZE))
+            num_chunks = len(chunks)
+            total_size = chunks[0]["total_bytes"] if chunks else 0
+            payload_sha256 = chunks[0]["sha256"] if chunks else ""
             logging.info(f"[Server] Sending {num_chunks} chunk(s) ({total_size / (1024 ** 2):.2f} MB, "
-                         f"sha256={payload_sha256[:12]}...)")
+                         f"sha256={payload_sha256[:12]}..., codec={chunks[0]['codec'] if chunks else 'safetensors'})")
 
-            # Stream chunks
-            for i in range(num_chunks):
-                start = i * chunk_size
-                end = min(start + chunk_size, total_size)
-
+            for chunk_dict in chunks:
+                i = chunk_dict["chunk_index"]
                 chunk_msg = fedlearn_pb2.ModelChunk(
                     chunk_index=i,
-                    total_chunks=num_chunks,
-                    chunk_data=data_to_send[start:end],
-                    is_final_chunk=(i == num_chunks - 1),
+                    total_chunks=chunk_dict["total_chunks"],
+                    chunk_data=chunk_dict["chunk_data"],
+                    is_final_chunk=chunk_dict["is_final_chunk"],
                     current_round=current_round,
                     config=config if i == 0 else {},
-                    codec=download_codec,
-                    total_bytes=total_size,
-                    sha256=payload_sha256
+                    codec=chunk_dict["codec"],
+                    compressed=chunk_dict["compressed"],
+                    total_bytes=chunk_dict["total_bytes"],
+                    sha256=chunk_dict["sha256"],
                 )
 
-                if (i + 1) % 2 == 0 or (i == num_chunks - 1):
+                if (i + 1) % 2 == 0 or chunk_dict["is_final_chunk"]:
                     logging.info(f"[Server] Sending chunk {i + 1}/{num_chunks}")
 
                 yield chunk_msg
@@ -267,34 +268,38 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
         try:
             trained_on_round = request.trained_on_round
 
-            logging.info(f"=" * 60)
-            logging.info(f"[Server] SubmitModelUpdate START")
-            logging.info(f"[Server] Client: {client_id}")
-            logging.info(f"[Server] Round: {trained_on_round}")
-            logging.info(f"=" * 60)
+            private_run = self._is_private_run()
+            if not private_run:
+                logging.info("=" * 60)
+                logging.info("[Server] SubmitModelUpdate START")
+                logging.info(f"[Server] Client: {client_id}")
+                logging.info(f"[Server] Round: {trained_on_round}")
+                logging.info("=" * 60)
 
-            # Step 1: Deserialize parameters
-            logging.info(f"[Server] Step 1: Deserializing parameters...")
             t_dec_start = time.perf_counter()
             params, num_examples = proto_to_parameters(request.parameters)
             wire_decode_s = time.perf_counter() - t_dec_start
-            logging.info(f"[Server] Deserialized {len(params)} parameters in {wire_decode_s:.4f}s")
-            logging.info(f"[Server] Num examples: {num_examples}")
+            if not private_run:
+                logging.info(f"[Server] Deserialized {len(params)} parameters in {wire_decode_s:.4f}s")
+                logging.info(f"[Server] Num examples: {num_examples}")
+            else:
+                logging.info(f"[Server] Deserialized {len(params)} parameters in {wire_decode_s:.4f}s")
 
-            metrics_raw = getattr(request, "client_metrics", None)
+            metrics_raw = None if private_run else getattr(request, "client_metrics", None)
             client_metrics = dict(metrics_raw) if metrics_raw else None
 
-            # Step 2: Submit to coordinator
-            logging.info(f"[Server] Step 2: Submitting to coordinator...")
             admitted = self.coordinator.submit_client_update(
                 client_id, params, num_examples, trained_on_round,
-                client_metrics=client_metrics, wire_decode_s=wire_decode_s
+                client_metrics=client_metrics, wire_decode_s=(None if private_run else wire_decode_s)
             )
-            if admitted:
-                logging.info(f"[Server] Coordinator accepted update")
-            else:
-                logging.info(f"[Server] Update from {client_id} for round {trained_on_round} was not counted "
-                             f"(the run ended, another round is current, or it already reported)")
+            if not private_run:
+                if admitted:
+                    logging.info("[Server] Coordinator accepted update")
+                else:
+                    logging.info(
+                        f"[Server] Update from {client_id} for round {trained_on_round} was not counted "
+                        f"(the run ended, another round is current, or it already reported)"
+                    )
 
             logging.info(f"[Server] SubmitModelUpdate SUCCESS")
             logging.info(f"=" * 60)
@@ -324,149 +329,236 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
         Returns:
             SubmitModelUpdateResponse
         """
-        # SE-15: the client_id lives in the chunk stream, so resolve + enforce the identity BEFORE the
-        # broad try/except below (whose `except Exception` would otherwise swallow the identity abort
-        # as INTERNAL). Pull the first chunk, bind partition<->client_id, then feed it back into the
-        # loop unchanged via itertools.chain.
-        stream = iter(request_iterator)
-        try:
-            first_chunk = next(stream)
-        except StopIteration:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "empty model update stream")
-        self._enforce_client_identity(first_chunk.client_id, context)
-        try:
-            buffer = io.BytesIO()
-            client_id = None
-            round_num = None
-            num_examples = 0
-            total_chunks = 0
-            chunks_received = 0
-            total_bytes = 0  # SE-18: cumulative payload size, bounds-checked against the cap below
-            # SE-18: wall-clock deadline for the active streaming loop. Checked on each chunk arrival,
-            # so it bounds a slow-drip upload; a client that connects then goes fully silent blocks on
-            # the next read and is bounded instead by gRPC's max_connection_age_ms / keepalive (set in
-            # server.py). A non-positive cap disables this guard.
-            deadline = time.monotonic() + self._max_upload_seconds
-
-            logging.info(f"[Server] Receiving streamed model update...")
-
-            # Stream chunks directly into buffer (the already-pulled first chunk is chained back in so
-            # the header extraction below is unchanged).
-            for chunk in itertools.chain([first_chunk], stream):
-                if client_id is None:
-                    client_id = chunk.client_id
-                    round_num = chunk.trained_on_round
-                    total_chunks = chunk.total_chunks
-                    logging.info(f"[Server] Receiving {total_chunks} chunk(s) from {client_id} for round {round_num}")
-                    # SE-18: reject an honestly-declared oversize upload up front, before buffering.
-                    if chunk.total_bytes > self._max_upload_bytes:
-                        raise _StreamLimitExceeded(
-                            f"declared upload size {chunk.total_bytes} bytes exceeds the "
-                            f"{self._max_upload_bytes}-byte cap (FEDLEARN_MAX_UPLOAD_BYTES)")
-
-                # SE-18: bound the wall-clock time spent streaming this upload.
-                if self._max_upload_seconds > 0 and time.monotonic() > deadline:
-                    raise _StreamLimitExceeded(
-                        f"streamed upload exceeded the {self._max_upload_seconds:.0f}s deadline "
-                        f"(FEDLEARN_MAX_UPLOAD_SECONDS)", code=grpc.StatusCode.DEADLINE_EXCEEDED)
-
-                # SE-18: enforce the caps BEFORE writing, so the buffer never exceeds the limit even if
-                # the client lies about (or omits) total_bytes / total_chunks or never sends is_final.
-                chunk_len = len(chunk.chunk_data)
-                if total_bytes + chunk_len > self._max_upload_bytes:
-                    raise _StreamLimitExceeded(
-                        f"streamed upload exceeded the {self._max_upload_bytes}-byte cap "
-                        f"(FEDLEARN_MAX_UPLOAD_BYTES)")
-                if chunks_received + 1 > self._max_upload_chunks:
-                    raise _StreamLimitExceeded(
-                        f"streamed upload exceeded the {self._max_upload_chunks}-chunk cap "
-                        f"(FEDLEARN_MAX_UPLOAD_CHUNKS)")
-
-                buffer.write(chunk.chunk_data)
-                total_bytes += chunk_len
-                chunks_received += 1
-
-                # Progress update. total_chunks is UNTRUSTED (SE-18: correctness rides on
-                # is_final_chunk + the caps, never on this client-declared count), so a malformed
-                # total_chunks <= 0 must not ZeroDivisionError here and get remapped to INTERNAL — the
-                # percentage is advisory logging only.
-                if total_chunks > 0:
-                    progress = chunks_received / total_chunks * 100
-                    logging.info(f"[Server] Received chunk {chunks_received}/{total_chunks} ({progress:.1f}%)")
-                else:
-                    logging.info(f"[Server] Received chunk {chunks_received} (total_chunks unset)")
-
-                if chunk.is_final_chunk:
-                    num_examples = chunk.num_examples
-                    break
-
-            logging.info(f"[Server] Received all {chunks_received} chunk(s) from {client_id}")
-
-            # Reconstruct parameters from the streamed buffer
-            buffer.seek(0)
-            full_data = buffer.read()
-            buffer.close()
-            logging.info(f"[Server] Reconstructing model from {len(full_data) / (1024 ** 2):.2f} MB of data...")
-
-            # Streamed uploads are raw (uncompressed), matching the client producer
-            # (_generate_model_chunks) and the download path (GetGlobalModelStream). Decompression
-            # is NOT keyed off the per-process FEDLEARN_USE_COMPRESSION env var, which the client
-            # and this server-spawning backend do not necessarily share.
-            t_dec_start = time.perf_counter()
-            parameters, num_examples = chunks_to_parameters(full_data, compressed=False)
-            wire_decode_s = time.perf_counter() - t_dec_start
-
-            logging.info(f"[Server] Model reconstructed successfully in {wire_decode_s:.4f}s. Submitting to coordinator...")
-
-            client_metrics = dict(chunk.client_metrics) if (chunk and chunk.client_metrics) else None
-
-            # Submit to coordinator
-            admitted = self.coordinator.submit_client_update(
-                client_id, parameters, num_examples, round_num,
-                client_metrics=client_metrics, wire_decode_s=wire_decode_s
+        # Pre-stream auth, deadline/liveness, and per-partition concurrency cap BEFORE next(stream)
+        partition = self._verified_partition(context)
+        if self._partition_extractor is not None and partition is None:
+            md_keys = {str(k).lower() for k, _ in (context.invocation_metadata() or ())}
+            has_token = any(
+                k in md_keys for k in ("authorization", "x-client-token", "x-fedlearn-token", "client-token")
             )
-            if not admitted:
-                logging.info(f"[Server] Streamed update from {client_id} for round {round_num} was not counted "
-                             f"(the run ended, another round is current, or it already reported)")
+            if has_token:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "Invalid or unauthorized client token.")
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, "Authenticated client identity is required.")
 
-            fixed_cohort = getattr_static(self.coordinator, '_allowed_client_order', None) is not None
-            return fedlearn_pb2.SubmitModelUpdateResponse(received=bool(admitted) if fixed_cohort else True)
+        is_active_fn = getattr(context, "is_active", None)
+        if callable(is_active_fn) and is_active_fn() is False:
+            context.abort(grpc.StatusCode.CANCELLED, "Client upload stream is no longer active.")
 
-        except _StreamLimitExceeded as e:
-            # SE-18: a size cap (RESOURCE_EXHAUSTED) or the wall-clock deadline (DEADLINE_EXCEEDED)
-            # was hit. Caught BEFORE the broad handlers so the abort isn't remapped to
-            # INVALID_ARGUMENT/INTERNAL; the exact code rides on the exception.
-            logging.warning(f"[Server] Rejecting streamed upload from {client_id}: {e}")
-            context.abort(e.code, str(e))
-        except ValueError as e:
-            # Malformed / non-finite streamed payload -> client error -> INVALID_ARGUMENT.
-            logging.info(f"[Server] Rejecting invalid streamed model update from {client_id}: {e}")
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid model update: {e}")
-        except Exception as e:
-            logging.error(f"RPC failed for client {client_id}", exc_info=True)
-            context.abort(grpc.StatusCode.INTERNAL, "An internal server error occurred.")
+        time_remaining_fn = getattr(context, "time_remaining", None)
+        if callable(time_remaining_fn):
+            rem = time_remaining_fn()
+            if isinstance(rem, (int, float)) and rem <= 0:
+                context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "Upload RPC deadline already expired.")
+
+        stream_key = None
+        if partition is not None:
+            stream_key = ("partition", int(partition))
+        else:
+            peer_fn = getattr(context, "peer", None)
+            if callable(peer_fn):
+                peer_val = peer_fn()
+                if peer_val:
+                    stream_key = ("peer", str(peer_val))
+
+        if stream_key is not None:
+            with self._active_upload_lock:
+                if stream_key in self._active_upload_streams:
+                    context.abort(
+                        grpc.StatusCode.RESOURCE_EXHAUSTED,
+                        "An active model upload stream is already in progress for this client.",
+                    )
+                self._active_upload_streams.add(stream_key)
+
+        try:
+            deadline = time.monotonic() + self._max_upload_seconds
+            stream = iter(request_iterator)
+            try:
+                first_chunk = next(stream)
+            except StopIteration:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "empty model update stream")
+            self._enforce_client_identity(first_chunk.client_id, context)
+            try:
+                buffer = io.BytesIO()
+                client_id = None
+                round_num = None
+                num_examples = 0
+                total_chunks = 0
+                chunks_received = 0
+                total_bytes = 0  # SE-18: cumulative payload size, bounds-checked against the cap below
+                declared_total_bytes = 0
+                declared_codec = ""
+                declared_compressed = False
+                declared_sha256 = ""
+                saw_final_chunk = False
+                last_chunk = None
+                hasher = hashlib.sha256()
+                private_run = self._is_private_run()
+
+                if not private_run:
+                    logging.info("[Server] Receiving streamed model update...")
+
+                for chunk in itertools.chain([first_chunk], stream):
+                    last_chunk = chunk
+                    if client_id is None:
+                        client_id = chunk.client_id
+                        round_num = chunk.trained_on_round
+                        total_chunks = chunk.total_chunks
+                        declared_total_bytes = int(getattr(chunk, "total_bytes", 0) or 0)
+                        declared_codec = str(getattr(chunk, "codec", "") or "")
+                        declared_compressed = bool(getattr(chunk, "compressed", False))
+                        declared_sha256 = str(getattr(chunk, "sha256", "") or "")
+                        if declared_codec and declared_codec not in ("safetensors", "lz4+safetensors"):
+                            raise ValueError(f"unsupported upload codec {declared_codec!r}")
+                        if declared_codec == "safetensors" and declared_compressed:
+                            raise ValueError("contradictory upload framing: codec='safetensors' with compressed=True")
+                        if not private_run:
+                            logging.info(f"[Server] Receiving {total_chunks} chunk(s) from {client_id} for round {round_num}")
+                        if declared_total_bytes > self._max_upload_bytes:
+                            raise _StreamLimitExceeded(
+                                f"declared upload size {declared_total_bytes} bytes exceeds the "
+                                f"{self._max_upload_bytes}-byte cap (FEDLEARN_MAX_UPLOAD_BYTES)")
+                    else:
+                        chunk_codec = str(getattr(chunk, "codec", "") or "")
+                        chunk_sha = str(getattr(chunk, "sha256", "") or "")
+                        chunk_total_bytes = int(getattr(chunk, "total_bytes", 0) or 0)
+                        if chunk_codec and declared_codec and chunk_codec != declared_codec:
+                            raise ValueError("inconsistent codec across upload stream chunks")
+                        if chunk_sha:
+                            if declared_sha256 and chunk_sha != declared_sha256:
+                                raise ValueError("inconsistent sha256 across upload stream chunks")
+                            declared_sha256 = chunk_sha
+                        if chunk_total_bytes > 0 and declared_total_bytes > 0 and chunk_total_bytes != declared_total_bytes:
+                            raise ValueError("inconsistent total_bytes across upload stream chunks")
+
+                    # SE-18: bound the wall-clock time spent streaming this upload.
+                    if self._max_upload_seconds > 0 and time.monotonic() > deadline:
+                        raise _StreamLimitExceeded(
+                            f"streamed upload exceeded the {self._max_upload_seconds:.0f}s deadline "
+                            f"(FEDLEARN_MAX_UPLOAD_SECONDS)", code=grpc.StatusCode.DEADLINE_EXCEEDED)
+
+                    chunk_len = len(chunk.chunk_data)
+                    if total_bytes + chunk_len > self._max_upload_bytes:
+                        raise _StreamLimitExceeded(
+                            f"streamed upload exceeded the {self._max_upload_bytes}-byte cap "
+                            f"(FEDLEARN_MAX_UPLOAD_BYTES)")
+                    if chunks_received + 1 > self._max_upload_chunks:
+                        raise _StreamLimitExceeded(
+                            f"streamed upload exceeded the {self._max_upload_chunks}-chunk cap "
+                            f"(FEDLEARN_MAX_UPLOAD_CHUNKS)")
+
+                    buffer.write(chunk.chunk_data)
+                    hasher.update(chunk.chunk_data)
+                    total_bytes += chunk_len
+                    chunks_received += 1
+
+                    if not private_run:
+                        if total_chunks > 0:
+                            progress = chunks_received / total_chunks * 100
+                            logging.info(f"[Server] Received chunk {chunks_received}/{total_chunks} ({progress:.1f}%)")
+                        else:
+                            logging.info(f"[Server] Received chunk {chunks_received} (total_chunks unset)")
+
+                    if chunk.is_final_chunk:
+                        saw_final_chunk = True
+                        num_examples = chunk.num_examples
+                        break
+
+                if not saw_final_chunk:
+                    buffer.close()
+                    raise ValueError("streamed upload ended without is_final_chunk")
+                if declared_total_bytes > 0 and total_bytes != declared_total_bytes:
+                    buffer.close()
+                    raise ValueError(
+                        f"streamed upload byte count mismatch: declared {declared_total_bytes}, received {total_bytes}"
+                    )
+                if declared_sha256:
+                    actual_sha256 = hasher.hexdigest()
+                    if actual_sha256 != declared_sha256:
+                        buffer.close()
+                        raise ValueError(
+                            f"streamed upload sha256 integrity mismatch: expected {declared_sha256}, got {actual_sha256}"
+                        )
+
+                if not private_run:
+                    logging.info(f"[Server] Received all {chunks_received} chunk(s) from {client_id}")
+
+                buffer.seek(0)
+                full_data = buffer.read()
+                buffer.close()
+                if not private_run:
+                    logging.info(f"[Server] Reconstructing model from {len(full_data) / (1024 ** 2):.2f} MB of data...")
+
+                is_compressed = bool(declared_compressed or declared_codec.startswith("lz4"))
+                t_dec_start = time.perf_counter()
+                parameters, num_examples = chunks_to_parameters(full_data, compressed=is_compressed)
+                wire_decode_s = time.perf_counter() - t_dec_start
+
+                if not private_run:
+                    logging.info(f"[Server] Model reconstructed successfully in {wire_decode_s:.4f}s. Submitting to coordinator...")
+
+                client_metrics = (
+                    dict(last_chunk.client_metrics)
+                    if (not private_run and last_chunk and last_chunk.client_metrics)
+                    else None
+                )
+
+                admitted = self.coordinator.submit_client_update(
+                    client_id, parameters, num_examples, round_num,
+                    client_metrics=client_metrics, wire_decode_s=(None if private_run else wire_decode_s)
+                )
+                if not admitted and not private_run:
+                    logging.info(f"[Server] Streamed update from {client_id} for round {round_num} was not counted "
+                                 f"(the run ended, another round is current, or it already reported)")
+
+                fixed_cohort = getattr_static(self.coordinator, '_allowed_client_order', None) is not None
+                return fedlearn_pb2.SubmitModelUpdateResponse(received=bool(admitted) if fixed_cohort else True)
+
+            except _StreamLimitExceeded as e:
+                logging.warning("[Server] Rejecting streamed upload: %s", e)
+                context.abort(e.code, str(e))
+            except ValueError as e:
+                logging.info("[Server] Rejecting invalid streamed model update: %s", e)
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid model update: {e}")
+            except Exception:
+                logging.error("RPC failed during streamed model update", exc_info=True)
+                context.abort(grpc.StatusCode.INTERNAL, "An internal server error occurred.")
+        finally:
+            if stream_key is not None:
+                with self._active_upload_lock:
+                    self._active_upload_streams.discard(stream_key)
 
     def GetServerStatus(self, request: fedlearn_pb2.GetServerStatusRequest, context):
         status = self.coordinator.get_server_status()
         active = len(self.coordinator.get_active_clients())
         State = fedlearn_pb2.GetServerStatusResponse.ServerState
-        # Report the terminal state so a client can distinguish a finished run (exit cleanly) from a
-        # transient failure (keep retrying). training_complete is the precise "all rounds done"
-        # signal; stop_requested also covers the abort path.
-        if status.get("training_complete") or self.coordinator.stop_requested:
+        training_complete = bool(status.get("training_complete"))
+        stop_requested = (
+            bool(status["stop_requested"])
+            if "stop_requested" in status
+            else (getattr(self.coordinator, "stop_requested", False) is True)
+        )
+        last_round_failed = (
+            bool(status["last_round_failed"])
+            if "last_round_failed" in status
+            else (getattr(self.coordinator, "last_round_failed", False) is True)
+        )
+        if training_complete:
             server_state = State.TRAINING_COMPLETE
+        elif stop_requested or (last_round_failed and stop_requested):
+            server_state = State.FAILED
         elif active < status["required_clients_for_round"]:
             server_state = State.WAITING_FOR_CLIENTS
         else:
             server_state = State.TRAINING
-        # The round's real deadline (its start plus the per-round timeout), which the coordinator enforces. It
-        # used to be now + timeout on every poll, so a client's countdown never advanced.
+
+        received_raw = status["received_updates_this_round"]
+        received_proto = -1 if received_raw is None else int(received_raw)
         round_deadline_unix_ms = self.coordinator.round_deadline_unix_ms()
         return fedlearn_pb2.GetServerStatusResponse(
             server_state=server_state,
             current_round=status["current_round"],
             required_clients_for_round=status["required_clients_for_round"],
-            received_updates_this_round=status["received_updates_this_round"],
+            received_updates_this_round=received_proto,
             active_clients=active,
             round_deadline_unix_ms=round_deadline_unix_ms,
         )
@@ -742,8 +834,8 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                   f"{len(gradient_scalars[0]) if gradient_scalars else 0} perturbations per step "
                   f"(echoed seed steps: {echoed_steps})")
 
-            # Submit to coordinator (modified to handle DeComFL data)
-            metrics_raw = getattr(request, "client_metrics", None)
+            private_run = self._is_private_run()
+            metrics_raw = None if private_run else getattr(request, "client_metrics", None)
             client_metrics = dict(metrics_raw) if metrics_raw else None
             self.coordinator.submit_decomfl_update(
                 client_id,
@@ -753,7 +845,8 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                 client_metrics=client_metrics,
             )
 
-            logging.info(f"[Server] Successfully received gradient scalars from {client_id}")
+            if not private_run:
+                logging.info(f"[Server] Successfully received gradient scalars from {client_id}")
 
             return fedlearn_pb2.SubmitGradientScalarsResponse(received=True)
 
@@ -784,16 +877,23 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
         return self._partition_extractor(context)
 
     def secure_session_if_present(self, round_index: int):
-        """The secure session for a round, or None -- WITHOUT creating one.
-
-        The coordinator's deadline path uses this to ask "is this round secure?". It must not
-        create a session as a side effect of asking, or every plaintext round would sprout an
-        empty one and take the secure resolution branch.
-        """
+        """The secure session for a round, or None -- WITHOUT creating one."""
+        if not self.secure_aggregation:
+            return None
         return self._secure_sessions.get(round_index)
+
+    def _require_secure_aggregation(self, context) -> bool:
+        """Fail closed on SecAgg RPCs whenever secure_aggregation is disabled."""
+        if self.secure_aggregation:
+            return True
+        context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+        context.set_details("Secure aggregation is disabled on this server.")
+        return False
 
     def _secure_session(self, round_index: int):
         """The session for ``round_index``, created on first use."""
+        if not self.secure_aggregation:
+            raise RuntimeError("Secure aggregation is disabled on this server.")
         from fedlearn.server.secure_agg_session import SecureAggregationSession
         if round_index < 0:
             raise ValueError(f"Invalid negative round_index: {round_index}")
@@ -831,6 +931,11 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
 
     def PublishPublicKey(self, request: fedlearn_pb2.PublishPublicKeyRequest, context):
         """Phase 1 — record this client's X25519 key, return the cohort's."""
+        if not self._require_secure_aggregation(context):
+            return fedlearn_pb2.PublishPublicKeyResponse(
+                accepted=False,
+                rejection_reason="Secure aggregation is disabled on this server.",
+            )
         from fedlearn.security.public_key_registry import PublicKeyConflict
 
         partition = self._require_partition(context)
@@ -868,6 +973,8 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
 
     def SubmitSecureShares(self, request: fedlearn_pb2.SubmitSecureSharesRequest, context):
         """Phase 2 — accept sealed shares for peers, return those addressed to this caller."""
+        if not self._require_secure_aggregation(context):
+            return fedlearn_pb2.SubmitSecureSharesResponse(accepted=False)
         partition = self._require_partition(context)
         if partition is None:
             return fedlearn_pb2.SubmitSecureSharesResponse(accepted=False)
@@ -890,6 +997,8 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
 
     def SubmitAggregatedShare(self, request: fedlearn_pb2.SubmitAggregatedShareRequest, context):
         """Phase 3b — one summed share vector per holder, whatever the dropout count."""
+        if not self._require_secure_aggregation(context):
+            return fedlearn_pb2.SubmitAggregatedShareResponse(received=False)
         partition = self._require_partition(context)
         if partition is None:
             return fedlearn_pb2.SubmitAggregatedShareResponse(received=False)
@@ -951,17 +1060,49 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                 logging.warning(f"Rejected telemetry with negative round: {request.round}")
                 return fedlearn_pb2.ReportClientMetricsResponse(acknowledged=False)
 
-            partition = self._verified_partition(context)
-            if partition is not None:
-                expected_cid = f"client-{partition}"
-                if request.client_id and request.client_id != expected_cid and request.client_id != str(partition):
-                    logging.warning(
-                        f"Telemetry client_id mismatch: claimed {request.client_id}, verified partition {partition}"
-                    )
-                    return fedlearn_pb2.ReportClientMetricsResponse(acknowledged=False)
+            if self._is_private_run():
+                logging.debug("Suppressing unnoised per-client telemetry under DP/SecAgg.")
+                return fedlearn_pb2.ReportClientMetricsResponse(acknowledged=False)
 
+            partition = self._verified_partition(context)
+            effective_client_id = request.client_id
+            if partition is not None:
+                p2c = getattr(self.coordinator, "_partition_to_client", None)
+                bound_cid = p2c.get(partition) if isinstance(p2c, dict) else None
+                if bound_cid is not None:
+                    if request.client_id and request.client_id != bound_cid:
+                        logging.warning(
+                            "Telemetry client_id mismatch: claimed %s, bound partition %s -> %s",
+                            request.client_id, partition, bound_cid,
+                        )
+                        return fedlearn_pb2.ReportClientMetricsResponse(acknowledged=False)
+                    if not effective_client_id:
+                        effective_client_id = bound_cid
+                elif request.client_id:
+                    if isinstance(p2c, dict) and hasattr(self.coordinator, "bind_or_check_identity"):
+                        if not self.coordinator.bind_or_check_identity(partition, request.client_id):
+                            logging.warning(
+                                "Telemetry client_id mismatch: claimed %s, verified partition %s",
+                                request.client_id, partition,
+                            )
+                            return fedlearn_pb2.ReportClientMetricsResponse(acknowledged=False)
+                    else:
+                        expected_cids = {f"client-{partition}", str(partition)}
+                        if (request.client_id not in expected_cids
+                                and not request.client_id.endswith(f"_client_{partition}")):
+                            logging.warning(
+                                "Telemetry client_id mismatch: claimed %s, verified partition %s",
+                                request.client_id, partition,
+                            )
+                            return fedlearn_pb2.ReportClientMetricsResponse(acknowledged=False)
+
+            timing_metrics = (
+                {str(k): float(v) for k, v in request.timing_metrics.items()}
+                if getattr(request, "timing_metrics", None)
+                else {}
+            )
             self.coordinator.record_client_metrics({
-                "client_id": request.client_id,
+                "client_id": effective_client_id,
                 "run_id": request.run_id,
                 "round": request.round,
                 "loss": request.loss,
@@ -970,6 +1111,7 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
                 "total_steps": request.total_steps,
                 "client_type": request.client_type,
                 "compute_ms": request.compute_ms,
+                "timing_metrics": timing_metrics,
             })
             logging.info(
                 f"[Server] Metrics from {request.client_id} round {request.round}: "

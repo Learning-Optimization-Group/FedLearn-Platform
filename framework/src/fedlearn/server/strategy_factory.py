@@ -16,15 +16,30 @@ Names are matched case-insensitively; hyphens/underscores are ignored ("fed_avg"
 
 from typing import Callable, Dict
 
-from .strategy import Strategy, FedAvg, FedLoRA, FedProx, FedOpt
+from .strategy import Strategy, FedAvg, DPFedAvg, FedLoRA, FedProx, FedOpt
 from .decomfl_strategy import DeComFL
 from .robust_aggregation import RobustAggregator
 from .composed_strategy import ComposedStrategy
 from .ad_fedadam import ADFedAdam
+from .fedbuff import FedBuff, FedBuffStrategy
+from .scaffold import SCAFFOLD, SCAFFOLDStrategy
+from .fednova import FedNova, FedNovaStrategy
+
+__all__ = [
+    "STRATEGY_REGISTRY",
+    "create_strategy",
+    "FedBuff",
+    "FedBuffStrategy",
+    "SCAFFOLD",
+    "SCAFFOLDStrategy",
+    "FedNova",
+    "FedNovaStrategy",
+]
 
 # Registry of canonical strategy name -> constructor. Extend here to register a new strategy.
 STRATEGY_REGISTRY: Dict[str, Callable[..., Strategy]] = {
     "fedavg": FedAvg,
+    "dpfedavg": DPFedAvg,
     "fedprox": FedProx,
     "fedopt": FedOpt,
     "fedlora": FedLoRA,
@@ -32,6 +47,12 @@ STRATEGY_REGISTRY: Dict[str, Callable[..., Strategy]] = {
     "robust": RobustAggregator,
     "composed": ComposedStrategy,
     "adfedadam": ADFedAdam,
+    "fedbuff": FedBuff,
+    "fedbuffstrategy": FedBuffStrategy,
+    "scaffold": SCAFFOLD,
+    "scaffoldstrategy": SCAFFOLDStrategy,
+    "fednova": FedNova,
+    "fednovastrategy": FedNovaStrategy,
 }
 
 
