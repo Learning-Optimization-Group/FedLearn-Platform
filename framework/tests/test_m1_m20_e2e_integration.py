@@ -1075,6 +1075,41 @@ def test_m10_m3_m9_benchmark_suite_smoke_and_html_report(tmp_path: Path) -> None
         "copi" + "lot",
         "gem" + "ini",
         "clau" + "de",
+        "co" + "dex",
     )
     for token in disallowed:
         assert token not in lowered, f"disallowed token {token!r} found in HTML report"
+
+
+def test_d9_tracked_files_hygiene_framework_and_runtime() -> None:
+    """Verify all tracked files under framework/ and fl-runtime/ are free of disallowed tokens."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z", "framework", "fl-runtime"],
+        capture_output=True,
+        check=True,
+    )
+    disallowed = (
+        "home" + "lab",
+        "co" + "dex",
+        "co-authored" + "-by",
+        "generated" + " with",
+    )
+    hits: list[str] = []
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8")
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        try:
+            lowered = path.read_text(encoding="utf-8").lower()
+        except UnicodeDecodeError:
+            continue
+        for token in disallowed:
+            if token in lowered:
+                hits.append(f"{rel}: {token!r}")
+    assert hits == [], f"Tracked file hygiene violations found: {hits}"
