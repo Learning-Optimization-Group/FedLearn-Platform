@@ -1,0 +1,12 @@
+/* Self-hosted fonts, bundled at build time so the production CSP (font-src 'self') needs no
+   third-party font hosts and visitors' browsers make no font requests to outside servers.
+   Weights match the families used by tokens.css. */
+@import '@fontsource/hanken-grotesk/400.css';
+@import '@fontsource/hanken-grotesk/500.css';
+@import '@fontsource/hanken-grotesk/600.css';
+@import '@fontsource/hanken-grotesk/700.css';
+@import '@fontsource/hanken-grotesk/800.css';
+
+@import '@fontsource/jetbrains-mono/400.css';
+@import '@fontsource/jetbrains-mono/500.css';
+@import '@fontsource/jetbrains-mono/700.css';
