@@ -1,8 +1,10 @@
 """Tree RPC dispatch with enrollment binding and explicit neural refusal."""
+from __future__ import annotations
+
 import grpc
 
-from fedlearn.communication.generated import tree_pb2 as p, tree_pb2_grpc as rpc
 from fedlearn.communication.generated import fedlearn_pb2 as neural, fedlearn_pb2_grpc as neural_rpc
+from fedlearn.communication.generated import tree_pb2 as p, tree_pb2_grpc as rpc
 
 
 class TreeService(rpc.FederatedTreeServiceServicer):
@@ -10,7 +12,7 @@ class TreeService(rpc.FederatedTreeServiceServicer):
         self.coordinator = coordinator
         self.partition_extractor = partition_extractor
 
-    def _partition(self, request, context, registration=False):
+    def _partition(self, request, context, registration: bool = False):
         coordinator = self.coordinator
         if request.run_id != coordinator.contract.run_id or request.contract_id != coordinator.contract_id:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "tree run or contract mismatch")
@@ -38,6 +40,8 @@ class TreeService(rpc.FederatedTreeServiceServicer):
             context.abort(grpc.StatusCode.PERMISSION_DENIED, str(exc))
         except TimeoutError as exc:
             context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, str(exc))
+        except RuntimeError as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
         return p.TreeRegistrationAck(protocol_version=3)
 
     def GetTreeModel(self, request, context):
@@ -47,6 +51,8 @@ class TreeService(rpc.FederatedTreeServiceServicer):
                 return self.coordinator.snapshot()
             except TimeoutError as exc:
                 context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, str(exc))
+            except RuntimeError as exc:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
 
     def SubmitTreeUpdate(self, request, context):
         with self.coordinator.condition:
@@ -57,13 +63,18 @@ class TreeService(rpc.FederatedTreeServiceServicer):
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             except TimeoutError as exc:
                 context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, str(exc))
+            except RuntimeError as exc:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
             return p.TreeContributionAck(result=result)
 
 
 class RefuseNeural(neural_rpc.FederatedLearningServiceServicer):
     def RegisterClient(self, request, context):
-        return neural.RegisterClientResponse(status=neural.RegisterClientResponse.REJECTED,
-            message="This run trains XGBoost trees; use a protocol-3 tree client", protocol_version=3)
+        return neural.RegisterClientResponse(
+            status=neural.RegisterClientResponse.REJECTED,
+            message="This run trains XGBoost trees; use a protocol-3 tree client",
+            protocol_version=3,
+        )
 
 
 def _refuse(request, context):
