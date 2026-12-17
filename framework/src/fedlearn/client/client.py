@@ -1,16 +1,19 @@
 # src/fedlearn/client/client.py
+import logging
+import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from typing import Tuple
+
 import grpc
 import torch
-import time
-from typing import Tuple
+
+from fedlearn.communication.generated import fedlearn_pb2
 from .grpc_client import GrpcClient
-import logging
-import os
-import traceback
 
 log = logging.getLogger(__name__)
+_ServerState = fedlearn_pb2.GetServerStatusResponse.ServerState
+
 
 class Client(ABC):
     """Abstract base class for federated learning clients."""
@@ -38,6 +41,7 @@ def start_client(server_address: str, client: Client, client_id: str):
     """
     comm_client = GrpcClient(client_id=client_id, server_address=server_address)
     last_completed_round = -1  # Start at -1 to accept round 0 or 1 initially
+    waiting_for_round = False
 
     # Register with the server
     if not comm_client.register():
@@ -59,7 +63,28 @@ def start_client(server_address: str, client: Client, client_id: str):
                 log.info("[%s] Server requested stop via heartbeat; shutting down", client_id)
                 break
             try:
-                # 1. Get model from server
+                # Poll lightweight GetServerStatus while waiting for the round to advance
+                # instead of re-downloading the full global model every 2 seconds.
+                if last_completed_round >= 0 or waiting_for_round:
+                    status = comm_client.get_server_status()
+                    if status is not None:
+                        server_state = getattr(status, "server_state", None)
+                        if isinstance(server_state, int):
+                            if server_state == _ServerState.TRAINING_COMPLETE:
+                                log.info("[%s] Server signalled training complete; shutting down", client_id)
+                                break
+                            if server_state == _ServerState.FAILED:
+                                log.warning("[%s] Server reported failed run; shutting down", client_id)
+                                break
+                        status_round = getattr(status, "current_round", None)
+                        if isinstance(status_round, int) and status_round <= last_completed_round:
+                            log.debug("[%s] Server still on round %d; waiting", client_id, status_round)
+                            comm_client.update_status("waiting", 0, 0)
+                            waiting_for_round = True
+                            time.sleep(2)
+                            continue
+
+                # 1. Get model from server only when starting or once the server round advances
                 log.debug("[%s] Fetching global model", client_id)
                 comm_client.update_status("fetching_model", 0, 0)
 
@@ -71,6 +96,7 @@ def start_client(server_address: str, client: Client, client_id: str):
 
                 # Only proceed if the server has advanced to a new round
                 if server_round > last_completed_round:
+                    waiting_for_round = False
                     log.info("[%s] Starting local training for round %d", client_id, server_round)
 
                     # Update current round in grpc_client for heartbeat
@@ -106,17 +132,23 @@ def start_client(server_address: str, client: Client, client_id: str):
                     if comm_client.submit_update(new_parameters, num_examples, server_round, **submit_kwargs):
                         log.info("[%s] Submitted update for round %d", client_id, server_round)
                         last_completed_round = server_round
+                        waiting_for_round = True
+                        if isinstance(client_metrics, dict) and client_metrics:
+                            try:
+                                comm_client.report_client_metrics(
+                                    round_number=server_round,
+                                    timing_metrics=client_metrics,
+                                )
+                            except Exception:
+                                log.debug("[%s] Best-effort telemetry report failed", client_id, exc_info=True)
                         comm_client.update_status("idle", 0, 0)
                     else:
                         log.error("[%s] Failed to submit update for round %d", client_id, server_round)
                         comm_client.update_status("error", 0, 0)
                 else:
-                    # The server is still in the same round, waiting for other clients.
-                    # TODO: Replace polling with a WaitForNextRound server-streaming RPC
-                    # that blocks until the Coordinator fires _round_complete_event,
-                    # instantly pushing new round metadata to connected clients.
                     log.debug("[%s] Server still on round %d; waiting", client_id, server_round)
                     comm_client.update_status("waiting", 0, 0)
+                    waiting_for_round = True
                     time.sleep(2)
 
             except grpc.RpcError as e:

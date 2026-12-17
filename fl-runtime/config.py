@@ -138,6 +138,9 @@ DECOMFL_CONFIGS = {
 MODEL_NAME = "facebook/opt-125m"
 SMOOTH_PARAMETER_MU = 1e-3
 
+# Canonical ECG client count shared across client.py, fl_server.py, and ecg_loader parity.
+ECG_NUM_CLIENTS = DATASET_CONFIGS["ecg"].num_clients
+
 
 # Helper function to get config
 def get_dataset_config(dataset_name: str):

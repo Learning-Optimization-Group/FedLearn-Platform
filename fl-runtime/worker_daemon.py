@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-import io
+import hmac
 import json
 import logging
 import os
@@ -29,31 +29,49 @@ from urllib.parse import urlparse
 import psutil
 import torch
 import torch.nn as nn
+from safetensors.torch import load as safetensors_load, save as safetensors_save
 from torch.utils.data import DataLoader, TensorDataset
 
 # Ensure local imports resolve
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+_FRAMEWORK_SRC = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "framework", "src"))
+if os.path.isdir(_FRAMEWORK_SRC) and _FRAMEWORK_SRC not in sys.path:
+    sys.path.insert(0, _FRAMEWORK_SRC)
 
 import recipes  # noqa: E402
 
 logger = logging.getLogger("worker_daemon")
 
+_AUTH_ENV_KEYS = ("FEDLEARN_DAEMON_TOKEN", "FEDLEARN_WORKER_SECRET", "FEDLEARN_INTERNAL_API_KEY")
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _resolve_auth_token(auth_token: Optional[str] = None) -> Optional[str]:
+    if auth_token is not None:
+        tok = auth_token.strip()
+        return tok or None
+    for env_key in _AUTH_ENV_KEYS:
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return None
+
 
 def serialize_state_dict(state_dict: Dict[str, torch.Tensor]) -> str:
-    """Serializes a PyTorch state dict into base64-encoded bytes."""
-    buf = io.BytesIO()
-    cpu_dict = {k: v.detach().cpu() for k, v in state_dict.items()}
-    torch.save(cpu_dict, buf)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+    """Serializes a PyTorch state dict into base64-encoded safetensors bytes."""
+    cpu_dict = {str(k): v.detach().cpu().contiguous().clone() for k, v in state_dict.items()}
+    raw = safetensors_save(cpu_dict)
+    return base64.b64encode(raw).decode("ascii")
 
 
 def deserialize_state_dict(b64_str: str) -> Dict[str, torch.Tensor]:
-    """Deserializes base64-encoded bytes back into a PyTorch state dict."""
+    """Deserializes base64-encoded safetensors bytes back into a PyTorch state dict."""
     raw = base64.b64decode(b64_str.encode("ascii"))
-    buf = io.BytesIO(raw)
-    return torch.load(buf, map_location="cpu", weights_only=True)
+    if len(raw) >= 2 and (raw[:2] == b"PK" or raw[0] == 0x80):
+        raise ValueError("Legacy pickle/torch.save payload rejected; safetensors format required")
+    return safetensors_load(raw)
 
 
 class DaemonState:
@@ -175,6 +193,10 @@ class DaemonState:
             mt = model_type.upper()
             recipe = recipes.get_recipe(mt)
             model = recipe.build_model(self.device)
+            resolved_arm = recipes.validate_arm(mt, training_arm)
+            prefixes = recipes.trainable_prefixes(mt, resolved_arm)
+            if prefixes is not None:
+                recipes.apply_arm(model, resolved_arm, prefixes)
             self.model_load_count += 1
 
             # Load or generate partition data
@@ -206,7 +228,7 @@ class DaemonState:
             self.active_project_id = project_id
             self.active_run_id = run_id
             self.model_type = mt
-            self.training_arm = training_arm
+            self.training_arm = resolved_arm
             self.dataset_name = dataset_name
             self.partition_id = partition_id
             self.model_load_ms = load_ms
@@ -217,7 +239,7 @@ class DaemonState:
                 "project_id": project_id,
                 "run_id": run_id,
                 "model_type": mt,
-                "training_arm": training_arm,
+                "training_arm": resolved_arm,
                 "model_load_ms": load_ms,
                 "param_count": sum(p.numel() for p in model.parameters()),
             }
@@ -231,6 +253,7 @@ class DaemonState:
         learning_rate: float = 0.01,
         local_epochs: int = 1,
         batch_size: Optional[int] = None,
+        proximal_mu: float = 0.0,
     ) -> Dict[str, Any]:
         """Executes one training round using the retained in-memory model."""
         with self.lock:
@@ -252,9 +275,28 @@ class DaemonState:
                     global_state = deserialize_state_dict(weights_b64)
                     self.model.load_state_dict(global_state, strict=False)
 
+                mu = float(proximal_mu or 0.0)
+                global_anchor = (
+                    [p.detach().clone() for p in self.model.parameters()] if mu > 0.0 else None
+                )
+
                 self.model.train()
-                optimizer = torch.optim.SGD(self.model.parameters(), lr=learning_rate)
-                criterion = nn.CrossEntropyLoss()
+                arm_prefixes = (
+                    recipes.trainable_prefixes(self.model_type, self.training_arm)
+                    if self.model_type and self.training_arm
+                    else None
+                )
+                if arm_prefixes is not None:
+                    recipes.freeze_untrained_modules(self.model, arm_prefixes)
+
+                trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+                optimizer = torch.optim.SGD(trainable_params or list(self.model.parameters()), lr=learning_rate)
+                objective = (
+                    recipes.arm_objective(self.model_type, self.training_arm)
+                    if self.model_type and self.training_arm
+                    else "cross_entropy"
+                )
+                criterion = recipes.build_criterion(objective)
 
                 total_loss = 0.0
                 total_samples = 0
@@ -262,27 +304,39 @@ class DaemonState:
 
                 for _ in range(local_epochs):
                     for batch in self.trainloader:
-                        if isinstance(batch, (list, tuple)):
-                            data, target = batch[0], batch[1]
-                        elif isinstance(batch, dict):
-                            data = batch.get("img") or batch.get("data")
-                            target = batch.get("label") or batch.get("target")
-                        else:
-                            continue
-
-                        data = data.to(self.device)
-                        target = target.to(self.device)
-
                         optimizer.zero_grad()
-                        output = self.model(data)
-                        loss = criterion(output, target)
+                        if isinstance(batch, dict) and "input_ids" in batch:
+                            moved = {k: v.to(self.device) for k, v in batch.items()}
+                            outputs = self.model(**moved)
+                            loss = outputs.loss
+                            logits = outputs.logits
+                            target = moved["labels"]
+                            batch_sz = target.size(0)
+                        else:
+                            if isinstance(batch, (list, tuple)):
+                                data, target = batch[0], batch[1]
+                            elif isinstance(batch, dict):
+                                data = batch.get("img") if "img" in batch else batch.get("data")
+                                target = batch.get("label") if "label" in batch else batch.get("target")
+                            else:
+                                continue
+
+                            data = data.to(self.device)
+                            target = target.to(self.device)
+                            logits = self.model(data)
+                            loss = criterion(logits, target)
+                            batch_sz = data.size(0)
+
                         loss.backward()
+                        if mu > 0.0 and global_anchor is not None:
+                            for p, w0 in zip(self.model.parameters(), global_anchor):
+                                if p.grad is not None:
+                                    p.grad.add_(p.detach() - w0, alpha=mu)
                         optimizer.step()
 
-                        batch_sz = data.size(0)
                         total_loss += loss.item() * batch_sz
                         total_samples += batch_sz
-                        pred = output.argmax(dim=1, keepdim=True)
+                        pred = logits.argmax(dim=-1, keepdim=True)
                         correct += pred.eq(target.view_as(pred)).sum().item()
 
                 compute_ms = (time.perf_counter() - start_t) * 1000.0
@@ -294,8 +348,13 @@ class DaemonState:
                 avg_loss = total_loss / max(total_samples, 1)
                 accuracy = correct / max(total_samples, 1)
 
-                # Serialize updated state dict
-                updated_weights_b64 = serialize_state_dict(self.model.state_dict())
+                from fedlearn.estimators.params import federable_state, trainable_state
+                if (self.model_type and self.training_arm
+                        and recipes.federates_trainable_subset(self.model_type, self.training_arm)):
+                    export_state = trainable_state(self.model)
+                else:
+                    export_state = federable_state(self.model.state_dict())
+                updated_weights_b64 = serialize_state_dict(export_state)
 
                 return {
                     "status": "COMPLETED",
@@ -305,7 +364,9 @@ class DaemonState:
                     "loss": float(avg_loss),
                     "accuracy": float(accuracy),
                     "samples": total_samples,
+                    "num_examples": total_samples,
                     "compute_ms": compute_ms,
+                    "timings": {"time_forward_backward_s": round(compute_ms / 1000.0, 6)},
                     "cumulative_compute_ms": self.cumulative_compute_ms,
                     "weights_b64": updated_weights_b64,
                     "memory": self.get_memory_info(),
@@ -330,6 +391,20 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
 
     daemon_state: DaemonState
     server_instance: ThreadingHTTPServer
+    auth_token: Optional[str] = None
+
+    def _is_authorized(self) -> bool:
+        expected = self.auth_token
+        if not expected:
+            return True
+        auth_header = (self.headers.get("Authorization") or "").strip()
+        bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        internal = (self.headers.get("X-Internal-Key") or "").strip()
+        supplied = bearer or internal
+        if supplied and hmac.compare_digest(supplied, expected):
+            return True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+        return False
 
     def _send_json(self, status_code: int, data: Dict[str, Any]):
         try:
@@ -350,6 +425,8 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
         return json.loads(raw)
 
     def do_GET(self):
+        if not self._is_authorized():
+            return
         path = urlparse(self.path).path
         if path in ("/health", "/readiness", "/status"):
             state = self.daemon_state
@@ -377,6 +454,8 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Endpoint {path} not found."})
 
     def do_POST(self):
+        if not self._is_authorized():
+            return
         path = urlparse(self.path).path
         try:
             req = self._read_json()
@@ -408,6 +487,7 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
                     learning_rate=req.get("learning_rate", 0.01),
                     local_epochs=req.get("local_epochs", 1),
                     batch_size=req.get("batch_size"),
+                    proximal_mu=req.get("proximal_mu", 0.0),
                 )
                 self._send_json(HTTPStatus.OK, res)
 
@@ -438,14 +518,34 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
 class WorkerDaemonServer:
     """Manages the lifecycle of the persistent worker daemon server."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 8089, device: str = "cpu"):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8089,
+        device: str = "cpu",
+        auth_token: Optional[str] = None,
+        require_auth: Optional[bool] = None,
+    ):
+        resolved_token = _resolve_auth_token(auth_token)
+        if require_auth and not resolved_token:
+            raise ValueError(
+                "require_auth=True requires auth_token or FEDLEARN_DAEMON_TOKEN / FEDLEARN_INTERNAL_API_KEY"
+            )
+        if host not in _LOOPBACK_HOSTS and not resolved_token:
+            raise ValueError(
+                f"Refusing to bind worker daemon to non-loopback host {host!r} without auth_token or "
+                "FEDLEARN_DAEMON_TOKEN / FEDLEARN_INTERNAL_API_KEY"
+            )
+
         self.host = host
         self.port = port
+        self.auth_token = resolved_token
         self.state = DaemonState(device=device)
 
         class Handler(DaemonRequestHandler):
             daemon_state = self.state
             server_instance = None  # set below
+            auth_token = resolved_token
 
         self.server = ThreadingHTTPServer((host, port), Handler)
         self.server.daemon_threads = True
@@ -479,9 +579,15 @@ class WorkerDaemonServer:
 class WorkerDaemonClient:
     """Client for communicating with the persistent worker daemon."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8089", timeout: float = 30.0):
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8089",
+        timeout: float = 30.0,
+        auth_token: Optional[str] = None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.auth_token = _resolve_auth_token(auth_token)
 
     def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         import urllib.request
@@ -489,7 +595,12 @@ class WorkerDaemonClient:
 
         url = f"{self.base_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        headers: Dict[str, str] = {}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+            headers["X-Internal-Key"] = self.auth_token
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -550,6 +661,7 @@ class WorkerDaemonClient:
         learning_rate: float = 0.01,
         local_epochs: int = 1,
         batch_size: Optional[int] = None,
+        proximal_mu: float = 0.0,
     ) -> Dict[str, Any]:
         """Dispatches one training round to the persistent daemon."""
         payload = {
@@ -560,6 +672,7 @@ class WorkerDaemonClient:
             "learning_rate": learning_rate,
             "local_epochs": local_epochs,
             "batch_size": batch_size,
+            "proximal_mu": proximal_mu,
         }
         return self._request("POST", "/execute_round", payload)
 
@@ -576,12 +689,14 @@ def main():
     parser = argparse.ArgumentParser(description="FedLearn Persistent Multi-Host Worker Daemon")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Host interface to bind daemon to")
     parser.add_argument("--port", type=int, default=8089, help="Port to listen on (default: 8089)")
-    parser.add_argument("--device", type=str, default="cpu", help="PyTorch device ('cpu' or 'cuda')")
+    parser.add_argument("--device", type=str, default="cpu", help="PyTorch device ('cpu', 'cuda', or 'mps')")
     parser.add_argument("--pid-file", type=str, default=None, help="Optional path to write daemon PID file")
+    parser.add_argument("--auth-token", type=str, default=None,
+                        help="Shared bearer/internal secret (or set FEDLEARN_DAEMON_TOKEN / FEDLEARN_INTERNAL_API_KEY)")
 
     args = parser.parse_args()
 
-    server = WorkerDaemonServer(host=args.host, port=args.port, device=args.device)
+    server = WorkerDaemonServer(host=args.host, port=args.port, device=args.device, auth_token=args.auth_token)
 
     def _sigterm_handler(signum, frame):
         raise KeyboardInterrupt("Received SIGTERM signal for graceful shutdown")

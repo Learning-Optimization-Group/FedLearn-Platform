@@ -33,14 +33,16 @@ from collections import OrderedDict
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 import fedlearn as fl  # noqa: E402
-from fedlearn.server import DeComFL, DPFedAvg, FedLoRA, FedProx, FedOpt, RobustAggregator  # noqa: E402 - Import strategies from framework
+from fedlearn.server import DeComFL, DPFedAvg, FedLoRA, FedProx, FedOpt, RobustAggregator  # noqa: E402
+from fedlearn.server.composed_strategy import ComposedStrategy  # noqa: E402
+from fedlearn.server.fedbuff import FedBuff  # noqa: E402
+from fedlearn.server.fednova import FedNova  # noqa: E402
+from fedlearn.server.scaffold import SCAFFOLD  # noqa: E402
 import strategy_client_settings  # noqa: E402
-import sys  # noqa: E402
-sys.path.insert(0, os.path.dirname(__file__))
 from init_model import get_model  # noqa: E402
-import os  # noqa: E402
+from device import resolve_device  # noqa: E402
 import requests  # noqa: E402
-from config import get_dataset_config, get_decomfl_config  # noqa: E402
+from config import ECG_NUM_CLIENTS, get_dataset_config, get_decomfl_config  # noqa: E402
 from data import load_server_test_data  # noqa: E402
 
 target_ip = os.environ.get('SERVER_HOST') or os.environ.get('AWS_HOST') or 'localhost'
@@ -228,16 +230,14 @@ logging.info(f"[NETWORK] Backend callbacks will target: {BACKEND_URL}")
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-ECG_DATASET_PATH = os.path.join(SCRIPT_DIR, "ecg_data", "ecg.csv")  # Hardcoded ECG dataset path
+ECG_DATASET_PATH = os.path.join(SCRIPT_DIR, "ecg_data", "ecg.csv")
 ECG_DATASET_NAME = "ecg"
-ECG_NUM_CLIENTS = 3  # Hardcoded number of clients for ECG
 
 
 def apply_ecg_run_settings(args):
     """The MLP recipe's ECG dataset settings: (dataset path, client count), with ``args.dataset`` set to ECG.
 
-    Only the dataset is the recipe's. The strategy stays the run's: this used to force DeComFL onto every MLP run,
-    so an MLP FedAvg run aggregated zeroth-order scalars and a phone's weight upload failed. Other recipes get
+    Only the dataset is the recipe's. The strategy stays the run's. Other recipes get
     (None, None) and are left untouched.
     """
     if (getattr(args, "model_type", None) or "").upper() != "MLP":
@@ -348,7 +348,14 @@ def nih_benchmark_metrics(metrics):
 def resolve_fedopt_settings(args):
     defaults = dict(variant="adam", server_learning_rate=1., beta1=.9, beta2=.99, tau=.001)
     supplied = {name: getattr(args, "fedopt_" + name, None) for name in defaults}
-    if args.strategy.lower() != "fedopt" and any(value is not None for value in supplied.values()):
+    strategy_lower = args.strategy.lower()
+    if strategy_lower in ("adfedadam", "ad_fedadam"):
+        # ADFedAdam accepts --server-learning-rate and optionally --fedopt-server-learning-rate.
+        disallowed = {k: v for k, v in supplied.items() if k != "server_learning_rate" and v is not None}
+        if disallowed:
+            raise ValueError("FedOpt settings apply only to FedOpt")
+        supplied = {k: None for k in defaults}
+    elif strategy_lower != "fedopt" and any(value is not None for value in supplied.values()):
         raise ValueError("FedOpt settings apply only to FedOpt")
     settings = {name: defaults[name] if value is None else value for name, value in supplied.items()}
     if (settings['variant'] not in ('adam', 'yogi')
@@ -470,10 +477,10 @@ def select_strategy(args, initial_parameters, evaluate_fn):
     # SE-11 fail-closed: privacy flags must reach a strategy that implements them. Otherwise the run
     # trains in the clear, the eval card carries no dp section, and the upload gate accepts the artifact
     # as non-DP -- a project that asked for privacy would silently receive a non-private model.
-    if getattr(args, "dp_enabled", False) and args.strategy.lower() not in ("fedlora", "fedavg"):
+    if getattr(args, "dp_enabled", False) and args.strategy.lower() not in ("fedlora", "fedavg", "robust"):
         raise ValueError(
             f"--dp-enabled: central differential privacy is implemented only by the FedLoRA and FedAvg "
-            f"strategies, not {args.strategy}; refusing to train without the requested privacy.")
+            f"strategies (plus robust with trimmed_mean/centered_clip), not {args.strategy}; refusing to train without the requested privacy.")
     if getattr(args, "secure_aggregation", False) and args.strategy.lower() != "decomfl":
         raise ValueError(
             f"--secure-aggregation: secure aggregation masks only DeComFL gradient scalars, not "
@@ -564,11 +571,8 @@ def select_strategy(args, initial_parameters, evaluate_fn):
             logging.error("FedLoRA configuration rejected: %s", e)
             sys.exit(1)
     elif args.strategy.lower() == 'fedprox':
-        # FR-11: FedProx. Server aggregation is identical to FedAvg; the proximal term lives in
-        # the client objective and is shipped via get_client_config. Default μ=0.1 gives a mild
-        # anti-drift pull (μ=0 would be bitwise-identical to FedAvg). The execution contract states
-        # the same client settings, from the same recipe-aware resolver.
-        proximal_mu = strategy_client_settings.FEDPROX_CLIENT_PROXIMAL_MU
+        raw_mu = getattr(args, "proximal_mu", None)
+        proximal_mu = strategy_client_settings.FEDPROX_CLIENT_PROXIMAL_MU if raw_mu is None else float(raw_mu)
         logging.info(f"Using FedProx strategy (proximal μ={proximal_mu})")
         strategy = FedProx(
             initial_parameters=initial_parameters,
@@ -631,14 +635,6 @@ def select_strategy(args, initial_parameters, evaluate_fn):
                           if getattr(args, 'model_type', '').upper() == 'CIFAR_RESNET18' else ()),
         )
     elif args.strategy.lower() == 'robust':
-        # FR-12: Byzantine-robust aggregation. The METHOD is selectable -- median and
-        # trimmed-mean are coordinate-wise; krum, multi_krum, bulyan and centered_clip score or
-        # clip the whole update (see fedlearn.server.robust_aggregation).
-        #
-        # Read via getattr so a bare namespace -- an older caller, or the backend's spawn path
-        # before it learns these flags -- still constructs with the historical defaults:
-        # coordinate-wise median, clipping off, byzantine_fraction=0 so the guard never refuses a
-        # healthy round.
         robust_method = getattr(args, "robust_method", None) or "median"
         robust_trim_ratio = getattr(args, "robust_trim_ratio", None)
         robust_trim_ratio = 0.1 if robust_trim_ratio is None else robust_trim_ratio
@@ -646,9 +642,143 @@ def select_strategy(args, initial_parameters, evaluate_fn):
         robust_byzantine_fraction = getattr(args, "robust_byzantine_fraction", None) or 0.0
         centered_clip_tau = getattr(args, "centered_clip_tau", None) or 1.0
 
-        # Krum and Bulyan derive f from this fraction and the live cohort size; at the default of
-        # 0.0 they run at f=0, which is the no-attacker assumption. Selecting them without setting
-        # a fraction is almost certainly not what the operator meant, so say so.
+        if getattr(args, "dp_enabled", False):
+            if robust_method not in ("trimmed_mean", "centered_clip"):
+                raise ValueError(
+                    f"--strategy robust with differential privacy (--dp-enabled) supports only "
+                    f"--robust-method 'trimmed_mean' or 'centered_clip', got {robust_method!r}; "
+                    f"refusing to train without valid sensitivity guarantees."
+                )
+
+            adjacency = dp_adjacency_arg(args)
+            dp_sampling_rate = getattr(args, "dp_sampling_rate", None)
+            dp_allow_sampled_opt_in = bool(getattr(args, "dp_allow_sampled_opt_in", False))
+            if dp_sampling_rate is not None:
+                dp_sampling_rate = float(dp_sampling_rate)
+                if not np.isfinite(dp_sampling_rate) or not (0.0 < dp_sampling_rate <= 1.0):
+                    raise ValueError(f"--dp-sampling-rate must be finite and in (0, 1], got {dp_sampling_rate}")
+
+            if adjacency == "add_remove":
+                if dp_sampling_rate is None or not dp_allow_sampled_opt_in:
+                    raise ValueError(
+                        "--strategy robust --dp-enabled with --dp-adjacency add-remove requires BOTH "
+                        "--dp-sampling-rate and --dp-allow-sampled-opt-in; use --dp-adjacency replace-one "
+                        "or pass both opt-in flags."
+                    )
+                if robust_method == "trimmed_mean":
+                    raise ValueError(
+                        "--robust-method trimmed_mean with --dp-enabled only supports --dp-adjacency replace-one; "
+                        "('trimmed_mean', 'add_remove') has no registered DP sensitivity bound."
+                    )
+
+            dp_clip_norm = getattr(args, "dp_clip_norm", None)
+            if dp_clip_norm is None or not np.isfinite(dp_clip_norm) or float(dp_clip_norm) <= 0:
+                raise ValueError("--strategy robust --dp-enabled requires --dp-clip-norm > 0.")
+            dp_clip_norm = float(dp_clip_norm)
+
+            dp_target_epsilon = getattr(args, "dp_target_epsilon", None)
+            dp_noise_multiplier = getattr(args, "dp_noise_multiplier", None)
+            dp_delta = getattr(args, "dp_delta", None)
+            dp_num_clients = getattr(args, "dp_num_clients", None)
+            dp_rounds = getattr(args, "dp_rounds", None)
+            num_rounds = getattr(args, "num_rounds", None)
+            dp_accountant = getattr(args, "dp_accountant", None) or "rdp"
+            if dp_accountant not in ("rdp", "gdp"):
+                raise ValueError(f"--dp-accountant must be 'rdp' or 'gdp', got {dp_accountant!r}.")
+
+            cohort = clients_per_round if clients_per_round is not None else args.min_clients
+            if dp_sampling_rate is None:
+                if dp_num_clients is not None and dp_num_clients != cohort:
+                    raise ValueError(
+                        f"--dp-num-clients={dp_num_clients} differs from cohort={cohort} without --dp-sampling-rate"
+                    )
+                if clients_per_round is not None and clients_per_round != args.min_clients:
+                    raise ValueError(
+                        f"--clients-per-round={clients_per_round} differs from --min-clients={args.min_clients} "
+                        "on a non-subsampled DP run."
+                    )
+                effective_q = 1.0
+            else:
+                effective_q = dp_sampling_rate
+
+            if dp_accountant == "gdp" and effective_q != 1.0:
+                raise ValueError(f"--dp-accountant gdp requires q=1.0, got q={effective_q}; use rdp.")
+            if dp_rounds is not None and num_rounds is not None and dp_rounds < num_rounds:
+                raise ValueError(
+                    f"--dp-rounds={dp_rounds} is fewer than --num-rounds={num_rounds}"
+                )
+
+            from fedlearn.privacy.dp_accountant import compute_rdp, get_epsilon, required_noise_multiplier
+            from fedlearn.privacy.gdp_accountant import gdp_epsilon, gdp_required_noise_multiplier
+
+            accounted_epsilon = None
+            if dp_target_epsilon is not None:
+                if dp_noise_multiplier is not None:
+                    raise ValueError("Give either --dp-noise-multiplier OR --dp-target-epsilon, not both.")
+                if dp_delta is None or dp_rounds is None:
+                    raise ValueError("--dp-target-epsilon requires --dp-delta and --dp-rounds.")
+                if dp_accountant == "gdp":
+                    z_val = float(gdp_required_noise_multiplier(float(dp_target_epsilon), int(dp_rounds), float(dp_delta)))
+                else:
+                    z_val = float(required_noise_multiplier(float(dp_target_epsilon), effective_q, int(dp_rounds), float(dp_delta)))
+            elif dp_noise_multiplier is not None:
+                z_val = float(dp_noise_multiplier)
+            else:
+                raise ValueError("DP requires exactly one of --dp-noise-multiplier or --dp-target-epsilon.")
+
+            if not np.isfinite(z_val) or z_val <= 0.0:
+                raise ValueError(f"DP noise multiplier z must be positive and finite, got {z_val}")
+
+            if dp_delta is not None and dp_rounds is not None:
+                if dp_accountant == "gdp":
+                    accounted_epsilon = float(gdp_epsilon(z_val, int(dp_rounds), float(dp_delta)))
+                else:
+                    accounted_epsilon = float(get_epsilon(
+                        compute_rdp(effective_q, z_val, int(dp_rounds)), float(dp_delta))[0])
+
+            raw_strict = getattr(args, "strict_dp_ledger", None)
+            strict_dp_ledger = True if raw_strict is None else bool(raw_strict)
+            rule_params = (
+                {"trim_ratio": float(robust_trim_ratio)}
+                if robust_method == "trimmed_mean"
+                else {"tau": float(centered_clip_tau), "iterations": 1}
+            )
+            public_cohort = int(dp_num_clients or cohort) if adjacency == "replace_one" else None
+            fixed_denom = float(dp_num_clients or cohort) if adjacency == "add_remove" else None
+
+            logging.info(
+                "Using ComposedStrategy (rule=%s, clip_norm=%s, z=%.4f, adjacency=%s, accountant=%s, strict=%s)",
+                robust_method, dp_clip_norm, z_val, adjacency, dp_accountant, strict_dp_ledger,
+            )
+            strategy = ComposedStrategy(
+                initial_parameters=initial_parameters,
+                rule=robust_method,
+                clip_norm=dp_clip_norm,
+                rule_params=rule_params,
+                central_noise_multiplier=z_val,
+                noise_seed=getattr(args, "dp_seed", None),
+                evaluate_fn=evaluate_fn,
+                min_fit_clients=args.min_clients,
+                clients_per_round=clients_per_round,
+                subspace_dim=getattr(args, "subspace_dim", None),
+                subspace_seed=getattr(args, "subspace_seed", 42) or 42,
+                adjacency=adjacency,
+                public_cohort=public_cohort,
+                fixed_denominator=fixed_denom,
+                strict_dp_ledger=strict_dp_ledger,
+            )
+            strategy.dp_clip_norm = dp_clip_norm
+            strategy.dp_noise_multiplier = z_val
+            strategy.dp_target_epsilon = None if dp_target_epsilon is None else float(dp_target_epsilon)
+            strategy.dp_delta = None if dp_delta is None else float(dp_delta)
+            strategy.dp_num_clients = dp_num_clients
+            strategy.dp_rounds = dp_rounds
+            strategy.dp_q = effective_q
+            strategy.dp_adjacency = adjacency
+            strategy.dp_accountant = dp_accountant
+            strategy.dp_accounted_epsilon = accounted_epsilon
+            return strategy
+
         if robust_method in ("krum", "multi_krum", "bulyan") and robust_byzantine_fraction == 0.0:
             logging.warning(
                 "RobustAggregator method=%s selected with byzantine_fraction=0.0, so f=0 and the "
@@ -671,15 +801,46 @@ def select_strategy(args, initial_parameters, evaluate_fn):
             byzantine_fraction=robust_byzantine_fraction,
             centered_clip_tau=centered_clip_tau,
         )
+    elif args.strategy.lower() == 'fedbuff':
+        buffer_size = getattr(args, "buffer_size", None)
+        staleness_alpha = getattr(args, "staleness_alpha", 0.5)
+        server_lr = getattr(args, "server_learning_rate", None) or 1.0
+        strategy = FedBuff(
+            initial_parameters=initial_parameters,
+            evaluate_fn=evaluate_fn,
+            min_fit_clients=args.min_clients,
+            clients_per_round=clients_per_round,
+            buffer_size=buffer_size,
+            staleness_alpha=staleness_alpha,
+            server_learning_rate=server_lr,
+        )
+        logging.info("Using FedBuff strategy (buffer_size=%d, alpha=%g, server_lr=%g)",
+                     strategy.buffer_size, strategy.staleness_alpha, strategy.server_learning_rate)
+    elif args.strategy.lower() == 'scaffold':
+        server_lr = getattr(args, "server_learning_rate", None) or 1.0
+        strategy = SCAFFOLD(
+            initial_parameters=initial_parameters,
+            evaluate_fn=evaluate_fn,
+            min_fit_clients=args.min_clients,
+            clients_per_round=clients_per_round,
+            server_learning_rate=server_lr,
+        )
+        logging.info("Using SCAFFOLD strategy (server_lr=%g)", strategy.server_learning_rate)
+    elif args.strategy.lower() == 'fednova':
+        server_lr = getattr(args, "server_learning_rate", None) or 1.0
+        strategy = FedNova(
+            initial_parameters=initial_parameters,
+            evaluate_fn=evaluate_fn,
+            min_fit_clients=args.min_clients,
+            clients_per_round=clients_per_round,
+            server_learning_rate=server_lr,
+        )
+        logging.info("Using FedNova strategy (server_lr=%g)", strategy.server_learning_rate)
     else:
-        # FR-28: an unrecognized strategy must FAIL LOUD, not silently train FedAvg while every
-        # strategy-specific flag is ignored (a typo — or a factory-style name like 'fed_lora' —
-        # would otherwise run a DIFFERENT algorithm than requested). Mirrors the framework factory's
-        # fail-fast contract (fedlearn.create_strategy raises on unknown names).
         if args.strategy.lower() != 'fedavg':
             raise ValueError(
                 f"Unrecognized --strategy '{args.strategy}'. Supported: fedavg, decomfl, fedlora, "
-                f"fedprox, fedopt, robust (FoT runs via a separate server)."
+                f"fedprox, fedopt, adfedadam, robust, fedbuff, scaffold, fednova (FoT runs via a separate server)."
             )
 
         if getattr(args, "dp_enabled", False):
@@ -766,6 +927,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fedopt-variant", choices=['adam', 'yogi'], default=None)
     for field in ('server-learning-rate', 'beta1', 'beta2', 'tau'):
         parser.add_argument('--fedopt-' + field, type=float, default=None)
+    parser.add_argument("--server-learning-rate", type=float, default=None,
+                        help="Server learning rate for ADFedAdam / FedBuff / SCAFFOLD / FedNova")
+    parser.add_argument("--proximal-mu", type=float, default=None,
+                        help="FedProx proximal penalty coefficient mu (default: 0.1)")
+    parser.add_argument("--buffer-size", type=int, default=None,
+                        help="FedBuff async buffer trigger size K")
+    parser.add_argument("--staleness-alpha", type=float, default=0.5,
+                        help="FedBuff staleness decay exponent alpha (default: 0.5)")
+    parser.add_argument("--device", default=os.environ.get("FEDLEARN_DEVICE", "auto"),
+                        choices=["auto", "cpu", "cuda", "mps"],
+                        help="Compute device (default: auto — cuda>mps>cpu)")
     parser.add_argument("--robust-method", type=str, default=None,
                         choices=["median", "trimmed_mean", "krum", "multi_krum", "bulyan",
                                  "centered_clip"],
@@ -800,9 +972,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dp-delta", type=float, default=None, help="DP δ for the accountant (required with --dp-target-epsilon)")
     parser.add_argument("--dp-num-clients", type=int, default=None, help="Enrolled client population N for the accountant's subsampling rate q = cohort/N (omit => q=1, conservative no-amplification assumption)")
     parser.add_argument("--dp-rounds", type=int, default=None, help="Round count T the ε budget is accounted over (required with --dp-target-epsilon)")
-    parser.add_argument("--dp-adjacency", choices=["add-remove", "replace-one"], default="add-remove",
+    parser.add_argument("--dp-adjacency", choices=["add-remove", "replace-one", "add_remove", "replace_one"], default="add-remove",
                         help="Neighbour relation the accounted ε refers to: add-remove (a client's update vs. none, "
                              "the DP-FedAvg convention) or replace-one (vs. any other client's update; doubles the noise)")
+    parser.add_argument("--dp-sampling-rate", type=float, default=None,
+                        help="Poisson client subsampling rate q in (0, 1] for DP accounting")
+    parser.add_argument("--dp-allow-sampled-opt-in", action="store_true",
+                        help="Explicit opt-in required with --dp-sampling-rate when using --strategy robust --dp-enabled --dp-adjacency add-remove")
+    parser.add_argument("--strict-dp-ledger", action=argparse.BooleanOptionalAction, default=None,
+                        help="Censor un-noised per-round statistics under central DP (default: True under robust+DP)")
     parser.add_argument("--head-init", choices=["default", "zero"], default="default",
                         help="Initial global head: default (the model's own init) or zero (zero the output layer "
                              "of a FROZEN_HEAD/OVA_LP head; data-independent, recommended under DP)")
@@ -855,11 +1033,6 @@ def main():
 
 
 def run_training(args, recovery=None):
-
-    # if args.model_type == 'TRANSFORMER' and args.strategy.lower() == 'decomfl':
-    #     args.min_clients = 1
-    # print(f"[OVERRIDE] Setting min_clients to 1 for LLM+DeComFL testing")
-
     is_mlp = args.model_type == 'MLP'
     dataset_path, num_clients = apply_ecg_run_settings(args)
 
@@ -875,7 +1048,7 @@ def run_training(args, recovery=None):
 
     logging.info(f"--- Starting gRPC FedLearn Server for Project: {args.project_id} ---")
 
-    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+    DEVICE = resolve_device(getattr(args, "device", "auto"))
     logging.info(f"Server is configured to use device: {DEVICE}")
 
     # Determine if LLM or MLP
@@ -907,15 +1080,7 @@ def run_training(args, recovery=None):
         print(f"  Model: {args.model_name}")
         print(f"{'='*60}\n")
 
-    # Validate ECG dataset path
-    # if is_mlp and args.dataset == "ecg":
-    #     if not args.dataset_path:
-    #         logging.error("--dataset-path is required for ECG dataset")
-    #         exit(1)
-
-    # Load model architecture. LLM_LORA rebuilds its peft model per eval round (eval_net in
-    # server_side_evaluate), so skip the eager build here — it would needlessly download + build
-    # a full base model that is immediately discarded (and would default to FFA freezing).
+    # Load model architecture. LLM_LORA builds its peft eval model lazily once and caches it.
     net = None if args.model_type.upper() == "LLM_LORA" else get_model(args.model_type, args.model_name, DEVICE)
 
     # Load initial parameters.
@@ -1005,23 +1170,16 @@ def run_training(args, recovery=None):
         logging.info(f"Total parameters loaded: {len(initial_parameters)}")
 
 
-        # LLM_LORA uses the compact peft key 'base_model.model.score.weight', not
-        # the bare 'score.weight', so skip this diagnostic to avoid false error logs.
-        if args.model_type.upper() != "LLM_LORA":
+        if args.model_type.upper() == "TRANSFORMER":
             if 'score.weight' in initial_parameters:
-                logging.info(f"✅ score.weight found: shape {initial_parameters['score.weight'].shape}")
-                logging.info("   Expected: torch.Size([3, 768]) for CB")
+                logging.info(f"score.weight found: shape {initial_parameters['score.weight'].shape}")
                 if initial_parameters['score.weight'].shape[0] != 3:
-                    logging.error(f"   ❌ WRONG NUMBER OF CLASSES: {initial_parameters['score.weight'].shape[0]} instead of 3!")
-                else:
-                    logging.info("   ✅ Correct: 3 classes")
+                    logging.warning(f"Unexpected score.weight classes: {initial_parameters['score.weight'].shape[0]} (expected 3)")
             else:
-                logging.error("❌ score.weight NOT FOUND!")
+                logging.warning("score.weight not present in TRANSFORMER parameters")
 
             if 'score.bias' in initial_parameters:
-                logging.info(f"✅ score.bias found: shape {initial_parameters['score.bias'].shape}")
-            else:
-                logging.error("❌ score.bias NOT FOUND!")
+                logging.info(f"score.bias found: shape {initial_parameters['score.bias'].shape}")
 
         logging.info("\nFirst 10 parameter keys:")
         for i, key in enumerate(list(initial_parameters.keys())[:10]):
@@ -1058,17 +1216,13 @@ def run_training(args, recovery=None):
     # Per-recipe accuracy target → time-to-target-accuracy (TTA) in the run
     # summary. Mirrors the dataset targets used in the training summary below.
     _bench_target = benchmark_accuracy_target(args)
+    _llm_lora_eval_cache: dict = {"net": None}
 
     # Define server-side evaluation function
     def server_side_evaluate(server_round: int, parameters: OrderedDict[str, torch.Tensor]) -> tuple[float, dict]:
         """
         Evaluate the aggregated model on the server's test dataset.
         """
-        # DEMO (TINYNET_GOLDEN / mobile DeComFL): there is no server-side eval dataset for the golden
-        # TinyNet — the default loader serves image batches that don't fit the 4-dim TinyNet input,
-        # crashing eval. Since evaluate() runs INSIDE the DeComFL aggregation trigger with no try/except
-        # (coordinator.py), that crash fails the client's SubmitGradientScalars RPC even though the
-        # aggregation itself already succeeded. Skip eval for this model so the round completes.
         if args.model_type.upper() == 'TINYNET_GOLDEN':
             return 0.0, {"accuracy": 0.0, "note": "eval skipped (no golden eval dataset)"}
 
@@ -1077,33 +1231,26 @@ def run_training(args, recovery=None):
         print(f"{'='*60}")
 
         eval_start = time.time()
-        # Predictions/labels/scores accumulated across batches for rich metrics.
         all_preds: list = []
         all_labels: list = []
         all_scores: list = []
         causal_correct = 0
         causal_total = 0
 
-        # Clear GPU cache before evaluation
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        # Load parameters into model
         if is_llm_lora:
             import recipes as _recipes
             from peft import set_peft_model_state_dict
-            eval_net = _recipes.get_recipe("LLM_LORA").build_model(
-                DEVICE, model_name=args.model_name, aggregation=args.aggregation, task_type=args.task_type)
-            # peft's set_peft_model_state_dict mutates its input dict in-place; copy so the global
-            # adapter params (reused across rounds) are not corrupted during evaluation.
-            set_peft_model_state_dict(eval_net, OrderedDict(parameters))
+            if _llm_lora_eval_cache["net"] is None:
+                _llm_lora_eval_cache["net"] = _recipes.get_recipe("LLM_LORA").build_model(
+                    DEVICE, model_name=args.model_name, aggregation=args.aggregation, task_type=args.task_type)
+            eval_net = _llm_lora_eval_cache["net"]
+            set_peft_model_state_dict(eval_net, OrderedDict((k, v.clone()) for k, v in parameters.items()))
             eval_net.to(DEVICE)
             eval_net.eval()
         else:
-            # Non-strict whenever the run federates a SUBSET (the frozen arm, or the golden demo):
-            # the global state_dict then legitimately lacks the non-federated keys, which keep their
-            # build-time init locally. See evaluation_load_is_strict for why this is derived from
-            # the arm rather than special-cased per recipe.
             _strict = evaluation_load_is_strict(args.model_type,
                                                 getattr(args, "training_arm", None),
                                                 withheld=_n_withheld)
@@ -1118,41 +1265,28 @@ def run_training(args, recovery=None):
         num_batches = 0
         criterion = torch.nn.CrossEntropyLoss()
 
-        with torch.no_grad():
+        with torch.inference_mode():
             for batch_idx, batch in enumerate(test_loader):
-
                 if batch_idx == 0:
-                    logging.info("[EVAL DEBUG] First test batch:")
-                    logging.info(f"[Debug] Batch type: {type(batch)}")
-                    logging.info(f"  Batch keys: {list(batch.keys()) if hasattr(batch, 'keys') else 'N/A'}")
-
-                if hasattr(batch, 'keys'):
-                        logging.info(f"[Debug] Batch keys: {list(batch.keys())}")
-                # Handle different batch formats
+                    logging.info("[EVAL DEBUG] First test batch: type=%s keys=%s",
+                                 type(batch), list(batch.keys()) if hasattr(batch, 'keys') else 'N/A')
                 if hasattr(batch, 'data'):  # BatchEncoding has a .data attribute
                     batch = dict(batch)
                 try:
                     if is_llm or is_llm_lora:
-                        # LLM / LLM_LORA: batch should be a dict with input_ids, attention_mask, labels
                         if isinstance(batch, dict):
                             if 'labels' not in batch:
                                 raise KeyError(f"LLM batch is dict but missing 'labels' key. Available keys: {list(batch.keys())}")
-
-                            # Move all tensors to device
-                            batch = {k: v.to(DEVICE) for k, v in batch.items()}
-
-                            # Forward pass
+                            batch = {k: v.to(DEVICE, non_blocking=True) for k, v in batch.items()}
                             outputs = eval_net(**batch)
                             loss = outputs.loss
                             logits = outputs.logits
                             labels = batch["labels"]
-
                         elif isinstance(batch, (tuple, list)) and len(batch) == 2:
-                            # Fallback: batch is (inputs_dict, labels) tuple
                             inputs, labels = batch
                             if isinstance(inputs, dict):
-                                inputs = {k: v.to(DEVICE) for k, v in inputs.items()}
-                                labels = labels.to(DEVICE)
+                                inputs = {k: v.to(DEVICE, non_blocking=True) for k, v in inputs.items()}
+                                labels = labels.to(DEVICE, non_blocking=True)
                                 outputs = eval_net(**inputs, labels=labels)
                                 loss = outputs.loss
                                 logits = outputs.logits
@@ -1160,35 +1294,27 @@ def run_training(args, recovery=None):
                                 raise ValueError(f"Expected LLM inputs to be dict, got {type(inputs)}")
                         else:
                             raise ValueError(f"Unexpected LLM batch format: {type(batch)}")
-
                     elif is_mlp:
-                        # MLP: batch is (features, labels) tuple
                         if not isinstance(batch, (tuple, list)) or len(batch) != 2:
                             raise ValueError(f"Expected MLP batch to be (features, labels) tuple, got {type(batch)}")
-
                         features, labels = batch
-                        features = features.to(DEVICE)
-                        labels = labels.to(DEVICE)
+                        features = features.to(DEVICE, non_blocking=True)
+                        labels = labels.to(DEVICE, non_blocking=True)
                         outputs = eval_net(features)
                         loss = criterion(outputs, labels)
                         logits = outputs
-
                     else:
-                        # CNN: batch is a dict with 'img' and 'label'
                         if isinstance(batch, dict):
                             if 'img' not in batch or 'label' not in batch:
                                 raise KeyError(f"CNN batch missing keys. Available: {list(batch.keys())}")
-
-                            images = batch["img"].to(DEVICE)
-                            labels = batch["label"].to(DEVICE)
+                            images = batch["img"].to(DEVICE, non_blocking=True)
+                            labels = batch["label"].to(DEVICE, non_blocking=True)
                         elif isinstance(batch, (tuple, list)) and len(batch) == 2:
-                            # Fallback: batch is (images, labels) tuple
                             images, labels = batch
-                            images = images.to(DEVICE)
-                            labels = labels.to(DEVICE)
+                            images = images.to(DEVICE, non_blocking=True)
+                            labels = labels.to(DEVICE, non_blocking=True)
                         else:
                             raise ValueError(f"Unexpected CNN batch format: {type(batch)}")
-
                         outputs = eval_net(images)
                         loss = criterion(outputs, labels)
                         logits = outputs
@@ -1368,6 +1494,17 @@ def run_training(args, recovery=None):
 
     logging.info("--- Federated Learning session complete. ---")
 
+    private_telemetry_redacted = bool(
+        getattr(args, "dp_enabled", False)
+        or getattr(args, "secure_aggregation", False)
+        or getattr(strategy, "dp_enabled", False)
+        or any(
+            isinstance(getattr(strategy, attr, None), (int, float))
+            and float(getattr(strategy, attr, 0.0) or 0.0) > 0.0
+            for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier")
+        )
+    )
+
     # Print training summary
     if history:
         print("\n" + "="*60)
@@ -1376,7 +1513,8 @@ def run_training(args, recovery=None):
 
         if history and history[0][1]:
             first_round_metrics = history[0][1]
-            metric_keys = sorted(first_round_metrics.keys())
+            redacted_keys = {"timings", "orig_norms", "client_metrics"} if private_telemetry_redacted else set()
+            metric_keys = [k for k in sorted(first_round_metrics.keys()) if k not in redacted_keys]
 
             # Print header
             header = f"| {'Round':<5} |"
@@ -1477,7 +1615,7 @@ def run_training(args, recovery=None):
             decimal_accuracy = (float(metrics["accuracy"]) / 100.0
                                 if metrics.get("accuracy") is not None else None)
 
-            timings = metrics.get("timings") or {}
+            timings = {} if private_telemetry_redacted else (metrics.get("timings") or {})
             result_payload = {
                 "serverRound": r,
                 "loss": float(metrics.get("loss", 0.0)),
@@ -1503,7 +1641,11 @@ def run_training(args, recovery=None):
     # so a benchmarking outage never aborts a real federated run.
     bench_url = f"{BACKEND_URL}/api/internal/benchmarks/{args.project_id}"
     if benchmark_records and headers is not None:
-        history_timings = {r: metrics.get("timings") for r, metrics in (history or []) if metrics.get("timings")}
+        history_timings = (
+            {}
+            if private_telemetry_redacted
+            else {r: metrics.get("timings") for r, metrics in (history or []) if metrics.get("timings")}
+        )
         ok = 0
         for rec in benchmark_records:
             round_num = rec.get("serverRound")

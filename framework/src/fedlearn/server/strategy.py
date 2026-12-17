@@ -221,8 +221,9 @@ class FedLoRA(Strategy):
             # --- Non-DP path: byte-for-byte the original weighted-average + frozen-A re-attach. ---
             aggregated = self.aggregator.aggregate(results)
             if self.aggregation == "FFA_LORA":
+                agg_device = next((t.device for t in aggregated.values() if isinstance(t, torch.Tensor)), None)
                 for k, v in self._frozen_a.items():
-                    aggregated[k] = v.clone()
+                    aggregated[k] = v.to(agg_device).clone() if agg_device is not None else v.clone()
         # Update the running reference for next round's DP delta. Side-effect only: it CLONES
         # `aggregated`, so the object returned to the caller is unchanged (the non-DP return stays
         # byte-identical to the pre-DP behaviour).
@@ -266,8 +267,9 @@ class FedLoRA(Strategy):
             )
         # Re-attach the frozen A exactly as the non-DP FFA path does (bit-identical, never noised).
         if self.aggregation == "FFA_LORA":
+            agg_device = next((t.device for t in aggregated.values() if isinstance(t, torch.Tensor)), None)
             for k, v in self._frozen_a.items():
-                aggregated[k] = v.clone()
+                aggregated[k] = v.to(agg_device).clone() if agg_device is not None else v.clone()
         return aggregated
 
     @staticmethod
@@ -285,45 +287,48 @@ class FedLoRA(Strategy):
         return loss, metrics
 
     def _assert_client_keys_allowed(self, results):
-        """FR-23: enforce a server-side allowlist — every client key must be in the server's known
-        adapter surface (``initial_parameters``).
-
-        ``_assert_homogeneous`` only checks clients against EACH OTHER, so a min-clients=1 client (or
-        a colluding full cohort) could append keys outside the adapter — e.g. poisoned base-model
-        weights under their peft state-dict names — which would then be averaged into the global,
-        broadcast to every peer, and packaged into the LORA_ADAPTER registry bundle. Reject any key
-        the server did not initialise. Clients may still send a subset (FFA re-attaches the frozen
-        A), but never a superset: smuggled tensors have no home in the server's adapter surface.
-        """
-        expected = set(self.initial_parameters.keys())
-        for entry in results:
-            _cid, params, _n = normalize_update(entry)
-            extra = set(params.keys()) - expected
-            if extra:
-                raise ValueError(
-                    f"FedLoRA client sent keys outside the server's adapter surface: "
-                    f"{sorted(extra)} — refusing to aggregate smuggled tensors "
-                    f"(server-side adapter allowlist, FR-23)."
-                )
+        """Enforce server-side key allowlist against initial_parameters."""
+        _assert_keys_in_surface(
+            set(self.initial_parameters.keys()),
+            results,
+            label="FedLoRA",
+            surface_desc="adapter surface",
+        )
 
     @staticmethod
     def _assert_homogeneous(results):
-        """Raise ValueError if clients disagree on adapter key set or per-key shape (homogeneous rank).
+        """Raise ValueError if clients disagree on key set or tensor shapes."""
+        _assert_homogeneous_shapes(
+            results,
+            error_message=(
+                "Heterogeneous LoRA adapters across clients (key/shape mismatch). "
+                "FedLoRA requires homogeneous rank/config."
+            ),
+        )
 
-        Routes every entry through ``normalize_update`` (like ``_client_keys`` /
-        ``_assert_client_keys_allowed``) so an accepted wire shape — including JSON-encoded params —
-        is decoded consistently, rather than crashing with a raw AttributeError on ``str.items()``.
-        """
-        _cid, ref, _n = normalize_update(results[0])
-        ref_shapes = {k: tuple(v.shape) for k, v in ref.items()}
-        for entry in results[1:]:
-            _cid, params, _n = normalize_update(entry)
-            shapes = {k: tuple(v.shape) for k, v in params.items()}
-            if shapes != ref_shapes:
-                raise ValueError(
-                    "Heterogeneous LoRA adapters across clients (key/shape mismatch). "
-                    "FedLoRA requires homogeneous rank/config."
-                )
+
+def _assert_keys_in_surface(expected_keys, results, *, label: str, surface_desc: str = "parameter surface"):
+    """Reject client updates containing keys outside the server's initialized parameter surface."""
+    for entry in results:
+        _cid, params, _n = normalize_update(entry)
+        extra = set(params.keys()) - expected_keys
+        if extra:
+            raise ValueError(
+                f"{label} client sent keys outside the server's {surface_desc}: "
+                f"{sorted(extra)} — refusing to aggregate smuggled tensors "
+                f"(server-side adapter allowlist, FR-23)."
+            )
+
+
+def _assert_homogeneous_shapes(results, *, error_message: str):
+    """Raise ValueError if clients disagree on submitted key set or per-key tensor shapes."""
+    _cid, ref, _n = normalize_update(results[0])
+    ref_shapes = {k: tuple(v.shape) for k, v in ref.items()}
+    for entry in results[1:]:
+        _cid, params, _n = normalize_update(entry)
+        shapes = {k: tuple(v.shape) for k, v in params.items()}
+        if shapes != ref_shapes:
+            raise ValueError(error_message)
 
 
 # --- FedProx proximal-term stability envelope (derived, then measured) ----------------------
@@ -487,6 +492,20 @@ class DPFedAvg(FedAvg):
     def aggregate_fit(self, server_round, results):
         if not results:
             return None
+        expected_surface = set((self.initial_parameters or self._global).keys())
+        _assert_keys_in_surface(
+            expected_surface,
+            results,
+            label="DPFedAvg",
+            surface_desc="parameter surface",
+        )
+        _assert_homogeneous_shapes(
+            results,
+            error_message=(
+                "Heterogeneous model updates across clients (key/shape mismatch). "
+                "DPFedAvg requires homogeneous tensor keys and shapes."
+            ),
+        )
         keys = sorted(FedLoRA._client_keys(results))
         if self.subspace_dim is not None:
             from fedlearn.privacy.subspace_dp import subspace_dp_aggregate

@@ -15,7 +15,7 @@ from fedlearn.communication.generated import fedlearn_pb2_grpc
 from fedlearn.client.secure_agg_client import FrozenSurvivors
 from fedlearn.security.lightsecagg import PRIME as LIGHTSECAGG_PRIME
 from fedlearn.communication.serializer import (
-    parameters_to_proto, parameters_to_chunks, chunks_to_parameters,
+    CHUNK_SIZE, parameters_to_proto, parameters_to_chunks, chunks_to_parameters,
 )
 from fedlearn.security.client_interceptor import maybe_wrap_channel
 
@@ -154,6 +154,8 @@ class GrpcClient:
             config: Dict[str, str] = {}
             total_chunks = 0
             codec = ""
+            compressed_flag = False
+            declared_total_bytes = 0
             download_start = time.time()
 
             # FR-8 (download half): verify the server-declared sha256 of the full payload
@@ -170,6 +172,8 @@ class GrpcClient:
                     config = dict(chunk.config)
                     total_chunks = chunk.total_chunks
                     codec = chunk.codec
+                    compressed_flag = bool(getattr(chunk, "compressed", False))
+                    declared_total_bytes = int(getattr(chunk, "total_bytes", 0) or 0)
                     log.info("[%s] Receiving %d chunk(s) for round %d",
                              self.client_id, total_chunks, current_round)
 
@@ -201,6 +205,12 @@ class GrpcClient:
             blob = buffer.getvalue()
             buffer.close()
 
+            if declared_total_bytes > 0 and len(blob) != declared_total_bytes:
+                raise ValueError(
+                    f"[{self.client_id}] Global model download size mismatch: expected "
+                    f"{declared_total_bytes} bytes, received {len(blob)} bytes"
+                )
+
             # FR-8 (download half) version gate: decode the SAFETENSORS wire (the current
             # format, symmetric with upload and the mobile C++ core) but transparently fall
             # back to a legacy torch.save pickle blob so a new client still works against an
@@ -210,7 +220,7 @@ class GrpcClient:
             is_pickle = len(blob) >= 2 and (blob[:2] == b"PK" or blob[0] == 0x80)
             if codec.endswith("safetensors") if codec else not is_pickle:
                 params, _num_examples = chunks_to_parameters(
-                    blob, compressed=codec.startswith("lz4"))
+                    blob, compressed=bool(compressed_flag or codec.startswith("lz4")))
             else:
                 model_data = torch.load(io.BytesIO(blob), map_location='cpu', weights_only=True)
                 params = model_data['parameters']
@@ -254,13 +264,11 @@ class GrpcClient:
             return False
 
     def _generate_model_chunks(self, params: OrderedDict[str, torch.Tensor], num_examples: int,
-                               round_number: int, chunk_size: int = 50 * 1024 * 1024,
+                               round_number: int, chunk_size: int = CHUNK_SIZE,
                                client_metrics: Optional[dict] = None):
-        # Delegate serialization to parameters_to_chunks which now uses the safetensors wire
-        # format (no lz4; the gRPC streaming path is uncompressed by design — see serializer.py).
         metrics_map = dict(client_metrics or {})
         t_enc_start = time.perf_counter()
-        chunks = list(parameters_to_chunks(params, num_examples, chunk_size=chunk_size, compress=False))
+        chunks = list(parameters_to_chunks(params, num_examples, chunk_size=chunk_size, compress=None))
         wire_encode_s = time.perf_counter() - t_enc_start
         metrics_map["time_wire_encode_s"] = round(wire_encode_s, 6)
 
@@ -274,6 +282,10 @@ class GrpcClient:
                 chunk_data=chunk_dict["chunk_data"],
                 is_final_chunk=chunk_dict["is_final_chunk"],
                 num_examples=num_examples,
+                codec=chunk_dict["codec"],
+                compressed=chunk_dict["compressed"],
+                total_bytes=chunk_dict["total_bytes"],
+                sha256=chunk_dict["sha256"],
                 client_metrics=chunk_metrics,
             )
 
@@ -593,3 +605,40 @@ class GrpcClient:
         return self.MaskedSubmissionResult(
             accepted=True, survivors=survivors, frozen=frozen
         )
+
+    def report_client_metrics(
+            self,
+            round_number: int,
+            loss: float = 0.0,
+            accuracy: float = 0.0,
+            current_step: int = 0,
+            total_steps: int = 0,
+            client_type: str = "desktop",
+            compute_ms: int = 0,
+            timing_metrics: Optional[Dict[str, float]] = None,
+            run_id: str = "",
+    ) -> bool:
+        """Send per-round client telemetry and stage timings to the server (best-effort)."""
+        timings = {
+            str(k): float(v)
+            for k, v in (timing_metrics or {}).items()
+            if v is not None
+        }
+        req = fedlearn_pb2.ReportClientMetricsRequest(
+            client_id=self.client_id,
+            run_id=run_id,
+            round=int(round_number),
+            loss=float(loss),
+            accuracy=float(accuracy),
+            current_step=int(current_step),
+            total_steps=int(total_steps),
+            client_type=client_type,
+            compute_ms=int(compute_ms),
+            timing_metrics=timings,
+        )
+        try:
+            res = self.stub.ReportClientMetrics(req, timeout=10.0)
+            return bool(res.acknowledged)
+        except grpc.RpcError as e:
+            log.debug("[%s] ReportClientMetrics failed: %s", self.client_id, e.details())
+            return False
