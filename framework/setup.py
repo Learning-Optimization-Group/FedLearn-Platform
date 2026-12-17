@@ -66,7 +66,7 @@ EXTRAS_REQUIRE = {
         "xxhash>=3.0,<4.0",
     ],
     "vfl": [
-        "pycryptodome>=3.19,<4.0",
+        # Pure-Python Montgomery NIST P-256 ECDH-PSI and SplitNN use stdlib + NumPy only.
     ],
     "byzfl": ["byzfl==0.0.11"],
     "audit": [

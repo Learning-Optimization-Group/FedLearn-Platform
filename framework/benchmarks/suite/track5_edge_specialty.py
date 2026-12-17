@@ -438,7 +438,8 @@ def _bench_fot_local_llm(*, seed: int) -> List[Dict[str, Any]]:
     ]
 
     validator = TraceValidator()
-    distiller = TraceDistiller(honest_backend_1, quorum=2)
+    distill_backend = DeterministicStubBackend(scripted=["{}"])
+    distiller = TraceDistiller(distill_backend, quorum=2)
     t0 = time.perf_counter()
     library = run_fot_round(agents_and_tasks, distiller, round_index=1, validator=validator)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0

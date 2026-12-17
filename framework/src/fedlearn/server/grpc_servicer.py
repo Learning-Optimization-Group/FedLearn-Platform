@@ -178,7 +178,9 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
 
     def GetGlobalModel(self, request: fedlearn_pb2.GetGlobalModelRequest, context):
         try:
-            params, current_round, config = self.coordinator.get_global_model_for_client()
+            params, current_round, config = self.coordinator.get_global_model_for_client(
+                client_id=request.client_id or None
+            )
 
             # If the server is stopping, current_round will be -1
             if current_round == -1:
@@ -214,7 +216,9 @@ class FederatedLearningServiceServicer(fedlearn_pb2_grpc.FederatedLearningServic
     def GetGlobalModelStream(self, request: fedlearn_pb2.GetGlobalModelRequest, context):
         """Stream global model to client for large models."""
         try:
-            params, current_round, config = self.coordinator.get_global_model_for_client()
+            params, current_round, config = self.coordinator.get_global_model_for_client(
+                client_id=request.client_id or None
+            )
 
             if current_round == -1:
                 raise _Refusal(grpc.StatusCode.UNAVAILABLE, "Training complete")

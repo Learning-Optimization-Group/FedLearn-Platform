@@ -63,14 +63,28 @@ class ReasoningAgent:
         self.run_id = run_id
         self.redactor = redactor
 
-    def run(self, task: Task, *, round_index: int, library=None) -> ReasoningTrace:
-        context = ""
+    def run(
+        self,
+        task: Task,
+        *,
+        round_index: int,
+        library=None,
+        rag_coordinator=None,
+        rag_query_vector=None,
+        rag_top_k: int = 3,
+    ) -> ReasoningTrace:
+        context_parts = []
         if library is not None and len(library) > 0:
-            context = (
+            context_parts.append(
                 "Known insights so far (use them):\n"
                 + "\n".join(f"- {s}" for s in library.statements())
-                + "\n\n"
             )
+        if rag_coordinator is not None and rag_query_vector is not None:
+            retrieved = rag_coordinator.retrieve(rag_query_vector, k=rag_top_k)
+            rag_block = rag_coordinator.render_fot_context(retrieved)
+            if rag_block:
+                context_parts.append("Private federated evidence (use carefully):\n" + rag_block)
+        context = ("\n\n".join(context_parts) + "\n\n") if context_parts else ""
         # Stage 1: solve (the raw problem never leaves the client).
         solution = self.backend.complete(
             [_SYSTEM, ChatMessage("user", f"{context}Solve this task:\n{task.prompt}")]

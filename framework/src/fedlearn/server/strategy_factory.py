@@ -14,7 +14,8 @@ Usage:
 Names are matched case-insensitively; hyphens/underscores are ignored ("fed_avg" == "FedAvg").
 """
 
-from typing import Callable, Dict
+from importlib import import_module
+from typing import Callable, Dict, Optional
 
 from .strategy import Strategy, FedAvg, DPFedAvg, FedLoRA, FedProx, FedOpt
 from .decomfl_strategy import DeComFL
@@ -24,6 +25,7 @@ from .ad_fedadam import ADFedAdam
 from .fedbuff import FedBuff, FedBuffStrategy
 from .scaffold import SCAFFOLD, SCAFFOLDStrategy
 from .fednova import FedNova, FedNovaStrategy
+from .fedlora_advanced import FLoRAStrategy, FlexLoRAStrategy, FedSVDStrategy
 
 __all__ = [
     "STRATEGY_REGISTRY",
@@ -34,7 +36,28 @@ __all__ = [
     "SCAFFOLDStrategy",
     "FedNova",
     "FedNovaStrategy",
+    "FLoRAStrategy",
+    "FlexLoRAStrategy",
+    "FedSVDStrategy",
 ]
+
+
+def _lazy_ctor(
+    module_path: str, attr_name: str, fixed_kwargs: Optional[Dict[str, object]] = None
+) -> Callable[..., Strategy]:
+    """Build a lightweight callable delegating to an optional or lazily imported strategy."""
+    defaults = dict(fixed_kwargs) if fixed_kwargs else {}
+
+    def _ctor(*args, **kwargs):
+        mod = import_module(module_path, __package__) if module_path.startswith(".") else import_module(module_path)
+        cls = getattr(mod, attr_name)
+        merged = {**defaults, **kwargs}
+        return cls(*args, **merged)
+
+    _ctor.__name__ = attr_name
+    _ctor.__qualname__ = attr_name
+    return _ctor
+
 
 # Registry of canonical strategy name -> constructor. Extend here to register a new strategy.
 STRATEGY_REGISTRY: Dict[str, Callable[..., Strategy]] = {
@@ -43,7 +66,15 @@ STRATEGY_REGISTRY: Dict[str, Callable[..., Strategy]] = {
     "fedprox": FedProx,
     "fedopt": FedOpt,
     "fedlora": FedLoRA,
+    "flora": FLoRAStrategy,
+    "florastrategy": FLoRAStrategy,
+    "flexlora": FlexLoRAStrategy,
+    "flexlorastrategy": FlexLoRAStrategy,
+    "fedsvd": FedSVDStrategy,
+    "fedsvdstrategy": FedSVDStrategy,
     "decomfl": DeComFL,
+    "hiso": _lazy_ctor("fedlearn.estimators.hiso_strategy", "HiSoStrategy"),
+    "hisostrategy": _lazy_ctor("fedlearn.estimators.hiso_strategy", "HiSoStrategy"),
     "robust": RobustAggregator,
     "composed": ComposedStrategy,
     "adfedadam": ADFedAdam,
@@ -53,6 +84,17 @@ STRATEGY_REGISTRY: Dict[str, Callable[..., Strategy]] = {
     "scaffoldstrategy": SCAFFOLDStrategy,
     "fednova": FedNova,
     "fednovastrategy": FedNovaStrategy,
+    "ditto": _lazy_ctor("fedlearn.personalization.ditto", "DittoStrategy"),
+    "dittostrategy": _lazy_ctor("fedlearn.personalization.ditto", "DittoStrategy"),
+    "fedrep": _lazy_ctor("fedlearn.personalization.fedrep", "FedRepStrategy"),
+    "fedrepstrategy": _lazy_ctor("fedlearn.personalization.fedrep", "FedRepStrategy"),
+    "pfedgraph": _lazy_ctor("fedlearn.personalization.pfedgraph", "PFedGraphStrategy"),
+    "pfedgraphstrategy": _lazy_ctor("fedlearn.personalization.pfedgraph", "PFedGraphStrategy"),
+    "feddrift": _lazy_ctor("fedlearn.personalization.feddrift", "FedDriftStrategy"),
+    "feddriftstrategy": _lazy_ctor("fedlearn.personalization.feddrift", "FedDriftStrategy"),
+    "fedctta": _lazy_ctor("fedlearn.personalization.fedtta", "FedCTTAStrategy"),
+    "fedtta": _lazy_ctor("fedlearn.personalization.fedtta", "FedCTTAStrategy"),
+    "fedcttastrategy": _lazy_ctor("fedlearn.personalization.fedtta", "FedCTTAStrategy"),
 }
 
 

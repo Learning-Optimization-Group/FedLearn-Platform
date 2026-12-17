@@ -185,6 +185,12 @@ def build_eval_card(args, history, strategy=None) -> str:
         # (--head-init zero zeroed the output layer of the federated head).
         "head_init": getattr(args, "head_init", None) or "default",
     }
+    if getattr(args, "init_from_pretrained", False) or getattr(args, "base_ref_sha256", None) or getattr(args, "derivation_spec", None):
+        card["derivation"] = {
+            "init_from_pretrained": bool(getattr(args, "init_from_pretrained", False)),
+            "base_ref_sha256": getattr(args, "base_ref_sha256", None),
+            "derivation_spec": getattr(args, "derivation_spec", None),
+        }
     if args.model_type == "NIH_PNEUMONIA_CNN":
         from nih_dataset import CLASSES
         card["nih"] = {"classes": CLASSES, "evaluation": getattr(args, "nih_evaluation_provenance", None),
@@ -477,10 +483,10 @@ def select_strategy(args, initial_parameters, evaluate_fn):
     # SE-11 fail-closed: privacy flags must reach a strategy that implements them. Otherwise the run
     # trains in the clear, the eval card carries no dp section, and the upload gate accepts the artifact
     # as non-DP -- a project that asked for privacy would silently receive a non-private model.
-    if getattr(args, "dp_enabled", False) and args.strategy.lower() not in ("fedlora", "fedavg", "robust"):
+    if getattr(args, "dp_enabled", False) and args.strategy.lower() not in ("fedlora", "fedsvd", "fedavg", "robust"):
         raise ValueError(
-            f"--dp-enabled: central differential privacy is implemented only by the FedLoRA and FedAvg "
-            f"strategies (plus robust with trimmed_mean/centered_clip), not {args.strategy}; refusing to train without the requested privacy.")
+            f"--dp-enabled: central differential privacy is implemented only by FedLoRA, FedSVD, FedAvg, "
+            f"and Robust (trimmed_mean/centered_clip), not {args.strategy}; refusing to train without requested privacy.")
     if getattr(args, "secure_aggregation", False) and args.strategy.lower() != "decomfl":
         raise ValueError(
             f"--secure-aggregation: secure aggregation masks only DeComFL gradient scalars, not "
@@ -836,11 +842,52 @@ def select_strategy(args, initial_parameters, evaluate_fn):
             server_learning_rate=server_lr,
         )
         logging.info("Using FedNova strategy (server_lr=%g)", strategy.server_learning_rate)
+    elif args.strategy.lower() in ("hiso", "flora", "flexlora", "ditto", "fedrep", "pfedgraph", "feddrift", "fedctta", "fedtta"):
+        from fedlearn.server.strategy_factory import create_strategy
+        strategy = create_strategy(
+            args.strategy,
+            initial_parameters=initial_parameters,
+            evaluate_fn=evaluate_fn,
+            min_fit_clients=args.min_clients,
+            clients_per_round=clients_per_round,
+        )
+        logging.info("Using strategy %s from factory", type(strategy).__name__)
+    elif args.strategy.lower() == "fedsvd":
+        from fedlearn.server.strategy_factory import create_strategy
+        dp_enabled = bool(getattr(args, "dp_enabled", False))
+        dp_kwargs = {}
+        if dp_enabled:
+            require_live_dp_accounting(args, clients_per_round)
+            dp_kwargs = {
+                "dp_enabled": True,
+                "dp_clip_norm": getattr(args, "dp_clip_norm", None) or 1.0,
+                "dp_noise_multiplier": getattr(args, "dp_noise_multiplier", None),
+                "dp_seed": getattr(args, "dp_seed", None),
+                "dp_target_epsilon": getattr(args, "dp_target_epsilon", None),
+                "dp_delta": getattr(args, "dp_delta", None),
+                "dp_num_clients": getattr(args, "dp_num_clients", None),
+                "dp_rounds": getattr(args, "dp_rounds", None),
+                "dp_adjacency": dp_adjacency_arg(args),
+                "dp_accountant": getattr(args, "dp_accountant", None) or "rdp",
+            }
+        else:
+            dp_kwargs = {"dp_enabled": False}
+        strategy = create_strategy(
+            "fedsvd",
+            initial_parameters=initial_parameters,
+            evaluate_fn=evaluate_fn,
+            min_fit_clients=args.min_clients,
+            clients_per_round=clients_per_round,
+            **dp_kwargs,
+        )
+        logging.info("Using FedSVDStrategy (dp_enabled=%s)", dp_enabled)
     else:
         if args.strategy.lower() != 'fedavg':
             raise ValueError(
-                f"Unrecognized --strategy '{args.strategy}'. Supported: fedavg, decomfl, fedlora, "
-                f"fedprox, fedopt, adfedadam, robust, fedbuff, scaffold, fednova (FoT runs via a separate server)."
+                f"Unrecognized --strategy '{args.strategy}'. Supported: fedavg, decomfl, hiso, "
+                f"fedlora, flora, flexlora, fedsvd, fedprox, fedopt, adfedadam, robust, "
+                f"fedbuff, scaffold, fednova, ditto, fedrep, pfedgraph, feddrift, fedctta "
+                f"(FoT runs via a separate server)."
             )
 
         if getattr(args, "dp_enabled", False):
@@ -992,6 +1039,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--subspace-seed", type=int, default=42,
                         help="Base seed for deterministic round-synchronized subspace orthonormal basis generation")
     parser.add_argument("--task-type", type=str, default="SEQ_CLASSIFICATION", choices=["SEQ_CLASSIFICATION", "CAUSAL_LM"], help="LLM_LORA task type (generative vs classification)")
+    parser.add_argument("--init-from-pretrained", action="store_true",
+                        help="Record pretrained-foundation initialization provenance (V20)")
+    parser.add_argument("--base-ref-sha256", type=str, default=None,
+                        help="Optional SHA-256 digest of the base registry model reference")
+    parser.add_argument("--derivation-spec", type=str, default=None,
+                        help="Optional JSON/string derivation specification for artifact lineage")
     parser.add_argument("--dataset", type=str, default="cb", choices=["cb", "sst2", "ecg"], help="Dataset")
     return parser
 

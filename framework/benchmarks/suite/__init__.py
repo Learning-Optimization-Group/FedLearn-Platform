@@ -62,14 +62,18 @@ MODULE_CANDIDATES: Dict[str, Sequence[Tuple[str, str]]] = {
     # Privacy engine (M3 + core)
     "DPARC": (
         ("fedlearn.privacy.dp_arc", "DPARC"),
+        ("fedlearn.privacy.dp_arc", "DPAdaptiveRobustClipper"),
         ("fedlearn.privacy.dparc", "DPARC"),
         ("fedlearn.privacy.dp_mechanism", "DPARC"),
+        ("fedlearn.privacy", "DPAdaptiveRobustClipper"),
         ("fedlearn.privacy", "DPARC"),
     ),
     "BandMF": (
         ("fedlearn.privacy.band_mf", "BandMF"),
+        ("fedlearn.privacy.bandmf", "BandMFFactorization"),
         ("fedlearn.privacy.bandmf", "BandMF"),
         ("fedlearn.privacy.dp_mechanism", "BandMF"),
+        ("fedlearn.privacy", "BandMFFactorization"),
         ("fedlearn.privacy", "BandMF"),
     ),
     "PLDAccountant": (
@@ -79,8 +83,10 @@ MODULE_CANDIDATES: Dict[str, Sequence[Tuple[str, str]]] = {
     ),
     "AdaptivePrivacyFilter": (
         ("fedlearn.privacy.adaptive_filter", "AdaptivePrivacyFilter"),
+        ("fedlearn.privacy.adaptive_filter", "MartingalePrivacyFilter"),
         ("fedlearn.privacy.privacy_filter", "AdaptivePrivacyFilter"),
         ("fedlearn.privacy.adaptive_clipping", "AdaptivePrivacyFilter"),
+        ("fedlearn.privacy", "MartingalePrivacyFilter"),
         ("fedlearn.privacy", "AdaptivePrivacyFilter"),
     ),
     "OneRunFDPAudit": (
@@ -139,6 +145,7 @@ MODULE_CANDIDATES: Dict[str, Sequence[Tuple[str, str]]] = {
     ),
     "VerifiableDeComFL": (
         ("fedlearn.security.verifiable_decomfl", "VerifiableDeComFL"),
+        ("fedlearn.security.verifiable_decomfl", "verify_verifiable_submission"),
         ("fedlearn.estimators.verifiable_decomfl", "VerifiableDeComFL"),
         ("fedlearn.server.decomfl_strategy", "VerifiableDeComFL"),
         ("fedlearn.security", "VerifiableDeComFL"),
@@ -147,6 +154,7 @@ MODULE_CANDIDATES: Dict[str, Sequence[Tuple[str, str]]] = {
     "WillowSecAgg": (
         ("fedlearn.security.willow", "WillowSecAgg"),
         ("fedlearn.security.willow_secagg", "WillowSecAgg"),
+        ("fedlearn.security.willow_secagg", "run_willow_round"),
         ("fedlearn.security", "WillowSecAgg"),
     ),
     "LightSecAgg": (
@@ -176,6 +184,7 @@ MODULE_CANDIDATES: Dict[str, Sequence[Tuple[str, str]]] = {
     "TreeDP": (
         ("fedlearn.tree.dp_tree", "DPHistogramTree"),
         ("fedlearn.tree.histogram", "HistogramTreeTrainer"),
+        ("fedlearn.tree.timberstrike_audit", "TimberStrikeAuditor"),
         ("fedlearn.tree.timberstrike", "TimberStrikeAttack"),
         ("fedlearn.tree.dp", "DPHistogramTree"),
     ),
@@ -187,6 +196,7 @@ MODULE_CANDIDATES: Dict[str, Sequence[Tuple[str, str]]] = {
         ("fedlearn.server.sifu", "SIFUUnlearner"),
     ),
     "InRunShapley": (
+        ("fedlearn.valuation.inrun_shapley", "InRunDataShapley"),
         ("fedlearn.valuation.inrun_shapley", "InRunShapley"),
         ("fedlearn.valuation.inrun_shapley", "inrun_shapley"),
         ("fedlearn.simulation.inrun_shapley", "inrun_shapley"),
@@ -241,10 +251,10 @@ def try_instantiate_strategy(cls_or_fn: Any, initial_parameters: "OrderedDict[st
     for k, v in kwargs.items():
         if accepts_var_kw or k in params:
             filtered[k] = v
+    if "initial_parameters" not in params and not accepts_var_kw:
+        return None
     try:
-        if "initial_parameters" in params or accepts_var_kw:
-            return cls_or_fn(initial_parameters=initial_parameters, **filtered)
-        return cls_or_fn(initial_parameters, **filtered)
+        return cls_or_fn(initial_parameters=initial_parameters, **filtered)
     except (TypeError, ValueError, NotImplementedError, RuntimeError):
         return None
 

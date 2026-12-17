@@ -67,10 +67,14 @@ class FLCoordinator:
                  checkpoint_store=None,
                  async_buffer_mode: Optional[bool] = None,
                  sampling_rate: Optional[float] = None,
-                 sampling_seed: Optional[int] = None):
+                 sampling_seed: Optional[int] = None,
+                 client_selector=None,
+                 readiness_gate=None):
         self.strategy = strategy
         self.min_clients = min_clients_for_aggregation
         self.clients_per_round = clients_per_round
+        self.client_selector = client_selector
+        self.readiness_gate = readiness_gate
         self.async_buffer_mode = (
             isinstance(strategy, FedBuff) if async_buffer_mode is None else bool(async_buffer_mode)
         )
@@ -523,14 +527,36 @@ class FLCoordinator:
         with self._lock:
             return self.stop_requested or self._past_last_round()
 
-    def get_global_model_for_client(self) -> Tuple[Optional[OrderedDict[str, torch.Tensor]], int, dict]:
+    def get_global_model_for_client(
+        self, client_id: Optional[str] = None
+    ) -> Tuple[Optional[OrderedDict[str, torch.Tensor]], int, dict]:
         with self._lock:
             # -1 is the terminal sentinel. The run is over once stopped, and also as soon as its last round has
             # aggregated: the server loop marks completion a moment later, and a client that fetched in between
             # used to be handed a round that would never aggregate.
             if self.stop_requested or self._past_last_round():
                 return None, -1, {}
-            return self._global_model_params, self.current_round, self._strategy_client_config()
+            params = self._global_model_params
+            if client_id is not None:
+                get_client = getattr(self.strategy, "get_client_parameters", None)
+                if callable(get_client):
+                    client_params = get_client(client_id)
+                    if client_params is not None:
+                        params = client_params
+            return params, self.current_round, self._strategy_client_config()
+
+    def select_round_clients(self, candidates, *, target_k: Optional[int] = None):
+        """Select a cohort via an optional M19 client selector when attached."""
+        if self.client_selector is None:
+            return list(candidates)
+        k = self.clients_per_round if target_k is None else int(target_k)
+        return self.client_selector.select(candidates, k, self.current_round)
+
+    def evaluate_readiness(self, profiles):
+        """Run pre-round cohort readiness validation via an attached M19 gate."""
+        if self.readiness_gate is None:
+            return None
+        return self.readiness_gate.evaluate(profiles)
 
     def _strategy_client_config(self) -> dict:
         """Per-round client-side hyperparameters the strategy wants delivered to clients.
@@ -889,6 +915,7 @@ class FLCoordinator:
             self.current_round,
             aggregated_parameters if aggregated_parameters is not None else self._global_model_params,
             round_metrics,
+            client_ids=tuple(str(item[0]) for item in results if item),
         )
 
     def _start_async_round_completion(self):
@@ -943,17 +970,62 @@ class FLCoordinator:
                 return
             with self._lock:
                 self._aggregation_in_progress = False
-                self._publish_completed_round(round_number, aggregate, metrics, open_next_round=True)
+                self._publish_completed_round(
+                    round_number,
+                    aggregate,
+                    metrics,
+                    open_next_round=True,
+                    client_ids=tuple(str(item[0]) for item in results if item),
+                )
 
         self._aggregation_worker = threading.Thread(target=complete, daemon=True,
                                                     name=f'round-{round_number}-completion')
         self._aggregation_worker.start()
 
-    def _publish_completed_round(self, round_number, parameters, metrics, *, open_next_round=False):
+    def _record_round_artifacts(
+        self,
+        round_number: int,
+        before_params: Optional[OrderedDict[str, torch.Tensor]],
+        after_params: Optional[OrderedDict[str, torch.Tensor]],
+        client_ids: Tuple[str, ...],
+        metrics: Optional[dict],
+    ) -> None:
+        """Persist M9 round deltas and checkpoint handles when update recording is active."""
+        if self.update_recorder is None or self.is_privacy_protected() or not after_params:
+            return
+        delta: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+        for key, new_val in after_params.items():
+            if not isinstance(new_val, torch.Tensor):
+                continue
+            old_val = before_params.get(key) if before_params else None
+            if isinstance(old_val, torch.Tensor) and old_val.shape == new_val.shape:
+                delta[key] = new_val.detach().float().cpu() - old_val.detach().float().cpu()
+            else:
+                delta[key] = new_val.detach().float().cpu()
+        if delta:
+            self.update_recorder.record_round_delta(round_number, delta, client_ids=client_ids)
+        self.update_recorder.record_checkpoint(
+            round_number,
+            after_params,
+            participating_clients=client_ids,
+            metadata={"metrics": dict(metrics)} if metrics else None,
+        )
+
+    def _publish_completed_round(
+        self,
+        round_number,
+        parameters,
+        metrics,
+        *,
+        open_next_round=False,
+        client_ids: Tuple[str, ...] = (),
+    ):
         """Publish under the coordinator lock and serialize that transition with Stop."""
         with self._publication_lock:
             if self.stop_requested or self.current_round != round_number:
                 return
+            before_params = self._global_model_params
+            self._record_round_artifacts(round_number, before_params, parameters, client_ids, metrics)
             self._global_model_params = parameters
             self.latest_metrics = metrics
             self._completed_round_number = round_number

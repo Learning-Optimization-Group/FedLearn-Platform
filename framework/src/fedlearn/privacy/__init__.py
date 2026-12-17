@@ -35,29 +35,50 @@ _EXPORTS = {
     "subspace_dp_aggregate": ".subspace_dp",
 }
 
-# Lazy bindings for extension modules integrated during Phase-2 merge.
+# Lazy bindings for M3 privacy extensions integrated across submodules.
 _EXTENSION_EXPORTS = {
     "sample_gaussian_noise": ".dp_mechanism",
+    "AdaptivePrivacyOdometer": ".adaptive_filter",
+    "COMPACT_FILTER_ORDERS": ".adaptive_filter",
     "MartingalePrivacyFilter": ".adaptive_filter",
     "PrivacyBudgetExhausted": ".adaptive_filter",
     "PrivacyFilterConfig": ".adaptive_filter",
+    "PrivacyLedgerEntry": ".adaptive_filter",
+    "RoundPrivacyCharge": ".adaptive_filter",
     "BoundaryWitnessGenerator": ".audit",
     "GradientInversionDiagnostic": ".audit",
     "OneRunFDPAuditResult": ".audit",
+    "audit_power": ".audit",
     "empirical_tradeoff_curve": ".audit",
+    "norm_cdf": ".audit",
+    "norm_ppf": ".audit",
     "one_run_fdp_audit": ".audit",
+    "required_audit_samples": ".audit",
     "BLTMechanism": ".bandmf",
     "BandMFFactorization": ".bandmf",
     "BandMFNoiseCorrelator": ".bandmf",
+    "build_banded_toeplitz": ".bandmf",
+    "build_workload_matrix": ".bandmf",
     "calibrate_blt_parameters": ".bandmf",
+    "factorize_banded_toeplitz": ".bandmf",
     "DPARCConfig": ".dp_arc",
     "DPAdaptiveRobustClipper": ".dp_arc",
-    "PLDAccountant": ".pld_accountant",
+    "DiscretizedPLD": ".pld_accountant",
     "GaussianPLD": ".pld_accountant",
+    "PLDAccountant": ".pld_accountant",
     "SubsampledGaussianPLD": ".pld_accountant",
     "calibrate_noise_multiplier": ".pld_accountant",
+    "cross_validate_accountants": ".pld_accountant",
+    "cross_validate_rdp_vs_pld": ".dp_accountant",
+    "cross_validate_gdp_vs_pld": ".gdp_accountant",
     "pld_delta": ".pld_accountant",
     "pld_epsilon": ".pld_accountant",
+    "pld_required_noise_multiplier": ".pld_accountant",
+    "dp_brem_add_remove_sensitivity": ".sensitivity",
+    "dp_brem_momentum_bound": ".sensitivity",
+    "dp_brem_replace_one_sensitivity": ".sensitivity",
+    "fixed_denominator_add_remove_sensitivity": ".sensitivity",
+    "replace_one_sensitivity_bound": ".sensitivity",
 }
 
 __all__ = [
@@ -85,6 +106,7 @@ __all__ = [
     "replace_one_sensitivity",
     "required_noise_multiplier",
     "subspace_dp_aggregate",
+    *_EXTENSION_EXPORTS.keys(),
 ]
 
 

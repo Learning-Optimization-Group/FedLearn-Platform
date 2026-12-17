@@ -84,7 +84,18 @@ def main():
                         choices=["FFA_LORA", "FEDIT"], help="LoRA aggregation sub-mode (LLM_LORA only)")
     parser.add_argument("--task-type", type=str, default="SEQ_CLASSIFICATION",
                         choices=["SEQ_CLASSIFICATION", "CAUSAL_LM"], help="LLM_LORA task type (generative vs classification)")
+    parser.add_argument("--init-from-pretrained", action="store_true",
+                        help="Record pretrained-foundation initialization provenance (V20)")
+    parser.add_argument("--base-ref-sha256", type=str, default=None,
+                        help="Optional SHA-256 digest of the base registry model reference")
+    parser.add_argument("--derivation-spec", type=str, default=None,
+                        help="Optional JSON/string derivation specification for artifact lineage")
     args = parser.parse_args()
+    if args.init_from_pretrained or args.base_ref_sha256 or args.derivation_spec:
+        print(
+            f"Derivation metadata: pretrained={args.init_from_pretrained} "
+            f"base_ref_sha256={args.base_ref_sha256} derivation_spec={args.derivation_spec}"
+        )
 
     import torch
 
