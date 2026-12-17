@@ -2,7 +2,6 @@
 # run_client.py - DeComFL Client Implementation (Algorithm 4) - Multi-Client
 # =============================================================================
 
-import numpy as np
 import torch
 import torch.nn as nn
 from typing import List

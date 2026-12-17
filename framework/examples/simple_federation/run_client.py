@@ -4,10 +4,21 @@ import sys
 import os
 import logging
 
+class _DefaultClientId(logging.Filter):
+    """Framework loggers don't set client_id; give their records a placeholder so the format works."""
+
+    def filter(self, record):
+        if not hasattr(record, "client_id"):
+            record.client_id = "-"
+        return True
+
+
+_handler = logging.StreamHandler(sys.stdout)
+_handler.addFilter(_DefaultClientId())
 logging.basicConfig(
     level=logging.DEBUG,
     format='%(asctime)s - %(levelname)s - [ClientID: %(client_id)s] - %(message)s',
-    handlers=[logging.StreamHandler(sys.stdout)]
+    handlers=[_handler]
 )
 
 class ClientLogAdapter(logging.LoggerAdapter):
@@ -61,14 +72,13 @@ if __name__ == "__main__":
     parser.add_argument("--server_address", type=str, default="localhost:50051", help="Server address")
     parser.add_argument("--id", type=int, required=True, help="Client ID")
     args = parser.parse_args()
-    global logger
     logger = ClientLogAdapter(base_logger, {'client_id': str(args.id)})
-
 
     # 2. Instantiate your custom client
     client = MnistClient(client_id=args.id)
 
     # 3. Start the client
+    logger.info("Connecting to server at %s", args.server_address)
     fl.client.start_client(
         server_address=args.server_address,
         client=client,

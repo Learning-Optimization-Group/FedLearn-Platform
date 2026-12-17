@@ -2,7 +2,6 @@
 # run_client.py - DeComFL Client Implementation (Algorithm 4)
 # =============================================================================
 
-import numpy as np
 import torch
 import torch.nn as nn
 from typing import List
@@ -165,6 +164,7 @@ class DeComFLClient:
 
         # Algorithm 4, Line 24: Return gradient scalars
         return gradient_scalars
+
 
 
 def run_client_round(

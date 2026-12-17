@@ -32,10 +32,21 @@ def save_safetensors(tensors: List[Tuple[str, np.ndarray]],
     header: Dict[str, object] = {}
     data = bytearray()
     for name, arr in tensors:
-        a = np.ascontiguousarray(arr, dtype="<f4")
+        if name == "__metadata__":
+            raise ValueError(
+                "safetensors: tensor name '__metadata__' is reserved for header metadata"
+            )
+        if name in header:
+            raise ValueError(f"safetensors: duplicate tensor name {name!r}")
+        # Use asarray(..., order="C") rather than ascontiguousarray so 0-dim scalars keep shape ().
+        a = np.asarray(arr, dtype="<f4", order="C")
         start = len(data)
         data += a.tobytes()
-        header[name] = {"dtype": _DTYPE, "shape": list(a.shape), "data_offsets": [start, len(data)]}
+        header[name] = {
+            "dtype": _DTYPE,
+            "shape": list(a.shape),
+            "data_offsets": [start, len(data)],
+        }
     if metadata:
         header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
     hjson = json.dumps(header, separators=(",", ":")).encode("utf-8")
@@ -73,11 +84,12 @@ def load_safetensors(blob: bytes) -> Tuple[List[Tuple[str, np.ndarray]], Dict[st
         if info["dtype"] != _DTYPE:
             raise ValueError(f"safetensors: unsupported dtype {info['dtype']!r} for {name!r} (only {_DTYPE})")
         shape = info["shape"]
-        if not isinstance(shape, list) or not all(isinstance(d, int) and d >= 0 for d in shape):
+        if (not isinstance(shape, list)
+                or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape)):
             raise ValueError(f"safetensors: invalid shape {shape!r} for {name!r}")
         offsets = info["data_offsets"]
         if (not isinstance(offsets, list) or len(offsets) != 2
-                or not all(isinstance(o, int) for o in offsets)):
+                or not all(isinstance(o, int) and not isinstance(o, bool) for o in offsets)):
             raise ValueError(f"safetensors: invalid data_offsets {offsets!r} for {name!r}")
         s, e = offsets
         if not (0 <= s <= e <= data_len):

@@ -268,14 +268,15 @@ Runnable, seeded ε-vs-accuracy and breakdown-point benchmarks live in
 ## Examples
 
 `examples/` holds historical, hand-run federations. **Check the status column before you copy a
-command** — several were committed with an empty `data.py` and do not import.
+command** — `ecg_decomfl_framework_integration/` takes no CLI arguments and runs straight from its
+own directory.
 
 | Example | Status | Notes |
 |---|---|---|
-| `simple_federation/` (MNIST + CNN) | ⚠️ server runs, client **broken** | `run_client.py` raises `SyntaxError: name 'logger' is assigned to before global declaration` |
-| `llm_federation/` (OPT-125M, SuperGLUE CB) | ✅ runs | `run_client.py --help` itself crashes on an unescaped `%` in a help string; passing real flags is fine |
-| `ecg_federation/` (Transformer) | ❌ broken | `data.py` is committed empty → `ImportError: cannot import name 'get_test_loader'` |
-| `ecg_decomfl_central/`, `ecg_decomfl_multiclient/` | ❌ broken | same empty `data.py` |
+| `simple_federation/` (MNIST + CNN) | ✅ runs | the server waits for 2 clients: `python run_server.py`, then `python run_client.py --id 0` and `--id 1` in separate terminals; MNIST downloads to `./data` on first run |
+| `llm_federation/` (OPT-125M, SuperGLUE CB) | ✅ runs | pass `--server_address localhost:50051` on `run_client.py` (its default is an example EC2 IP) |
+| `ecg_federation/` (Transformer) | ✅ runs | uses `ecg_data/ecg.csv` with pure-NumPy peak alignment (no `scipy` dependency) |
+| `ecg_decomfl_central/`, `ecg_decomfl_multiclient/` | ✅ runs | single-process DeComFL simulation (`python run_server.py`; configured via `config.py`) |
 | `ecg_decomfl_framework_integration/` | ⚠️ runs, no CLI | `run_server.py` takes **no** arguments and starts a federation immediately; run it from its own directory |
 | `fot_text_federation/` | ✅ runs | offline Federation-over-Text demo, no network and no LLM (see the FoT note below) |
 

@@ -16,57 +16,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../.
 import fedlearn as fl
 
 # Import local modules
-from data import get_ecg_loaders
+from data import get_ecg_loaders, preprocess_ecg
 from config import ECG_CONFIG, USE_MIXED_PRECISION, SCHEDULER_CONFIG
-
-# =========================
-# Preprocessing functions
-# =========================
-from scipy.signal import find_peaks
-
-def normalize_signal(signal):
-    mean = np.mean(signal)
-    std = np.std(signal)
-    if std < 1e-10:
-        return np.zeros_like(signal)
-    return (signal - mean) / std
-
-def detect_r_peaks(signal, height=0.3, distance_pct=0.05):
-    normalized = normalize_signal(signal)
-    min_distance = int(len(signal) * distance_pct)
-    peaks, _ = find_peaks(normalized, height=height, distance=min_distance)
-    return peaks
-
-def align_signal(signal, target_length=140, r_peak_position=0.3):
-    normalized = normalize_signal(signal)
-    peaks = detect_r_peaks(signal)
-    if len(peaks) == 0:
-        result = np.zeros(target_length)
-        copy_len = min(len(normalized), target_length)
-        result[:copy_len] = normalized[:copy_len]
-        return result
-    main_peak = peaks[0]
-    offset = int(target_length * r_peak_position)
-    aligned = np.zeros(target_length)
-    start_idx = max(0, main_peak - offset)
-    end_idx = min(len(signal), main_peak + (target_length - offset))
-    for i in range(start_idx, end_idx):
-        target_idx = i - main_peak + offset
-        if 0 <= target_idx < target_length:
-            aligned[target_idx] = normalized[i]
-    return aligned
-
-def preprocess_ecg(df, label_col='target', target_length=140):
-    signal_cols = [col for col in df.columns if col != label_col]
-    processed = []
-    for idx in range(len(df)):
-        signal = df.iloc[idx][signal_cols].values.astype(float)
-        aligned = align_signal(signal, target_length)
-        processed.append(aligned)
-    new_cols = [f'signal_{i}' for i in range(target_length)]
-    df_processed = pd.DataFrame(processed, columns=new_cols)
-    df_processed[label_col] = df[label_col].values
-    return df_processed
 
 # =============================================================================
 # ECG Transformer Model Definition
@@ -263,7 +214,7 @@ if __name__ == "__main__":
     parser.add_argument("--alpha", type=float, default=0.5, 
                        help="Dirichlet alpha for non-IID split")
     parser.add_argument("--data_fraction", type=float, default=1.0, 
-                       help="Fraction of data to use (0.1 = 10%)")
+                       help="Fraction of data to use (0.1 = 10%%)")
     args = parser.parse_args()
     
     if args.id < 0 or args.id >= args.num_clients:
