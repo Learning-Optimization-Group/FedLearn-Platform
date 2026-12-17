@@ -50,7 +50,7 @@ PROJECT_ID="$1"
 SERVER_ADDRESS="$2"
 PARTITION_ID="$3"
 shift 3
-EXTRA_ARGS="$@"
+EXTRA_ARGS=("$@")
 
 # ── Platform Detection ───────────────────────────────────────────────────────
 detect_platform() {
@@ -85,7 +85,7 @@ echo -e "  Platform:       ${GREEN}${PLATFORM}${NC}"
 echo -e "  Project ID:     ${PROJECT_ID}"
 echo -e "  Server:         ${SERVER_ADDRESS}"
 echo -e "  Partition ID:   ${PARTITION_ID}"
-echo -e "  Extra args:     ${EXTRA_ARGS:-<none>}"
+echo -e "  Extra args:     ${EXTRA_ARGS[*]:-<none>}"
 echo -e "${CYAN}======================================================${NC}"
 echo ""
 
@@ -107,7 +107,7 @@ if [ "$PLATFORM" = "macos" ]; then
         --project-id "$PROJECT_ID" \
         --server-address "$SERVER_ADDRESS" \
         --partition-id "$PARTITION_ID" \
-        $EXTRA_ARGS
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi
 
 # ── Docker: Ensure daemon is running ─────────────────────────────────────────
@@ -122,21 +122,77 @@ if ! docker info &> /dev/null; then
 fi
 
 # ── Build GPU flags based on platform ────────────────────────────────────────
-GPU_FLAGS=""
+GPU_FLAGS=()
 
 case "$PLATFORM" in
     nvidia-desktop)
-        GPU_FLAGS="--gpus all"
+        GPU_FLAGS=(--gpus all)
+        CUDA_ENV_FLAGS=(-e "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}")
         echo -e "${GREEN}[GPU] Using NVIDIA Desktop GPU (--gpus all)${NC}"
         ;;
     jetson)
-        GPU_FLAGS="--device /dev/nvhost-ctrl --device /dev/nvhost-ctrl-gpu --device /dev/nvhost-prof-gpu --device /dev/nvmap --device /dev/nvhost-gpu"
-        echo -e "${GREEN}[GPU] Using Jetson SoC (direct device mounts)${NC}"
+        CUDA_ENV_FLAGS=(-e "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}")
+        if [ "${FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS:-0}" = "1" ]; then
+            GPU_FLAGS=(
+                --device /dev/nvhost-ctrl
+                --device /dev/nvhost-ctrl-gpu
+                --device /dev/nvhost-prof-gpu
+                --device /dev/nvmap
+                --device /dev/nvhost-gpu
+            )
+            echo -e "${YELLOW}[GPU] Using Jetson SoC (legacy JetPack 5 device mounts)${NC}"
+        else
+            GPU_FLAGS=(--runtime nvidia)
+            echo -e "${GREEN}[GPU] Using Jetson SoC (--runtime nvidia)${NC}"
+        fi
         ;;
     cpu)
+        CUDA_ENV_FLAGS=()
         echo -e "${YELLOW}[GPU] No GPU detected — running on CPU only.${NC}"
         ;;
 esac
+
+# ── Container Hardening, Memory & Shared Memory ──────────────────────────────
+DOCKER_HARDENING_FLAGS=(
+    --read-only
+    --cap-drop=ALL
+    --security-opt=no-new-privileges
+    --tmpfs /tmp:rw,nosuid,nodev
+    --tmpfs /app/fl-runtime/data_splits:rw,nosuid,nodev,uid=10001,gid=10001
+)
+
+if [ "${FEDLEARN_DOCKER_IPC:-}" = "host" ]; then
+    DOCKER_HARDENING_FLAGS+=(--ipc=host)
+else
+    DOCKER_HARDENING_FLAGS+=(--shm-size="${FEDLEARN_DOCKER_SHM_SIZE:-2g}")
+fi
+
+# ── Forward Auth & gRPC TLS Environment ──────────────────────────────────────
+DOCKER_FLAGS=(
+    -e "HOME=/tmp"
+    -e "PROJECT_ID=$PROJECT_ID"
+    -e "SERVER_ADDRESS=$SERVER_ADDRESS"
+    -e "PARTITION_ID=$PARTITION_ID"
+)
+
+if [ -n "${FEDLEARN_CONNECTION_TOKEN:-}" ]; then
+    DOCKER_FLAGS+=(-e "FEDLEARN_CONNECTION_TOKEN=$FEDLEARN_CONNECTION_TOKEN")
+fi
+
+if [ -n "${FEDLEARN_GRPC_USE_TLS:-}" ]; then
+    DOCKER_FLAGS+=(-e "FEDLEARN_GRPC_USE_TLS=$FEDLEARN_GRPC_USE_TLS")
+fi
+
+if [ -n "${FEDLEARN_GRPC_ROOT_CERT:-}" ]; then
+    if [ -f "$FEDLEARN_GRPC_ROOT_CERT" ]; then
+        DOCKER_FLAGS+=(
+            -v "${FEDLEARN_GRPC_ROOT_CERT}:/run/fedlearn/grpc-root.pem:ro"
+            -e "FEDLEARN_GRPC_ROOT_CERT=/run/fedlearn/grpc-root.pem"
+        )
+    else
+        DOCKER_FLAGS+=(-e "FEDLEARN_GRPC_ROOT_CERT=$FEDLEARN_GRPC_ROOT_CERT")
+    fi
+fi
 
 echo ""
 
@@ -144,9 +200,9 @@ echo ""
 echo -e "${GREEN}[Docker] Launching container: ${DOCKER_IMAGE}${NC}"
 
 exec docker run --rm -it \
-    $GPU_FLAGS \
-    -e PROJECT_ID="$PROJECT_ID" \
-    -e SERVER_ADDRESS="$SERVER_ADDRESS" \
-    -e PARTITION_ID="$PARTITION_ID" \
+    "${DOCKER_HARDENING_FLAGS[@]}" \
+    ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} \
+    ${CUDA_ENV_FLAGS[@]+"${CUDA_ENV_FLAGS[@]}"} \
+    "${DOCKER_FLAGS[@]}" \
     "$DOCKER_IMAGE" \
-    $EXTRA_ARGS
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

@@ -11,9 +11,10 @@
 //      repo's scripts/ directory with framework/src on PYTHONPATH.
 //
 //   2. Docker container (Jetson SoC)
-//      Jetson hardware uses direct /dev/nvhost-* device mounts; bundling a
-//      self-contained Jetson exe is impractical because NVIDIA's L4T torch
-//      wheel is pinned to a specific JetPack firmware stack.
+//      Uses --runtime nvidia on JetPack 6 / L4T R36+ (with explicit opt-in fallback
+//      FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1 for JetPack 5 / L4T R35 direct
+//      device mounts); bundling a self-contained Jetson exe is impractical because
+//      NVIDIA's L4T torch wheel is pinned to a specific JetPack firmware stack.
 //
 // Docker socket access is confined exclusively to this Main Process service.
 // =============================================================================
@@ -68,6 +69,22 @@ export interface TrainingConfig {
  * token travels as a container env var rather than a CLI arg. Omitted entirely
  * when absent, so a gate-off server still accepts the legacy no-token flow.
  */
+function canonicalHostPath(rawPath: string): string {
+  const resolved = path.resolve(rawPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function parsePositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 function containerDatasetPath(config: TrainingConfig): string {
   if (config.datasetPath && fs.existsSync(config.datasetPath) && fs.statSync(config.datasetPath).isFile()) {
     return '/data/input' + path.extname(config.datasetPath).toLowerCase();
@@ -138,8 +155,9 @@ export function withGrpcTlsEnv(base: NodeJS.ProcessEnv, config: TrainingConfig):
 }
 
 /**
- * Container binds: the dataset, plus, read-only, the server certificate when the client verifies against it and the
- * execution contract when the run published one.
+ * Container binds (legacy colon-delimited string format kept for callers/unit assertions).
+ * Runtime container creation uses {@link buildContainerMounts} with Docker's structured
+ * `HostConfig.Mounts` API to prevent `:` delimiter injection and enforce ReadOnly mounts.
  */
 export function buildContainerBinds(config: TrainingConfig): string[] {
   const binds = config.datasetPath ? [`${config.datasetPath}:${containerDatasetPath(config)}`] : [];
@@ -152,9 +170,42 @@ export function buildContainerBinds(config: TrainingConfig): string[] {
   return binds;
 }
 
-// Full list of Jetson SoC device nodes required for GPU access inside containers.
-// Incomplete mounts cause the container to hang or crash.
-const JETSON_DEVICE_MOUNTS: Docker.DeviceMapping[] = [
+/**
+ * Structured Docker bind mounts with canonicalized host paths and ReadOnly enforcement.
+ */
+export function buildContainerMounts(config: TrainingConfig): Docker.MountSettings[] {
+  const mounts: Docker.MountSettings[] = [];
+  if (config.datasetPath) {
+    mounts.push({
+      Type: 'bind',
+      Source: canonicalHostPath(config.datasetPath),
+      Target: containerDatasetPath(config),
+      ReadOnly: true,
+    });
+  }
+  if (config.grpcTls && config.grpcServerCertPath) {
+    mounts.push({
+      Type: 'bind',
+      Source: canonicalHostPath(config.grpcServerCertPath),
+      Target: CONTAINER_ROOT_CERT_PATH,
+      ReadOnly: true,
+    });
+  }
+  if (config.executionContractPath && config.runId) {
+    mounts.push({
+      Type: 'bind',
+      Source: canonicalHostPath(config.executionContractPath),
+      Target: CONTAINER_EXECUTION_CONTRACT_PATH,
+      ReadOnly: true,
+    });
+  }
+  return mounts;
+}
+
+// Legacy JetPack 5 (L4T R35) Tegra device nodes; /dev/nvhost-ctrl does not exist on
+// JetPack 6 (L4T R36+), where --runtime nvidia is the supported path. Kept strictly
+// behind FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1.
+const JETSON_LEGACY_DEVICE_MOUNTS: Docker.DeviceMapping[] = [
   { PathOnHost: '/dev/nvhost-ctrl', PathInContainer: '/dev/nvhost-ctrl', CgroupPermissions: 'rwm' },
   { PathOnHost: '/dev/nvhost-ctrl-gpu', PathInContainer: '/dev/nvhost-ctrl-gpu', CgroupPermissions: 'rwm' },
   { PathOnHost: '/dev/nvhost-dbg-gpu', PathInContainer: '/dev/nvhost-dbg-gpu', CgroupPermissions: 'rwm' },
@@ -414,7 +465,7 @@ export class DockerService {
     // a whitespace-only value never becomes a bogus path argument.
     const datasetPath = config.datasetPath?.trim();
     if (datasetPath) {
-      args.push('--dataset-path', datasetPath);
+      args.push('--dataset-path', canonicalHostPath(datasetPath));
     }
 
     log.info(`[Native] Profile=${config.hardwareProfile} command=${invocation.command} args=${args.join(' ')}`);
@@ -464,24 +515,34 @@ export class DockerService {
 
     await this.cleanupExistingContainer();
 
+    const memoryMb = parsePositiveIntEnv('FEDLEARN_DOCKER_MEMORY_MB', 16384);
+    const pidsLimit = parsePositiveIntEnv('FEDLEARN_DOCKER_PIDS_LIMIT', 512);
+
     const hostConfig: Docker.HostConfig = {
       // Principle of least privilege — never mount the host Docker socket
-      // into the training container.
+      // into the training container, drop Linux capabilities, prevent privilege
+      // escalation, bound memory/PIDs, and pass mounts via Docker Mounts API
+      // with ReadOnly: true so ':' delimiter injection is impossible.
       AutoRemove: false,
-      Binds: buildContainerBinds(config),
+      Mounts: buildContainerMounts(config),
+      CapDrop: ['ALL'],
+      SecurityOpt: ['no-new-privileges:true'],
+      Memory: memoryMb * 1024 * 1024,
+      PidsLimit: pidsLimit,
     };
 
     switch (config.hardwareProfile) {
       case 'jetson':
-        // The --runtime nvidia flag is PROHIBITED on Jetson — it searches
-        // for PCIe discrete-GPU metadata in the kernel device tree and
-        // hangs indefinitely. Direct device mounts are the supported path.
-        hostConfig.Devices = JETSON_DEVICE_MOUNTS;
-        log.info('[Docker] Profile: Jetson SoC (direct device mounts)');
+        if (process.env.FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS === '1') {
+          hostConfig.Devices = JETSON_LEGACY_DEVICE_MOUNTS;
+          log.info('[Docker] Profile: Jetson SoC (legacy JetPack 5 direct device mounts)');
+        } else {
+          // JetPack 6 / L4T R36+: NVIDIA Container Toolkit exposes CUDA via --runtime nvidia;
+          // JetPack 5 direct /dev/nvhost-ctrl mounts fail on R36+ where that node was removed.
+          hostConfig.Runtime = 'nvidia';
+          log.info('[Docker] Profile: Jetson SoC (--runtime nvidia)');
+        }
         break;
-      case 'mps':
-        // MPS is native-only; it can never run under Docker.
-        throw new Error('MPS profile cannot run under Docker');
       default:
         // Jetson is the ONLY profile that uses the Docker path — startTraining()
         // routes every other profile (discrete/cpu/mps) to the bundled native

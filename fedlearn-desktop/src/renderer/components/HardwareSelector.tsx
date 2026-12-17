@@ -20,7 +20,7 @@ export interface HardwareProfileOption {
 }
 
 // dockerConfig states how the profile actually executes. Only Jetson runs under
-// Docker (direct /dev device mounts); every other profile runs the bundled
+// Docker (--runtime nvidia on JetPack 6+); every other profile runs the bundled
 // native client — see DockerService.startTraining, where hardwareProfile is the
 // sole dispatcher.
 export const HARDWARE_PROFILES: HardwareProfileOption[] = [
@@ -34,9 +34,9 @@ export const HARDWARE_PROFILES: HardwareProfileOption[] = [
   {
     id: 'jetson',
     label: 'Jetson SoC',
-    description: 'NVIDIA Jetson edge device with an integrated Tegra GPU. Runs in a Docker container with direct /dev device mounts.',
+    description: 'NVIDIA Jetson edge device with an integrated Tegra GPU. Runs in a Docker container (--runtime nvidia).',
     icon: CircuitBoard,
-    dockerConfig: 'Docker container (direct /dev device mounts)',
+    dockerConfig: 'Docker container (--runtime nvidia)',
   },
   {
     id: 'mps',

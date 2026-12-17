@@ -4,7 +4,7 @@
 # Triggers on version tags (e.g. v1.0.0, v1.2.3-beta.1).
 #
 # Each matrix row:
-#   1. Sets up Node.js 22 + Python 3.11
+#   1. Sets up Node.js 24 + Python 3.12
 #   2. Builds the PyInstaller native client (torch + fedlearn) into
 #      client-docker/packaging/dist/fedlearn-client/
 #   3. Builds the Electron webpack bundles
@@ -37,8 +37,8 @@ permissions:
   contents: write
 
 env:
-  NODE_VERSION: '22'
-  PYTHON_VERSION: '3.11'
+  NODE_VERSION: '24'
+  PYTHON_VERSION: '3.12'
 
 jobs:
   build:
@@ -145,12 +145,21 @@ jobs:
         working-directory: fedlearn-desktop
         shell: bash
         env:
-          # No Apple Developer ID / Authenticode certs wired yet. Users will
-          # see Gatekeeper / SmartScreen warnings on first launch. Remove these
-          # and populate MAC_CERTS / WIN_CERTS secrets to enable signing.
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # Signed/notarized builds engage automatically when CSC_LINK + Apple secrets are populated;
+          # when absent, CSC_IDENTITY_AUTO_DISCOVERY stays false and scripts/notarize.js skips safely.
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.CSC_LINK != '' && 'true' || 'false' }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ${{ matrix.eb-cmd }}
+        run: |
+          if [ "${{ matrix.platform }}" = "mac" ] && [ -n "${{ secrets.CSC_LINK }}" ]; then
+            ${{ matrix.eb-cmd }} -c.mac.identity='Developer ID Application' -c.mac.hardenedRuntime=true
+          else
+            ${{ matrix.eb-cmd }}
+          fi
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

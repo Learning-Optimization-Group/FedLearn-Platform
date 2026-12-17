@@ -134,6 +134,12 @@ export async function joinRun(p: JoinParams): Promise<JoinedRun> {
   if (!__DEV__ && !useTls) {
     throw new RunJoinRefusedError('Release training requires TLS from the FL server.');
   }
+  const maybeFingerprintSetter = (
+    nativeCore as { setExpectedCaFingerprint?: (caFingerprint: string) => Promise<void> }
+  ).setExpectedCaFingerprint;
+  if (typeof maybeFingerprintSetter === 'function') {
+    await maybeFingerprintSetter(useTls ? (enroll.caFingerprint ?? '') : '');
+  }
   const reg = await nativeCore.registerClient(
     enroll.grpcEndpoint, runId, clientId, enroll.connectionToken, useTls, enroll.grpcServerCertPem ?? '',
   );

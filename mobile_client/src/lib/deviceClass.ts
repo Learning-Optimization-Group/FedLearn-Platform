@@ -27,12 +27,6 @@ export async function maxSupportedTier(): Promise<ModelTier> {
   return '1M';
 }
 
-export function isTierAllowed(tier: ModelTier, maxTier: ModelTier): boolean {
-  if (tier === '100M') return false; // hard rule: never on mobile
-  const order: ModelTier[] = ['1M', '10M', '100M'];
-  return order.indexOf(tier) <= order.indexOf(maxTier);
-}
-
 /**
  * Collects this phone's capabilities for the eligibility self-gate. Each source
  * is independently fault-tolerant: a failed native call yields `undefined` for

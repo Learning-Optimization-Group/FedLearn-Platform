@@ -7,7 +7,7 @@
 import { api } from './restClient';
 import nativeCore, { type ModelManifest, type ParamSpec, type TrainableProbe } from './nativeCore';
 import { readError } from './errors';
-import { fetchArtifact } from './artifactService';
+import { fetchArtifact, isArtifactServiceAvailable } from './artifactService';
 
 export interface ModelBundle {
   manifest: ModelManifest; // paramLayout + totalParamCount + inferPtePath/inferSha256
@@ -56,13 +56,32 @@ export class ModelDeliveryUnavailableError extends Error {
   }
 }
 
+// 48 KiB raw chunk size (divisible by 3 so intermediate base64 chunks never emit '=' padding).
+const BOUNDED_STAGE_CHUNK_BYTES = 48 * 1024;
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
+
+function computeFixtureByteSizes(shape: number[]): { inputsBytes?: number; targetsBytes?: number } {
+  if (!Array.isArray(shape) || shape.length === 0) return {};
+  if (!shape.every(d => Number.isSafeInteger(d) && d > 0)) return {};
+  const totalElements = shape.reduce((acc, d) => acc * d, 1);
+  const inputsBytes = totalElements * 4;
+  const targetsBytes = shape[0]! * 8;
+  if (!Number.isSafeInteger(inputsBytes) || !Number.isSafeInteger(targetsBytes)) return {};
+  return { inputsBytes, targetsBytes };
+}
+
 /**
  * Download one bundle binary and stage it into app-private storage; returns its local path.
- * expectedSha256 is the backend-declared hash: the native layer verifies the decoded bytes against it
- * before writing, so a tampered/corrupted file is rejected at staging time (MO-7). A bundle that
- * doesn't declare a hash for the file is refused outright — nothing unverifiable gets staged.
+ * Prefers native streaming via ArtifactService when expected byte size and SHA-256 are known so
+ * multi-MB files never allocate in JS or cross JSI; otherwise streams bounded base64 chunks via
+ * stageBundleFileChunk (falling back to single-call stageBundleFile only for small <=48 KiB payloads).
  */
-async function fetchAndStage(url: string | null, filename: string, expectedSha256: string | null): Promise<string> {
+async function fetchAndStage(
+  url: string | null,
+  filename: string,
+  expectedSha256: string | null,
+  expectedByteSize?: number,
+): Promise<string> {
   if (!url) {
     throw new ModelDeliveryUnavailableError(`The model bundle offers no ${filename}; this run has no fixture data.`);
   }
@@ -71,9 +90,45 @@ async function fetchAndStage(url: string | null, filename: string, expectedSha25
       `The model bundle did not declare a sha256 for ${filename}; refusing to stage an unverifiable file.`,
     );
   }
+  if (
+    typeof isArtifactServiceAvailable === 'function'
+    && isArtifactServiceAvailable()
+    && expectedByteSize != null
+    && expectedByteSize >= 0
+    && SHA256_HEX.test(expectedSha256)
+  ) {
+    try {
+      return await fetchArtifact(url, expectedSha256.toLowerCase(), expectedByteSize);
+    } catch (e: unknown) {
+      throw new ModelDeliveryUnavailableError(`Could not stage ${filename}: ${readError(e)}`);
+    }
+  }
+
   const res = await api.get(url, { responseType: 'arraybuffer' });
-  const base64 = arrayBufferToBase64(res.data as ArrayBuffer);
+  const bytes = new Uint8Array(res.data as ArrayBuffer);
   try {
+    if (typeof nativeCore.stageBundleFileChunk === 'function') {
+      const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / BOUNDED_STAGE_CHUNK_BYTES));
+      let stagedPath = '';
+      for (let i = 0; i < totalChunks; i += 1) {
+        const start = i * BOUNDED_STAGE_CHUNK_BYTES;
+        const end = Math.min(bytes.byteLength, start + BOUNDED_STAGE_CHUNK_BYTES);
+        const chunkB64 = uint8SliceToBase64(bytes, start, end);
+        stagedPath = await nativeCore.stageBundleFileChunk(filename, chunkB64, i, totalChunks, expectedSha256);
+      }
+      if (!stagedPath) {
+        throw new Error(`chunked staging returned no path for ${filename}`);
+      }
+      return stagedPath;
+    }
+
+    if (bytes.byteLength > BOUNDED_STAGE_CHUNK_BYTES) {
+      throw new Error(
+        `${filename} (${bytes.byteLength} bytes) exceeds the ${BOUNDED_STAGE_CHUNK_BYTES}-byte legacy JSI limit; `
+        + 'streaming ArtifactService or chunked staging is required.',
+      );
+    }
+    const base64 = uint8SliceToBase64(bytes, 0, bytes.byteLength);
     return await nativeCore.stageBundleFile(filename, base64, expectedSha256);
   } catch (e: unknown) {
     // Most commonly a sha256 mismatch (tampered/corrupted download); surface it as the delivery
@@ -135,12 +190,18 @@ export async function provisionTrainingBundle(
     throw new ModelDeliveryUnavailableError(`Could not fetch the model bundle: ${readError(e)}`);
   }
 
+  const fixtureSizes = fixtureData ? computeFixtureByteSizes(dto.inputShape) : {};
+
   // A run on the device's own dataset takes no training data from the server.
   const [lossPtePath, inferPtePath, inputsF32Path, targetsI64Path] = await Promise.all([
     fetchProgram(runId, loss!),
     fetchProgram(runId, infer!),
-    fixtureData ? fetchAndStage(dto.inputsUrl, 'inputs.f32', dto.inputsSha256) : Promise.resolve(undefined),
-    fixtureData ? fetchAndStage(dto.targetsUrl, 'targets.i64', dto.targetsSha256) : Promise.resolve(undefined),
+    fixtureData
+      ? fetchAndStage(dto.inputsUrl, 'inputs.f32', dto.inputsSha256, fixtureSizes.inputsBytes)
+      : Promise.resolve(undefined),
+    fixtureData
+      ? fetchAndStage(dto.targetsUrl, 'targets.i64', dto.targetsSha256, fixtureSizes.targetsBytes)
+      : Promise.resolve(undefined),
   ]);
 
   const manifest: ModelManifest = {
@@ -171,25 +232,24 @@ export async function provisionTrainingBundle(
   };
 }
 
-// ArrayBuffer -> base64 (RN Hermes has no btoa/Buffer). Small + correct; the MVP bundle is tiny (a real
-// multi-MB model should stream to a file instead of base64-through-JSI — noted for post-MVP).
+// Bounded slice -> base64 (RN Hermes has no btoa/Buffer). Collects 4-char blocks into an array
+// to avoid quadratic string concatenation across chunked slices.
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
+function uint8SliceToBase64(bytes: Uint8Array, start: number, end: number): string {
   const at = (j: number) => bytes[j] ?? 0;
-  let out = '';
-  let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
+  const parts: string[] = [];
+  let i = start;
+  for (; i + 2 < end; i += 3) {
     const n = (at(i) << 16) | (at(i + 1) << 8) | at(i + 2);
-    out += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + B64[(n >> 6) & 63]! + B64[n & 63]!;
+    parts.push(B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + B64[(n >> 6) & 63]! + B64[n & 63]!);
   }
-  const rem = bytes.length - i;
+  const rem = end - i;
   if (rem === 1) {
     const n = at(i) << 16;
-    out += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + '==';
+    parts.push(B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + '==');
   } else if (rem === 2) {
     const n = (at(i) << 16) | (at(i + 1) << 8);
-    out += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + B64[(n >> 6) & 63]! + '=';
+    parts.push(B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + B64[(n >> 6) & 63]! + '=');
   }
-  return out;
+  return parts.join('');
 }

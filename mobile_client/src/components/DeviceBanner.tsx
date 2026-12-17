@@ -2,6 +2,7 @@ import React from 'react';
 import { Text, View } from 'react-native';
 import { AlertTriangle, BatteryLow } from 'lucide-react-native';
 
+import { getDevicePauseState } from '../lib/deviceMetricsPoll';
 import type { DeviceMetrics } from '../lib/nativeCore';
 import { useThemeTokens } from '../theme/useThemeTokens';
 import { withAlpha } from '../theme/withAlpha';
@@ -11,15 +12,10 @@ import { withAlpha } from '../theme/withAlpha';
 // white-on-warning.
 export function DeviceBanner({ metrics }: { metrics: DeviceMetrics | null }) {
   const { colors } = useThemeTokens();
-  if (!metrics) return null;
-  const hot = metrics.thermalState === 'SERIOUS' || metrics.thermalState === 'CRITICAL';
-  const lowBattery = metrics.batteryLevel >= 0 && metrics.batteryLevel < 0.15 && !metrics.batteryCharging;
-  if (!hot && !lowBattery) return null;
+  const pause = getDevicePauseState(metrics);
+  if (!pause) return null;
 
-  const message = hot
-    ? `Device thermal state: ${metrics.thermalState} — training paused to cool down`
-    : 'Battery low — connect a charger to keep training';
-  const Icon = hot ? AlertTriangle : BatteryLow;
+  const Icon = pause.reason === 'thermal' ? AlertTriangle : BatteryLow;
 
   return (
     <View
@@ -30,7 +26,7 @@ export function DeviceBanner({ metrics }: { metrics: DeviceMetrics | null }) {
         borderColor: withAlpha(colors.warning, 0.3),
       }}>
       <Icon color={colors.warning} size={18} strokeWidth={1.5} />
-      <Text className="text-warning text-label font-sans ml-2 flex-1">{message}</Text>
+      <Text className="text-warning text-label font-sans ml-2 flex-1">{pause.message}</Text>
     </View>
   );
 }

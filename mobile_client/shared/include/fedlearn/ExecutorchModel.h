@@ -20,6 +20,14 @@
 
 namespace fedlearn {
 
+// Compute target pthreadpool worker count from thermalState ('NOMINAL'|'FAIR'|'SERIOUS'|'CRITICAL').
+// SERIOUS/CRITICAL -> 1 thread, FAIR -> half performant cores (min 1), NOMINAL/other -> optimal performant cores.
+uint32_t optimalExecutorchThreads(const std::string& thermalState);
+
+// Resize ExecuTorch's global pthreadpool according to thermalState when threadpool support is linked.
+// Callers must invoke only between Method::execute() runs. Returns active thread count (0 if no threadpool).
+uint32_t configureExecutorchThermalThreads(const std::string& thermalState);
+
 class ExecutorchModel {
  public:
   // Verifies sha256(ptePath) == expectedSha256, then loads the program + "forward" method.

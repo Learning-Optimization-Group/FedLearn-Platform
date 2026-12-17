@@ -235,17 +235,22 @@ app.on('web-contents-created', (_event, contents) => {
   });
 
   // Prevent navigation away from the app.
-  // In production, only allow file:// URLs rooted in the app's own directory.
-  // In dev, also allow the webpack dev server origin.
-  const appDir = isDev ? '' : path.join(__dirname, '..');
+  // In production, only allow file:// URLs strictly inside the app's resolved directory.
+  // In dev, allow the local dev server origin only.
+  const resolvedAppDir = isDev ? '' : path.resolve(path.join(__dirname, '..'));
+  const appDirPrefix = resolvedAppDir ? resolvedAppDir + path.sep : '';
   contents.on('will-navigate', (event, url) => {
     let allowed = false;
     if (isDev && url.startsWith('http://localhost:9000')) {
       allowed = true;
-    } else if (url.startsWith('file://')) {
-      // Restrict file:// navigation to the packaged app directory
-      const filePath = decodeURIComponent(new URL(url).pathname);
-      allowed = appDir ? filePath.startsWith(appDir) : true;
+    } else if (url.startsWith('file://') && resolvedAppDir) {
+      // Restrict file:// navigation strictly to the packaged app directory using trailing separator.
+      const rawPath = decodeURIComponent(new URL(url).pathname);
+      const normalized = process.platform === 'win32'
+        ? rawPath.replace(/^\/([A-Za-z]:)/, '$1')
+        : rawPath;
+      const resolvedTarget = path.resolve(normalized);
+      allowed = resolvedTarget === resolvedAppDir || resolvedTarget.startsWith(appDirPrefix);
     }
 
     if (!allowed) {

@@ -61,28 +61,66 @@ std::string toHex(const uint32_t h[8]) {
 
 }  // namespace
 
-std::string Sha256::hexDigest(const uint8_t* data, size_t len) {
-  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  size_t full = len / 64;
-  for (size_t i = 0; i < full; ++i) processBlock(data + i * 64, h);
+Sha256Hasher::Sha256Hasher()
+    : state_{0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+             0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u} {}
 
-  // Final block(s) with padding.
-  std::vector<uint8_t> tail(data + full * 64, data + len);
-  uint64_t bitLen = static_cast<uint64_t>(len) * 8;
+void Sha256Hasher::update(const uint8_t* data, size_t len) {
+  if (len == 0 || data == nullptr) return;
+  totalBytes_ += static_cast<uint64_t>(len);
+  size_t offset = 0;
+
+  if (blockLen_ > 0) {
+    const size_t need = 64 - blockLen_;
+    const size_t take = len < need ? len : need;
+    std::memcpy(block_.data() + blockLen_, data, take);
+    blockLen_ += take;
+    offset += take;
+    if (blockLen_ == 64) {
+      processBlock(block_.data(), state_.data());
+      blockLen_ = 0;
+    }
+  }
+
+  while (offset + 64 <= len) {
+    processBlock(data + offset, state_.data());
+    offset += 64;
+  }
+
+  const size_t rem = len - offset;
+  if (rem > 0) {
+    std::memcpy(block_.data(), data + offset, rem);
+    blockLen_ = rem;
+  }
+}
+
+std::string Sha256Hasher::hexDigest() const {
+  std::array<uint32_t, 8> h = state_;
+  std::vector<uint8_t> tail(block_.data(), block_.data() + blockLen_);
+  const uint64_t bitLen = totalBytes_ * 8;
   tail.push_back(0x80);
   while (tail.size() % 64 != 56) tail.push_back(0x00);
   for (int s = 56; s >= 0; s -= 8) tail.push_back(static_cast<uint8_t>((bitLen >> s) & 0xff));
-  for (size_t i = 0; i < tail.size(); i += 64) processBlock(tail.data() + i, h);
+  for (size_t i = 0; i < tail.size(); i += 64) processBlock(tail.data() + i, h.data());
+  return toHex(h.data());
+}
 
-  return toHex(h);
+std::string Sha256::hexDigest(const uint8_t* data, size_t len) {
+  Sha256Hasher hasher;
+  hasher.update(data, len);
+  return hasher.hexDigest();
 }
 
 std::string Sha256::hexDigestFile(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   if (!f.good()) throw std::runtime_error("Sha256: cannot read file: " + path);
-  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  return hexDigest(bytes.data(), bytes.size());
+  Sha256Hasher hasher;
+  std::array<char, 65536> buf{};
+  while (f.read(buf.data(), static_cast<std::streamsize>(buf.size())) || f.gcount() > 0) {
+    hasher.update(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(f.gcount()));
+    if (f.eof()) break;
+  }
+  return hasher.hexDigest();
 }
 
 }  // namespace fedlearn

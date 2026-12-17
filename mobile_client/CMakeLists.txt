@@ -15,7 +15,7 @@
 #                   include path, so nothing else falls through to it).
 # Build ExecuTorch from source first (see mobile_client/README.md / shared/tests for the
 # exact configure flags). For Android device builds the C++ core is consumed via
-# bridge/android/jni (later tasks); this top build is the isolated host parity/roundtrip
+# android/app/src/main/jni/CMakeLists.txt; this top build is the isolated host parity/roundtrip
 # gate (15-LLD §11.3).
 cmake_minimum_required(VERSION 3.24)
 project(fedlearn_mobile_core LANGUAGES CXX)

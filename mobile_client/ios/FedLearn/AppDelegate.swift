@@ -3,10 +3,10 @@ import React
 import React_RCTAppDelegate
 import ReactAppDependencyProvider
 
-// When the native FL core pod is installed (FEDLEARN_NATIVE_IOS + the libtorch/gRPC xcframeworks),
+// When the native FL core pod is installed (FEDLEARN_NATIVE_IOS=1 + ExecuTorch/gRPC xcframeworks),
 // `FedLearnCore` is importable and we use its FedLearnFactoryDelegate, which registers the
 // `NativeFedLearnCore` C++ TurboModule. Otherwise the app builds with the plain RN delegate and the
-// TurboModule is simply absent (JS calls into it will throw — same as "native not built").
+// TurboModule is absent (isNativeCoreAvailable() returns false cleanly).
 #if canImport(FedLearnCore)
 import FedLearnCore
 #endif

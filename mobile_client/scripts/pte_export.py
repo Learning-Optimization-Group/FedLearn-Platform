@@ -128,13 +128,55 @@ class _FunctionalInfer(nn.Module):
         return functional_call(self._base[0], params, (x,))
 
 
+SUPPORTED_DELEGATES = ("portable", "xnnpack", "coreml", "mps", "vulkan")
+
+
+def _to_executorch_with_delegate(
+    ep,
+    delegate: str = "portable",
+    *,
+    mps_use_fp16: bool = False,
+) -> bytes:
+    """Lower an exported ATen program to ExecuTorch using the selected inference/ZO delegate."""
+    from executorch.exir import to_edge, to_edge_transform_and_lower
+
+    normalized = delegate.lower()
+    if normalized not in SUPPORTED_DELEGATES:
+        raise ValueError(
+            f"unsupported ExecuTorch delegate '{delegate}'; expected one of {SUPPORTED_DELEGATES}"
+        )
+
+    if normalized == "portable":
+        return to_edge(ep).to_executorch().buffer
+
+    if normalized == "xnnpack":
+        from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
+
+        partitioner = [XnnpackPartitioner()]
+    elif normalized == "coreml":
+        from executorch.backends.apple.coreml.partition.coreml_partitioner import CoreMLPartitioner
+
+        partitioner = [CoreMLPartitioner()]
+    elif normalized == "mps":
+        from executorch.backends.apple.mps.partition.mps_partitioner import MPSPartitioner
+        from executorch.exir.backend.compile_spec_schema import CompileSpec
+
+        partitioner = [MPSPartitioner(compile_specs=[CompileSpec("use_fp16", bytes([int(mps_use_fp16)]))])]
+    else:  # vulkan
+        from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
+
+        partitioner = [VulkanPartitioner()]
+
+    return to_edge_transform_and_lower(ep, partitioner=partitioner).to_executorch().buffer
+
+
 def export_functional_pte(model: nn.Module, example_inputs: tuple[torch.Tensor, torch.Tensor],
-                          max_batch: int | None = None, include_buffers: bool = False) -> bytes:
+                          max_batch: int | None = None, include_buffers: bool = False,
+                          delegate: str = "portable", mps_use_fp16: bool = False) -> bytes:
     """Return .pte bytes for forward(flat_trainable, x, y) -> cross_entropy.
 
-    ``max_batch`` makes the example count dynamic (1..max_batch); None keeps it static at the example's."""
-    from executorch.exir import to_edge
-
+    ``max_batch`` makes the example count dynamic (1..max_batch); None keeps it static at the example's.
+    ``delegate`` selects an optional backend lowering ('portable'|'xnnpack'|'coreml'|'mps'|'vulkan')."""
     model = model.eval()
     wrapper = _FunctionalLoss(model, include_buffers).eval()
     assert sum(p.numel() for p in wrapper.parameters()) == 0, "wrapper must register 0 params"
@@ -142,21 +184,20 @@ def export_functional_pte(model: nn.Module, example_inputs: tuple[torch.Tensor, 
     ex = (federated_flat(model) if include_buffers else trainable_flat(model), x, y)
     batch = _batch_dim(max_batch)
     ep = export(wrapper, ex, dynamic_shapes=None if batch is None else (None, {0: batch}, {0: batch}))
-    return to_edge(ep).to_executorch().buffer
+    return _to_executorch_with_delegate(ep, delegate=delegate, mps_use_fp16=mps_use_fp16)
 
 
 def export_functional_infer_pte(model: nn.Module, example_x: torch.Tensor, max_batch: int | None = None,
-                                include_buffers: bool = False) -> bytes:
-    """Return .pte bytes for forward(flat_trainable, x) -> logits (``max_batch`` as in export_functional_pte)."""
-    from executorch.exir import to_edge
-
+                                include_buffers: bool = False, delegate: str = "portable",
+                                mps_use_fp16: bool = False) -> bytes:
+    """Return .pte bytes for forward(flat_trainable, x) -> logits (``max_batch``/``delegate`` as in export_functional_pte)."""
     model = model.eval()
     wrapper = _FunctionalInfer(model, include_buffers).eval()
     assert sum(p.numel() for p in wrapper.parameters()) == 0, "wrapper must register 0 params"
     batch = _batch_dim(max_batch)
     ep = export(wrapper, (federated_flat(model) if include_buffers else trainable_flat(model), example_x),
                 dynamic_shapes=None if batch is None else (None, {0: batch}))
-    return to_edge(ep).to_executorch().buffer
+    return _to_executorch_with_delegate(ep, delegate=delegate, mps_use_fp16=mps_use_fp16)
 
 
 # --- Trainable (first-order) export -------------------------------------------------------------

@@ -3,14 +3,19 @@ import { getToken } from './authStore';
 import { captureAuthAdmission, requireCurrentAuthAdmission } from './backendScope';
 import { requestOrigin } from './backendOrigin';
 
-// Stage 3 artifact delivery (wikis/mobile/11, slice A3). The Kotlin ArtifactService streams a contract artifact
-// into app-private storage, refusing bytes unless their size and SHA-256 match the contract. Authentication is
-// request-specific and bound to the captured server; native downloads never inherit a shared cookie jar.
+// Native artifact delivery (Android Kotlin ArtifactServiceModule / iOS Swift ArtifactService) streams a
+// contract/bundle artifact into app-private storage, refusing bytes unless size and SHA-256 match.
+// Authentication is request-specific and bound to the captured server; downloads never inherit a shared cookie jar.
 interface ArtifactServiceModule {
   fetchArtifact(url: string, sha256: string, byteSize: number, credentialOrigin: string, token: string): Promise<string>;
 }
 
 const ArtifactService = NativeModules.ArtifactService as ArtifactServiceModule | undefined;
+
+/** True when the native streaming ArtifactService module is registered on this platform. */
+export function isArtifactServiceAvailable(): boolean {
+  return ArtifactService != null && typeof ArtifactService.fetchArtifact === 'function';
+}
 
 /** Download (or re-use) one contract artifact; resolves to its verified local path. */
 export async function fetchArtifact(url: string, sha256: string, byteSize: number): Promise<string> {
