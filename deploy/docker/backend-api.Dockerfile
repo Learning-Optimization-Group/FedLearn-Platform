@@ -93,10 +93,12 @@ RUN chmod +x /app/fl-runtime/*.sh \
         /var/lib/fedlearn/checkpoints \
         /var/lib/fedlearn/bundles \
         /var/lib/fedlearn/tmp \
+        /var/lib/fedlearn/datasets \
         /app/data \
     && ln -s /var/lib/fedlearn/models /app/models \
     && ln -s /var/lib/fedlearn/artifact-store /app/artifact-store \
     && ln -s /var/lib/fedlearn/checkpoints /app/data/checkpoints \
+    && ln -s /var/lib/fedlearn/datasets /app/fl-runtime/data \
     && chown -R ${APP_UID}:${APP_GID} /var/lib/fedlearn /app/data
 
 ENV PATH="/opt/venv/bin:${PATH}" \
