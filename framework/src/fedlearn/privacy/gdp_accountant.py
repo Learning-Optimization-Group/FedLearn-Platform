@@ -30,7 +30,13 @@ import math
 
 from fedlearn.privacy.dp_accountant import _log_erfc
 
-__all__ = ["gdp_delta", "gdp_epsilon", "gdp_mu", "gdp_required_noise_multiplier"]
+__all__ = [
+    "cross_validate_gdp_vs_pld",
+    "gdp_delta",
+    "gdp_epsilon",
+    "gdp_mu",
+    "gdp_required_noise_multiplier",
+]
 
 _LOG_HALF = math.log(0.5)
 
@@ -114,3 +120,22 @@ def gdp_required_noise_multiplier(target_epsilon: float, steps: int, delta: floa
         else:
             hi = mid
     return math.sqrt(steps) / lo  # the largest feasible μ, so the smallest z that meets the target
+
+
+def cross_validate_gdp_vs_pld(
+    noise_multiplier: float,
+    steps: int,
+    delta: float,
+    *,
+    discretization_interval: float = 1e-3,
+) -> dict:
+    """Cross-validate exact full-participation (q=1) GDP against FFT-PLD and RDP."""
+    from fedlearn.privacy.pld_accountant import cross_validate_accountants
+
+    return cross_validate_accountants(
+        q=1.0,
+        noise_multiplier=noise_multiplier,
+        steps=steps,
+        delta=delta,
+        discretization_interval=discretization_interval,
+    )

@@ -287,6 +287,10 @@ def centered_clip(
 
     flat = stacked.float().reshape(n, -1)
     v = centre.to(device=flat.device, dtype=torch.float32).reshape(-1).clone()
+    if not torch.isfinite(flat).all():
+        raise ValueError("Non-finite values encountered in centered_clip stacked updates.")
+    if not torch.isfinite(v).all():
+        raise ValueError("Non-finite values encountered in centered_clip centre.")
 
     for _ in range(int(iterations)):
         deltas = flat - v                                             # [n, D]
@@ -294,6 +298,96 @@ def centered_clip(
         scale = torch.clamp(tau / (norms + _NORM_EPS), max=1.0)
         v = v + (deltas * scale).mean(dim=0)
     return v
+
+
+def dp_brem_centered_clip(
+    stacked: torch.Tensor,
+    anchor: torch.Tensor,
+    tau: float,
+    *,
+    iterations: int = 1,
+    clip_norm: Optional[float] = None,
+) -> torch.Tensor:
+    """Centered clipping around a bounded/windowed anchor with optional outer L2 clip."""
+    n = int(stacked.shape[0])
+    if n == 0:
+        raise ValueError("dp_brem_centered_clip requires at least one client.")
+    flat = stacked.float().reshape(n, -1)
+    if not torch.isfinite(flat).all():
+        raise ValueError("Non-finite values encountered in dp_brem_centered_clip.")
+    if clip_norm is not None:
+        if not math.isfinite(clip_norm) or clip_norm <= 0.0:
+            raise ValueError(f"clip_norm must be positive and finite, got {clip_norm!r}")
+        norms = torch.linalg.vector_norm(flat, dim=1, keepdim=True)
+        scales = torch.clamp(float(clip_norm) / torch.clamp(norms, min=_NORM_EPS), max=1.0)
+        flat = flat * scales
+    return centered_clip(flat, centre=anchor, tau=tau, iterations=iterations)
+
+
+class WindowedMomentumAnchor:
+    """Bounded, periodically reset momentum anchor defeating centered-clipping history drift.
+
+    Maintains a moving anchor m_t = beta * m_{t-1} + (1 - beta) * r_t (or r_t when beta=0),
+    resets m_t to zero every ``reset_window`` updates (Ozfatura et al., IEEE TIFS 2024),
+    and projects m_t onto the L2 ball of radius ``max_norm`` (Gu et al., USENIX Sec 2025).
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        *,
+        momentum_beta: float = 0.0,
+        reset_window: Optional[int] = None,
+        max_norm: Optional[float] = None,
+        device: Optional[torch.device] = None,
+    ) -> None:
+        if dim < 0:
+            raise ValueError(f"dim must be >= 0, got {dim!r}")
+        if not (math.isfinite(momentum_beta) and 0.0 <= momentum_beta < 1.0):
+            raise ValueError(f"momentum_beta must be in [0, 1), got {momentum_beta!r}")
+        if reset_window is not None and (isinstance(reset_window, bool) or reset_window < 1):
+            raise ValueError(f"reset_window must be an int >= 1 or None, got {reset_window!r}")
+        if max_norm is not None and (not math.isfinite(max_norm) or max_norm <= 0.0):
+            raise ValueError(f"max_norm must be positive and finite or None, got {max_norm!r}")
+
+        self.dim = int(dim)
+        self.momentum_beta = float(momentum_beta)
+        self.reset_window = None if reset_window is None else int(reset_window)
+        self.max_norm = None if max_norm is None else float(max_norm)
+        self._anchor = torch.zeros(self.dim, dtype=torch.float32, device=device)
+        self.step_count: int = 0
+
+    def reset(self) -> None:
+        self._anchor.zero_()
+        self.step_count = 0
+
+    def current_anchor(self) -> torch.Tensor:
+        """Anchor to use for the upcoming round (zeroed if a window boundary was reached)."""
+        if self.reset_window is not None and self.step_count > 0 and (self.step_count % self.reset_window == 0):
+            return torch.zeros_like(self._anchor)
+        return self._anchor.clone()
+
+    def anchor_norm(self) -> float:
+        return float(torch.linalg.vector_norm(self.current_anchor().double()).item()) if self.dim > 0 else 0.0
+
+    def update(self, release_delta: torch.Tensor) -> torch.Tensor:
+        """Advance anchor using a released delta (must be DP-released when DP is active)."""
+        vec = release_delta.detach().to(device=self._anchor.device, dtype=torch.float32).reshape(-1)
+        if vec.numel() != self.dim:
+            raise ValueError(f"Expected vector of dim {self.dim}, got {vec.numel()}")
+        if not torch.isfinite(vec).all():
+            raise ValueError("Non-finite release_delta passed to WindowedMomentumAnchor.update.")
+        if self.reset_window is not None and self.step_count > 0 and (self.step_count % self.reset_window == 0):
+            self._anchor.zero_()
+        beta = self.momentum_beta
+        next_a = vec if beta == 0.0 else (beta * self._anchor + (1.0 - beta) * vec)
+        if self.max_norm is not None:
+            norm = float(torch.linalg.vector_norm(next_a.double()).item())
+            if norm > self.max_norm:
+                next_a = next_a * (self.max_norm / (norm + _NORM_EPS))
+        self._anchor = next_a.clone()
+        self.step_count += 1
+        return self._anchor.clone()
 
 
 def adaptive_centered_clip(
@@ -424,6 +518,9 @@ class RobustAggregator(Strategy):
             centered_clip_tau: float = 1.0,
             centered_clip_iterations: int = 1,
             multi_krum_m: Optional[int] = None,
+            momentum_beta: float = 0.0,
+            anchor_reset_window: Optional[int] = None,
+            anchor_max_norm: Optional[float] = None,
     ):
         method = str(method).lower()
         if method not in _METHODS:
@@ -436,6 +533,12 @@ class RobustAggregator(Strategy):
             raise ValueError(f"centered_clip_tau must be positive, got {centered_clip_tau}")
         if multi_krum_m is not None and multi_krum_m < 1:
             raise ValueError(f"multi_krum_m must be >= 1 or None, got {multi_krum_m}")
+        if not (math.isfinite(momentum_beta) and 0.0 <= momentum_beta < 1.0):
+            raise ValueError(f"momentum_beta must be in [0, 1), got {momentum_beta!r}")
+        if anchor_reset_window is not None and (isinstance(anchor_reset_window, bool) or anchor_reset_window < 1):
+            raise ValueError(f"anchor_reset_window must be >= 1 or None, got {anchor_reset_window!r}")
+        if anchor_max_norm is not None and (not math.isfinite(anchor_max_norm) or anchor_max_norm <= 0.0):
+            raise ValueError(f"anchor_max_norm must be > 0 and finite or None, got {anchor_max_norm!r}")
 
         self.initial_parameters = initial_parameters
         self.evaluate_fn = evaluate_fn
@@ -457,6 +560,25 @@ class RobustAggregator(Strategy):
         # output dtype so a delta subtraction never silently upcasts).
         self._global: "OrderedDict[str, torch.Tensor]" = OrderedDict(
             (k, v.detach().clone().to(torch.float32)) for k, v in initial_parameters.items()
+        )
+        self.momentum_beta = float(momentum_beta)
+        self.anchor_reset_window = None if anchor_reset_window is None else int(anchor_reset_window)
+        self.anchor_max_norm = None if anchor_max_norm is None else float(anchor_max_norm)
+        total_dim = sum(v.numel() for v in self._global.values())
+        self._use_momentum_anchor = (
+            self.momentum_beta > 0.0
+            or self.anchor_reset_window is not None
+            or self.anchor_max_norm is not None
+        )
+        self._momentum_anchor = (
+            WindowedMomentumAnchor(
+                total_dim,
+                momentum_beta=self.momentum_beta,
+                reset_window=self.anchor_reset_window,
+                max_norm=self.anchor_max_norm,
+            )
+            if self._use_momentum_anchor
+            else None
         )
 
         # last_round_failed-style signal (mirrors FLCoordinator's naming) surfaced when the
@@ -565,6 +687,11 @@ class RobustAggregator(Strategy):
             )
 
         # Persist as the next round's clip reference / carry-across global.
+        if self._momentum_anchor is not None:
+            agg_delta = self._flatten(aggregated) - self._flatten(self._global)
+            if self._momentum_anchor._anchor.device != agg_delta.device:
+                self._momentum_anchor._anchor = self._momentum_anchor._anchor.to(agg_delta.device)
+            self._momentum_anchor.update(agg_delta)
         self._global = OrderedDict((k, v.clone()) for k, v in aggregated.items())
         return aggregated
 
@@ -676,9 +803,14 @@ class RobustAggregator(Strategy):
             reduced = flat[multi_krum_select(flat, f, m)].mean(dim=0)
         elif self.method == "bulyan":
             reduced = bulyan_aggregate(flat, f)
-        else:  # centered_clip -- clip around the CURRENT GLOBAL, which honest clients sit near
+        else:  # centered_clip -- clip around the CURRENT GLOBAL (plus bounded momentum anchor if enabled)
+            centre = self._flatten(self._global)
+            if self._momentum_anchor is not None:
+                if self._momentum_anchor._anchor.device != flat.device:
+                    self._momentum_anchor._anchor = self._momentum_anchor._anchor.to(flat.device)
+                centre = centre + self._momentum_anchor.current_anchor()
             reduced = centered_clip(
-                flat, self._flatten(self._global),
+                flat, centre,
                 tau=self.centered_clip_tau, iterations=self.centered_clip_iterations,
             )
         return self._unflatten(reduced)
