@@ -188,7 +188,7 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
     setIsSubmitting(true);
     try {
       const payload: ProjectData = {
-        name,
+        name: name.trim(),
         modelType,
         modelName,
         optimizer,
@@ -214,6 +214,10 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
           : {}),
       };
       const created = await onSubmit(payload);
+      if (cancelledRef.current) {
+        onCreated();
+        return;
+      }
 
       // BA-1: model init runs on an async worker, so the project comes back INITIALIZING. Show a
       // "Preparing" state and poll until it's ready (CREATED) or failed before we close — don't drop
@@ -221,7 +225,10 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
       if (created.status === 'INITIALIZING') {
         setPhase('preparing');
         const outcome = await pollUntilReady(created.id);
-        if (cancelledRef.current) return;   // modal was closed mid-poll
+        if (cancelledRef.current) {
+          onCreated();
+          return;   // modal was closed mid-poll
+        }
         if (outcome === 'FAILED') {
           setPhase('form');
           setError('Model preparation failed. You can delete this project and try again.');
@@ -504,7 +511,7 @@ export function CreateProjectModalV2({ isOpen, onSubmit, onCreated, onClose, isL
                 checked={initFromPretrained}
                 onChange={(e) => setInitFromPretrained(e.target.checked)}
               />
-              <span>Derive from pretrained base (V20)</span>
+              <span>Derive from pretrained base</span>
             </label>
 
             {initFromPretrained && (

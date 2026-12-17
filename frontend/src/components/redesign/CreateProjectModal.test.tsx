@@ -166,7 +166,7 @@ describe('CreateProjectModal — regulated, DP, and V20 derivation policy fields
     render(<CreateProjectModalV2 isOpen onSubmit={onSubmit} onCreated={vi.fn()} onClose={vi.fn()} />);
     await screen.findByRole('option', { name: /Image model/i });
 
-    fireEvent.click(screen.getByLabelText(/Derive from pretrained base \(V20\)/i));
+    fireEvent.click(screen.getByLabelText(/Derive from pretrained base/i));
     const shaInput = screen.getByLabelText(/Base artifact SHA-256/i);
 
     fireEvent.change(screen.getByPlaceholderText(/My first model/i), { target: { value: 'Derived CNN' } });
@@ -193,7 +193,7 @@ describe('CreateProjectModal — regulated, DP, and V20 derivation policy fields
     render(<CreateProjectModalV2 isOpen onSubmit={onSubmit} onCreated={vi.fn()} onClose={vi.fn()} />);
     await screen.findByRole('option', { name: /Image model/i });
 
-    fireEvent.click(screen.getByLabelText(/Derive from pretrained base \(V20\)/i));
+    fireEvent.click(screen.getByLabelText(/Derive from pretrained base/i));
     fireEvent.change(screen.getByPlaceholderText(/My first model/i), { target: { value: 'Derived No Sha' } });
     fireEvent.click(screen.getByRole('button', { name: /create project/i }));
 
@@ -212,7 +212,7 @@ describe('CreateProjectModal — regulated, DP, and V20 derivation policy fields
     await screen.findByRole('option', { name: /Image model/i });
 
     fireEvent.click(screen.getByLabelText(/Regulated workload/i));
-    fireEvent.click(screen.getByLabelText(/Derive from pretrained base \(V20\)/i));
+    fireEvent.click(screen.getByLabelText(/Derive from pretrained base/i));
 
     fireEvent.change(screen.getByLabelText(/What kind of model/i), { target: { value: 'NIH_PNEUMONIA_CNN' } });
     expect(screen.queryByLabelText(/Regulated workload/i)).not.toBeInTheDocument();
