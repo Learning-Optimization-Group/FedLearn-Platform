@@ -11,9 +11,8 @@ import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../src')))
 import fedlearn as fl
 from transformers import AutoModelForSequenceClassification
-from data import get_llm_loaders
-from config import MODEL_NAME, DATASET_CONFIGS
 from data import get_test_loader
+from config import MODEL_NAME, DATASET_CONFIGS
 
 
 def create_evaluate_fn(dataset_name: str, data_fraction: float = 1.0):
@@ -279,9 +278,6 @@ if __name__ == "__main__":
         plot_filename = f"plot_{args.dataset}_{timestamp}.png"
         plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
         print(f"✓ Plot saved to: {plot_filename}")
-
-        # Show plot (comment out if running on server without display)
-        # plt.show()
 
         print("\n" + "=" * 60)
         print("Summary Statistics:")

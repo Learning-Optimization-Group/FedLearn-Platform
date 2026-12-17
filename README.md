@@ -606,10 +606,12 @@ cd backend/fl-platform-api && SPRING_PROFILES_ACTIVE=dev ./gradlew bootRun
 # Frontend
 cd frontend && npm run dev
 
-# FL example
+# FL example (MNIST, downloaded to ./data on first run). The server waits for two clients,
+# so start each process in its own terminal from framework/examples/simple_federation.
 cd framework/examples/simple_federation
-python run_server.py
-python run_client.py --id 0
+python run_server.py            # terminal 1
+python run_client.py --id 0     # terminal 2
+python run_client.py --id 1     # terminal 3
 ```
 
 ### EC2 demo (`ec2demo` profile)

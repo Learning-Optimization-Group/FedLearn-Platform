@@ -89,7 +89,7 @@ class LLMClient(fl.Client):
                 )
                 loss = outputs.loss
 
-                # ← ADD THIS: Calculate accuracy
+                # Calculate accuracy
                 predictions = torch.argmax(outputs.logits, dim=-1)
                 correct += (predictions == labels).sum().item()
                 total += labels.size(0)
@@ -125,7 +125,7 @@ if __name__ == "__main__":
     parser.add_argument("--id", type=int, required=True, help="Client ID")
     parser.add_argument("--dataset", type=str, default="cb", choices=["cb", "sst2"], help="Dataset to use")
     parser.add_argument("--num_clients", type=int, default=8, help="Total number of clients")
-    parser.add_argument("--data_fraction", type=float, default=1.0, help="Fraction of data to use (0.1 = 10%)")
+    parser.add_argument("--data_fraction", type=float, default=1.0, help="Fraction of data to use (0.1 = 10%%)")
     args = parser.parse_args()
 
     # Instantiate custom client

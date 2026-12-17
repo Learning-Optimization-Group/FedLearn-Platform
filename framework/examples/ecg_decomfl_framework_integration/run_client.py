@@ -7,7 +7,6 @@ Run federated learning client using DeComFL (zeroth-order optimization).
 import sys
 import os
 import argparse
-import torch
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -56,7 +55,7 @@ def main():
     # Parse client ID to get index (e.g., "client_0" -> 0)
     try:
         client_idx = int(client_id.split('_')[-1])
-    except:
+    except (ValueError, IndexError):
         print(f"[{client_id}] Warning: Could not parse client index. Using hash-based assignment.")
         client_idx = hash(client_id) % Config.NUM_CLIENTS
 

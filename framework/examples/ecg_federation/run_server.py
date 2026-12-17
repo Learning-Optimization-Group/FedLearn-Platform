@@ -16,57 +16,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../.
 import fedlearn as fl
 
 # Import local modules
-from data import get_test_loader
+from data import get_test_loader, preprocess_ecg
 from config import ECG_CONFIG
-
-# =========================
-# Preprocessing functions
-# =========================
-from scipy.signal import find_peaks
-
-def normalize_signal(signal):
-    mean = np.mean(signal)
-    std = np.std(signal)
-    if std < 1e-10:
-        return np.zeros_like(signal)
-    return (signal - mean) / std
-
-def detect_r_peaks(signal, height=0.3, distance_pct=0.05):
-    normalized = normalize_signal(signal)
-    min_distance = int(len(signal) * distance_pct)
-    peaks, _ = find_peaks(normalized, height=height, distance=min_distance)
-    return peaks
-
-def align_signal(signal, target_length=140, r_peak_position=0.3):
-    normalized = normalize_signal(signal)
-    peaks = detect_r_peaks(signal)
-    if len(peaks) == 0:
-        result = np.zeros(target_length)
-        copy_len = min(len(normalized), target_length)
-        result[:copy_len] = normalized[:copy_len]
-        return result
-    main_peak = peaks[0]
-    offset = int(target_length * r_peak_position)
-    aligned = np.zeros(target_length)
-    start_idx = max(0, main_peak - offset)
-    end_idx = min(len(signal), main_peak + (target_length - offset))
-    for i in range(start_idx, end_idx):
-        target_idx = i - main_peak + offset
-        if 0 <= target_idx < target_length:
-            aligned[target_idx] = normalized[i]
-    return aligned
-
-def preprocess_ecg(df, label_col='target', target_length=140):
-    signal_cols = [col for col in df.columns if col != label_col]
-    processed = []
-    for idx in range(len(df)):
-        signal = df.iloc[idx][signal_cols].values.astype(float)
-        aligned = align_signal(signal, target_length)
-        processed.append(aligned)
-    new_cols = [f'signal_{i}' for i in range(target_length)]
-    df_processed = pd.DataFrame(processed, columns=new_cols)
-    df_processed[label_col] = df[label_col].values
-    return df_processed
 
 # =========================
 # ECG Transformer Model
@@ -246,19 +197,8 @@ if __name__ == "__main__":
         print(f"\nFinal Results (Round {final_round}):")
         print(f"  Accuracy: {final_accuracy:.2f}%")
 
-
-        # if args.dataset == "cb":
-        #     target = 75.0
-        #     status = "✓ TARGET ACHIEVED" if final_accuracy >= target else f"✗ {target - final_accuracy:.2f}% below target"
-        #     print(f"  Target: {target:.2f}% {status}")
-        # elif args.dataset == "sst2":
-        #     target = 85.0
-        #     status = "✓ TARGET ACHIEVED" if final_accuracy >= target else f"✗ {target - final_accuracy:.2f}% below target"
-        #     print(f"  Target: {target:.2f}% {status}")
-
-        # ========== NEW: CREATE TABLE AND PLOT ==========
+        # ========== CREATE TABLE AND PLOT ==========
         import matplotlib.pyplot as plt
-        import pandas as pd
         from datetime import datetime
 
         # Extract data from history
@@ -335,9 +275,6 @@ if __name__ == "__main__":
         plot_filename = f"plot_ecg_{timestamp}.png"
         plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
         print(f"✓ Plot saved to: {plot_filename}")
-
-        # Show plot (comment out if running on server without display)
-        # plt.show()
 
         print("\n" + "=" * 60)
         print("Summary Statistics:")
