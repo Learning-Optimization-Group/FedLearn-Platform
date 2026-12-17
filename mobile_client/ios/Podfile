@@ -54,5 +54,17 @@ target 'FedLearn' do
         end
       end
     end
+
+    # fmt 11.0.2 unconditionally enables FMT_USE_CONSTEVAL on Apple Clang >= 14,
+    # which triggers consteval evaluation errors on Xcode 16.4+ / Clang 17+.
+    fmt_base = File.join(installer.sandbox.root, 'fmt', 'include', 'fmt', 'base.h')
+    if File.exist?(fmt_base)
+      content = File.read(fmt_base)
+      patched = content.gsub(/#  define FMT_USE_CONSTEVAL 1\b/, '#  define FMT_USE_CONSTEVAL 0')
+      if patched != content
+        File.chmod(0644, fmt_base)
+        File.write(fmt_base, patched)
+      end
+    end
   end
 end

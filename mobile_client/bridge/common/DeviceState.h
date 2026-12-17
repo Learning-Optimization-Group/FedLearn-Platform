@@ -8,6 +8,9 @@
 // upcall, the platform layer periodically PUSHES the latest values here and FedLearnCoreModule's
 // getDeviceMetrics reads them. Decoupled, lock-guarded, no per-instance wiring.
 //
+#include <stdbool.h>
+
+#ifdef __cplusplus
 #include <string>
 
 namespace fedlearn::bridge {
@@ -26,6 +29,13 @@ PlatformDeviceState getPlatformDeviceState();
 
 }  // namespace fedlearn::bridge
 
+extern "C" {
+#endif
+
 // iOS (Swift) calls this C entry point; Android uses the JNI shim in DeviceStateJni.cpp.
-extern "C" void FedLearnCoreSetDeviceState(const char* thermalState, double batteryLevel,
-                                           bool batteryCharging);
+void FedLearnCoreSetDeviceState(const char* thermalState, double batteryLevel,
+                                bool batteryCharging);
+
+#ifdef __cplusplus
+}
+#endif
