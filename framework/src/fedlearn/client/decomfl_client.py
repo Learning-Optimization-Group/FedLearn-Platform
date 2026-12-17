@@ -4,13 +4,20 @@ DeComFL Client implementing Algorithm 4 from the paper.
 """
 
 import logging
-from abc import ABC, abstractmethod
 from collections import OrderedDict
+from typing import Dict, List, Optional, Tuple
+
 import torch
 import torch.nn as nn
-from typing import Tuple, List, Dict
+
 from .client import Client
-from fedlearn.estimators.zeroth_order import ZerothOrderEstimator
+from fedlearn.estimators.hiso import DiagonalCurvatureSketch, HiSoConfig
+from fedlearn.estimators.zeroth_order import ZerothOrderEstimator, normalize_estimator_method
+from fedlearn.security.verifiable_decomfl import (
+    VerifiableScalarSubmission,
+    clip_scalar_vector,
+    prove_scalar_vector_range,
+)
 
 log = logging.getLogger(__name__)
 
@@ -30,14 +37,18 @@ class DeComFLClient(Client):
             model: nn.Module,
             train_loader,
             smoothing_param: float = 0.001,
-            device: str = 'cpu'
+            device: str = 'cpu',
+            grad_estimate_method: str = 'forward',
+            hiso_config: Optional[HiSoConfig] = None,
     ):
         """
         Args:
             model: PyTorch model to train
             train_loader: DataLoader for training data
-            smoothing_param: μ - smoothing parameter for ZO estimation
+            smoothing_param: mu - smoothing parameter for ZO estimation
             device: Device to run on
+            grad_estimate_method: 'forward' or 'central' finite-difference estimator
+            hiso_config: Optional HiSoConfig enabling diagonal curvature scaling
         """
         # Called with each round's config before any training; raises to refuse the round. A caller holding an
         # execution contract uses it to hold the server's per-round settings to the contract.
@@ -45,29 +56,32 @@ class DeComFLClient(Client):
         self.model = model.to(device)
         self.train_loader = train_loader
         self.device = device
+        self.grad_estimate_method = normalize_estimator_method(grad_estimate_method)
 
         # Zeroth-order estimator
         self.zo_estimator = ZerothOrderEstimator(
             smoothing_param=smoothing_param,
-            device=device
+            device=device,
+            method=self.grad_estimate_method,
         )
 
         # Current model parameters (flattened)
         self.x_current = self.zo_estimator._get_flat_params(self.model)
+        self.hiso_sketch: Optional[DiagonalCurvatureSketch] = (
+            DiagonalCurvatureSketch(len(self.x_current), config=hiso_config, device=device)
+            if hiso_config is not None else None
+        )
 
         # FR-15: highest round whose averaged update has already been applied to x_current.
-        # The server advances its per-client baseline only on aggregation, but the client mutates
-        # x_current at config-fetch time — so a dropped submission makes the server re-hand an
-        # already-applied round. Tracking it here makes rebuild_model idempotent: replaying a round
-        # <= this watermark is a no-op, so an overlapping rebuild history cannot double-apply.
         self._synced_through: int = -1
 
         # For heartbeat integration
         self.grpc_client = None
 
         log.info(
-            "DeComFLClient initialised with %d parameters",
+            "DeComFLClient initialised with %d parameters (estimator=%s)",
             self.zo_estimator.get_num_params(self.model),
+            self.grad_estimate_method,
         )
 
     def set_grpc_client(self, grpc_client):
@@ -159,10 +173,33 @@ class DeComFLClient(Client):
         """Return current model parameters."""
         return self.model.state_dict()
 
+    def _ensure_hiso_sketch(self, config: Optional[dict]) -> Optional[DiagonalCurvatureSketch]:
+        """Initialize or return the active HiSo curvature sketch when enabled in config."""
+        if config and str(config.get("hiso_enabled", "0")) == "1":
+            if self.hiso_sketch is None:
+                cfg = HiSoConfig(
+                    smoothing_param=self.zo_estimator.mu,
+                    ema_beta=float(config.get("hiso_ema_beta", 0.9)),
+                    damping=float(config.get("hiso_damping", 1e-4)),
+                    scale_min=float(config.get("hiso_scale_min", 0.1)),
+                    scale_max=float(config.get("hiso_scale_max", 10.0)),
+                    power=float(config.get("hiso_power", 0.5)),
+                    estimator_method=normalize_estimator_method(
+                        config.get("grad_estimate_method", self.grad_estimate_method)
+                    ),
+                    normalize_scale=str(config.get("hiso_normalize_scale", "1")) == "1",
+                    warmup_steps=int(config.get("hiso_warmup_steps", 1)),
+                )
+                self.hiso_sketch = DiagonalCurvatureSketch(
+                    dim=len(self.x_current), config=cfg, device=self.device
+                )
+        return self.hiso_sketch
+
     def rebuild_model(
             self,
             rebuild_history: List[Dict],
-            learning_rate: float
+            learning_rate: float,
+            config: Optional[dict] = None,
     ):
         """
         Rebuild model from missed rounds.
@@ -170,20 +207,18 @@ class DeComFLClient(Client):
 
         Args:
             rebuild_history: List of {round_number, seeds, gradients}
-            learning_rate: Learning rate η
+            learning_rate: Learning rate eta
+            config: Optional round config (used when HiSo curvature sketch is active)
         """
         if not rebuild_history:
             return
 
+        sketch = self._ensure_hiso_sketch(config)
         log.debug("Rebuilding model from %d missed rounds", len(rebuild_history))
 
         for round_data in rebuild_history:
             round_num = round_data['round_number']
 
-            # FR-15: skip any round already folded into x_current. The server advances a client's
-            # baseline only when its submission is aggregated, so a dropped/straggler client is
-            # re-handed a round it already applied; replaying it here would double-apply and
-            # silently diverge the local model from the global trajectory. Idempotent by watermark.
             if round_num <= self._synced_through:
                 log.debug("Skipping already-applied rebuild round %d (synced through %d)",
                           round_num, self._synced_through)
@@ -198,25 +233,25 @@ class DeComFLClient(Client):
             # Replay each local step
             for k in range(K):
                 delta = torch.zeros_like(self.x_current)
+                scale = sketch.scale_vector(device=self.device) if sketch is not None else None
+                zs_k = []
 
                 for p in range(P):
-                    # Regenerate perturbation from seed
                     z = self.zo_estimator.generate_perturbation(
                         seeds[k][p],
                         len(self.x_current)
                     )
-
-                    # Get average gradient scalar
                     g = avg_gradients[k][p]
+                    if scale is not None:
+                        zs_k.append(z)
+                        delta += g * (scale * z)
+                    else:
+                        delta += g * z
 
-                    # Accumulate update
-                    delta += g * z
-
-                # Update model
                 self.x_current = self.x_current - (learning_rate / P) * delta
+                if sketch is not None and P > 0:
+                    sketch.update_from_zo_scalars(avg_gradients[k], zs_k, scale=scale)
 
-            # FR-15: record that this round is now folded in, so a later overlapping rebuild
-            # history (from a dropped submission) will skip it instead of re-applying.
             self._synced_through = round_num
 
         # Apply rebuilt parameters to model
@@ -242,126 +277,144 @@ class DeComFLClient(Client):
         """
         if self.round_check is not None:
             self.round_check(config)
-        # Extract config
         seeds = config.get('seeds', [])
-        K = len(seeds)  # Number of local steps
-        P = len(seeds[0]) if K > 0 else 0  # Number of perturbations
+        K = len(seeds)
+        P = len(seeds[0]) if K > 0 else 0
         eta = float(config.get('learning_rate', 0.001))
-        # FR-10: μ is server-authoritative — apply the server's smoothing_param so the ZO estimate is
-        # of the SAME smoothed function the server reconstructs (keep our default if the server omits
-        # it). A mismatched μ makes the gradient scalars derivatives of a different function.
         mu = config.get('smoothing_param')
         if mu is not None:
             self.zo_estimator.mu = float(mu)
+        method = normalize_estimator_method(config.get('grad_estimate_method', self.grad_estimate_method))
+        sketch = self._ensure_hiso_sketch(config)
+        saved_sketch_state = sketch.state_dict() if sketch is not None else None
 
-        log.debug("Starting local DeComFL training (K=%d, P=%d, mu=%s)", K, P, self.zo_estimator.mu)
+        log.debug("Starting local DeComFL training (K=%d, P=%d, mu=%s, method=%s)", K, P, self.zo_estimator.mu, method)
 
-        # Track total perturbation for in-place revert to avoid OOM
         total_perturbation = torch.zeros_like(self.x_current)
 
         gradient_scalars = []
         data_iter = iter(self.train_loader)
         total_steps = K
 
-        # Algorithm 4, Line 14: Loop over local steps k = 1, ..., K
         for k in range(K):
-            # FR-10: honour a server-driven stop between local steps. The heartbeat thread
-            # latches the server's should_stop into the gRPC client's stop Event while this
-            # loop blocks the training stub; checking it here bounds the abort latency to
-            # ~one heartbeat interval + one local step instead of the full K-step round.
-            # total_perturbation only accumulates APPLIED steps, so the revert below stays
-            # exact for a partial run; the caller sees the stop via should_stop_training()
-            # and must not submit the partial scalars (the server has stopped anyway).
             if self.grpc_client is not None and self.grpc_client.should_stop_training():
                 log.info("Server requested stop; aborting local training at step %d/%d", k, K)
                 break
 
             delta = torch.zeros_like(self.x_current)
             k_gradient_scalars = []
+            scale = sketch.scale_vector(device=self.device) if sketch is not None else None
+            zs_k = []
 
-            # Get data batch for this local step
             try:
                 batch = next(data_iter)
             except StopIteration:
                 data_iter = iter(self.train_loader)
                 batch = next(data_iter)
 
-            # Handle both tuple (standard) and unpacked batch formats
             if isinstance(batch, (tuple, list)):
                 inputs, targets = batch
             else:
-                # Batch is already unpacked (shouldn't happen with wrapper, but safe)
                 inputs, targets = batch, None
 
-            # Handle both tensor inputs (CNN/MLP) and dict inputs (LLM)
             if isinstance(inputs, dict):
-                # LLM format: move all dict values to device
                 inputs = {k: v.to(self.device) for k, v in inputs.items()}
             else:
-                # Standard format: move tensor to device
                 inputs = inputs.to(self.device)
 
             targets = targets.to(self.device)
 
-            # Update heartbeat
             if self.grpc_client:
                 self.grpc_client.update_status("training", k + 1, total_steps)
 
-            # The unperturbed loss f(x_{i,r}^k; ξ) is the SAME for all P perturbations of this
-            # local step — x and the batch are both fixed here, only z varies. Evaluate it once
-            # and reuse, as the reference implementation does: P+1 forward passes per step
-            # instead of 2P. x advances at the end of every step, so this is re-evaluated per k.
-            base_loss = self.zo_estimator.compute_base_loss(
-                self.model,
-                self.x_current,
-                inputs,
-                targets
+            base_loss = (
+                self.zo_estimator.compute_base_loss(self.model, self.x_current, inputs, targets)
+                if method == "forward"
+                else None
             )
 
-            # Algorithm 4, Line 16: Loop over perturbations p = 1, ..., P
             for p in range(P):
-                # Algorithm 4, Line 17: Generate perturbation z^k_r,p
-                z = self.zo_estimator.generate_perturbation(
-                    seeds[k][p],
-                    len(self.x_current)
-                )
+                z = self.zo_estimator.generate_perturbation(seeds[k][p], len(self.x_current))
+                pert = (scale * z) if scale is not None else z
+                if sketch is not None:
+                    zs_k.append(z)
 
-                # Algorithm 4, Line 18: Compute gradient scalar g^k_{i,r,p}
                 g = self.zo_estimator.compute_gradient_scalar(
                     self.model,
                     self.x_current,
-                    z,
+                    pert,
                     inputs,
                     targets,
-                    base_loss=base_loss
+                    base_loss=base_loss,
+                    method=method,
                 )
                 k_gradient_scalars.append(g)
+                delta += g * pert
 
-                # Algorithm 4, Line 19: Accumulate update direction
-                delta += g * z
-
-            # Algorithm 4, Line 21: Update model
             step_update = (eta / P) * delta
             self.x_current -= step_update
             total_perturbation -= step_update
+            if sketch is not None and P > 0:
+                sketch.update_from_zo_scalars(k_gradient_scalars, zs_k, scale=scale)
 
             gradient_scalars.append(k_gradient_scalars)
 
             if (k + 1) % max(1, K // 5) == 0:
                 log.debug("Completed local step %d/%d", k + 1, K)
 
-        # SECURE: Revert by mathematically reversing the exact perturbation in-place
+        # Revert both parameters and local sketch to pre-round state
         self.x_current -= total_perturbation
         self.zo_estimator._set_flat_params(self.model, self.x_current)
+        if sketch is not None and saved_sketch_state is not None:
+            sketch.load_state_dict(saved_sketch_state)
 
-        # Count training examples
         num_examples = len(self.train_loader.dataset)
 
         log.debug(
-            "Local training complete: %d local steps × %d perturbations",
+            "Local training complete: %d local steps x %d perturbations",
             len(gradient_scalars),
             len(gradient_scalars[0]) if gradient_scalars else 0,
         )
 
-        # Algorithm 4, Line 24: Return gradient scalars
         return gradient_scalars, num_examples
+
+    def fit_verifiable(
+            self,
+            parameters: OrderedDict[str, torch.Tensor],
+            config: dict,
+            *,
+            zkp_bound: int,
+            zkp_scale: int = 1_000_000,
+            scalar_clip_norm: Optional[float] = None,
+            round_index: int = 0,
+            client_id: str = "",
+    ) -> Tuple[List[List[float]], int, VerifiableScalarSubmission]:
+        """Run local ZO training and produce Pedersen range ZKPs for quantized scalars."""
+        grad_scalars, num_examples = self.fit(parameters, config)
+        if scalar_clip_norm is not None:
+            grad_scalars, _ = clip_scalar_vector(grad_scalars, float(scalar_clip_norm))
+        flat = [float(v) for row in grad_scalars for v in row]
+        max_val = zkp_bound / float(zkp_scale)
+        clamped_flat = [max(-max_val, min(max_val, v)) for v in flat]
+        P = len(grad_scalars[0]) if grad_scalars else 0
+        if P > 0:
+            grad_scalars = [clamped_flat[i:i + P] for i in range(0, len(clamped_flat), P)]
+        prefix = f"round={int(round_index)}|client={client_id}".encode()
+        bundle = prove_scalar_vector_range(
+            clamped_flat,
+            bound=int(zkp_bound),
+            scale=int(zkp_scale),
+            context_prefix=prefix,
+        )
+        submission = VerifiableScalarSubmission(
+            client_id=str(client_id),
+            round_index=int(round_index),
+            grad_scalars=grad_scalars,
+            num_examples=int(num_examples),
+            commitments=bundle.commitments,
+            proofs=bundle.proofs,
+            bound=int(zkp_bound),
+            scale=int(zkp_scale),
+            blindings=bundle.blindings,
+        )
+        return grad_scalars, num_examples, submission

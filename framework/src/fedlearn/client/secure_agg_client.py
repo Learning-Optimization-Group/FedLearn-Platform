@@ -38,15 +38,17 @@ WHAT THIS CLIENT STILL TRUSTS THE SERVER FOR
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
-import os
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 
 from fedlearn.communication.generated import fedlearn_pb2
+from fedlearn.privacy.distributed_skellam import SkellamPlan
 from fedlearn.security.key_agreement import (
     decrypt_share,
     derive_shared_key,
@@ -54,11 +56,22 @@ from fedlearn.security.key_agreement import (
     generate_keypair,
 )
 from fedlearn.security.lightsecagg import (
-    PRIME,
+    VSSCommitments,
+    VSSShare,
     aggregate_shares,
+    aggregate_vss_shares,
     csprng_uniform_mod_prime,
     mask_values,
+    open_vss_share,
+    pedersen_vss_share,
+    seal_vss_share,
     shamir_share,
+)
+from fedlearn.security.lightsecagg_coded import (
+    CodedParams,
+    CodedSecAggBridge,
+    open_coded_share,
+    seal_coded_share,
 )
 
 log = logging.getLogger(__name__)
@@ -124,6 +137,15 @@ class SecureAggregationClient:
         self._mask: torch.Tensor | None = None
         # Shares this client HOLDS, opened from the relay: dealer partition -> share vector.
         self._held: Dict[int, torch.Tensor] = {}
+        # Slice 3 Pedersen VSS & Coded/Dense bridge state
+        self._vss_commitments: VSSCommitments | None = None
+        self._vss_shares_out: Dict[int, VSSShare] = {}
+        self._vss_held: Dict[int, VSSShare] = {}
+        self._coded_bridge: CodedSecAggBridge | None = None
+        self._coded_mask: np.ndarray | None = None
+        self._coded_shares_out: np.ndarray | None = None
+        self._coded_held: Dict[int, np.ndarray] = {}
+        self._coded_meta: Dict[str, object] = {}
 
     # ---- phase 1 --------------------------------------------------------------------------
     def begin_round(
@@ -178,6 +200,13 @@ class SecureAggregationClient:
         # Real entropy via CSPRNG (os.urandom), avoiding 32-bit PRNG seed truncation inherent to torch.Generator
         self._mask = csprng_uniform_mod_prime(self._num_scalars)
         self._held = {}
+        self._vss_commitments = None
+        self._vss_shares_out = {}
+        self._vss_held = {}
+        self._coded_mask = None
+        self._coded_shares_out = None
+        self._coded_held = {}
+        self._coded_meta = {}
         return dict(self._cohort)
 
     def _locate_self(self, cohort: Dict[int, bytes]) -> int:
@@ -376,6 +405,203 @@ class SecureAggregationClient:
                 f"expected {self._num_scalars} scalars (K*P), got {len(scalars)}"
             )
         return [int(v) for v in mask_values(scalars, self._mask, scale=_QUANTIZATION_SCALE)]
+
+    # ---- Slice 3: Pedersen VSS encrypted share transport -----------------------------
+    def prepare_vss_shares(
+        self,
+        round_num: int,
+    ) -> Tuple[VSSCommitments, Dict[int, bytes]]:
+        """Generate Pedersen VSS shares + commitments for ``self._mask`` and X25519+AES-GCM seal them."""
+        self._require_round(round_num)
+        if not self._cohort:
+            raise SecureAggregationNotReady("cohort keys unavailable for VSS share sealing")
+        indices = self._holder_indices()
+        num_shares = max(len(indices), getattr(self, "_cohort_size", len(indices)))
+        shares, comms = pedersen_vss_share(
+            secret=self._mask,
+            num_shares=num_shares,
+            threshold=self._threshold,
+        )
+        self._vss_commitments = comms
+        self._vss_shares_out = shares
+        sealed: Dict[int, bytes] = {}
+        for peer, peer_key in self._cohort.items():
+            p_int = int(peer)
+            h_idx = indices[p_int]
+            if p_int == self.partition:
+                self._vss_held[self.partition] = shares[h_idx]
+                continue
+            sealed[p_int] = seal_vss_share(
+                sender_private_key=self._private,
+                recipient_public_key=bytes(peer_key),
+                share=shares[h_idx],
+                round_num=round_num,
+                sender_partition=self.partition,
+                recipient_partition=p_int,
+            )
+        return comms, sealed
+
+    def open_vss_inbound(
+        self,
+        round_num: int,
+        inbound: Dict[int, bytes],
+        dealer_commitments: Dict[int, VSSCommitments],
+    ) -> Dict[int, VSSShare]:
+        """Decrypt and Pedersen-VSS verify inbound shares, rejecting corrupted dealer shares."""
+        self._require_round(round_num)
+        my_idx = self._holder_indices()[self.partition]
+        for sender, blob in inbound.items():
+            s_int = int(sender)
+            if s_int in self._vss_held:
+                continue
+            peer_key = self._cohort.get(s_int)
+            comms = dealer_commitments.get(s_int)
+            if peer_key is None or comms is None:
+                raise SecureAggregationNotReady(
+                    f"missing public key or VSS commitments for sender partition {s_int}"
+                )
+            self._vss_held[s_int] = open_vss_share(
+                recipient_private_key=self._private,
+                sender_public_key=bytes(peer_key),
+                ciphertext=bytes(blob),
+                round_num=round_num,
+                sender_partition=s_int,
+                recipient_partition=self.partition,
+                commitments=comms,
+                expected_holder_index=my_idx,
+            )
+        return dict(self._vss_held)
+
+    def sum_vss_shares(self, round_num: int, survivors: FrozenSurvivors) -> Tuple[int, VSSShare]:
+        """Aggregate verified held VSS shares over ``survivors`` for one-shot server recovery."""
+        if not isinstance(survivors, FrozenSurvivors):
+            raise TypeError(f"sum_vss_shares needs FrozenSurvivors, got {type(survivors).__name__}")
+        self._require_round(round_num)
+        missing = sorted(set(int(p) for p in survivors) - set(self._vss_held))
+        if missing:
+            raise SecureAggregationNotReady(
+                f"round {round_num}: missing verified VSS shares from survivors {missing}"
+            )
+        my_idx = self._holder_indices()[self.partition]
+        summed = aggregate_vss_shares([self._vss_held[int(p)] for p in survivors], holder_index=my_idx)
+        return my_idx, summed
+
+    # ---- Coded LightSecAgg + Dense Tensor / Distributed Skellam bridge -----------------
+    def configure_coded_bridge(
+        self,
+        coded_params: CodedParams,
+        *,
+        scale: int = _QUANTIZATION_SCALE,
+        skellam_plan: Optional[SkellamPlan] = None,
+    ) -> CodedSecAggBridge:
+        """Attach Coded LightSecAgg (and optional Distributed Skellam) codec for dense vectors."""
+        self._coded_bridge = CodedSecAggBridge(coded_params, scale=scale, skellam_plan=skellam_plan)
+        return self._coded_bridge
+
+    def begin_local_coded_round(
+        self,
+        round_num: int,
+        partition: int,
+        cohort: Dict[int, bytes],
+        coded_params: CodedParams,
+        *,
+        scale: int = _QUANTIZATION_SCALE,
+        skellam_plan: Optional[SkellamPlan] = None,
+    ) -> bytes:
+        """Initialize coded dense-tensor round state without RPC (for local/session bridges)."""
+        self._round = int(round_num)
+        self.partition = int(partition)
+        self._cohort = {int(k): bytes(v) for k, v in cohort.items()}
+        self._cohort_closed = True
+        self._threshold = coded_params.target
+        self._cohort_size = coded_params.num_users
+        self.configure_coded_bridge(coded_params, scale=scale, skellam_plan=skellam_plan)
+        self._coded_held = {}
+        self._coded_mask = None
+        self._coded_shares_out = None
+        return self._public
+
+    def mask_dense(
+        self,
+        update: Union[OrderedDict[str, torch.Tensor], torch.Tensor, np.ndarray, Sequence[float]],
+        *,
+        round_seed: int = 0,
+        clip: bool = True,
+        rng: Optional[np.random.Generator] = None,
+    ) -> Tuple[List[int], Dict[int, bytes]]:
+        """Quantize (fixed-point or Skellam) and coded-mask a dense update, sealing shares to peers."""
+        if self._coded_bridge is None:
+            raise SecureAggregationNotReady("configure_coded_bridge() or begin_local_coded_round() required")
+        if self._round is None or self.partition is None:
+            raise SecureAggregationNotReady("client round/partition not initialized")
+        masked, shares, mask, meta = self._coded_bridge.prepare_client_upload(
+            update,
+            round_seed=round_seed,
+            clip=clip,
+            rng=rng,
+        )
+        self._num_scalars = int(masked.size)
+        self._coded_mask = mask
+        self._coded_shares_out = shares
+        self._coded_meta = meta
+
+        sorted_peers = sorted(int(p) for p in self._cohort)
+        if len(sorted_peers) != self._coded_bridge.params.num_users:
+            raise ValueError(
+                f"cohort size {len(sorted_peers)} != coded_params.num_users {self._coded_bridge.params.num_users}"
+            )
+        sealed: Dict[int, bytes] = {}
+        for j_idx, peer in enumerate(sorted_peers):
+            if peer == self.partition:
+                self._coded_held[self.partition] = shares[j_idx]
+                continue
+            sealed[peer] = seal_coded_share(
+                sender_private_key=self._private,
+                recipient_public_key=self._cohort[peer],
+                coded_share=shares[j_idx],
+                round_num=self._round,
+                sender_partition=self.partition,
+                recipient_partition=peer,
+            )
+        return [int(v) for v in masked.tolist()], sealed
+
+    def open_coded_inbound(self, round_num: int, inbound: Dict[int, bytes]) -> Dict[int, np.ndarray]:
+        """Decrypt inbound coded LightSecAgg shares from peers."""
+        self._require_round(round_num)
+        for sender, blob in inbound.items():
+            s_int = int(sender)
+            if s_int in self._coded_held:
+                continue
+            peer_key = self._cohort.get(s_int)
+            if peer_key is None:
+                raise SecureAggregationNotReady(f"missing public key for sender partition {s_int}")
+            self._coded_held[s_int] = open_coded_share(
+                recipient_private_key=self._private,
+                sender_public_key=peer_key,
+                ciphertext=bytes(blob),
+                round_num=round_num,
+                sender_partition=s_int,
+                recipient_partition=self.partition,
+            )
+        return dict(self._coded_held)
+
+    def sum_coded_shares(self, round_num: int, survivors: FrozenSurvivors) -> Tuple[int, np.ndarray]:
+        """Return ``(0_based_peer_index, summed_coded_share)`` over ``survivors``."""
+        if not isinstance(survivors, FrozenSurvivors):
+            raise TypeError(f"sum_coded_shares needs FrozenSurvivors, got {type(survivors).__name__}")
+        self._require_round(round_num)
+        if self._coded_bridge is None:
+            raise SecureAggregationNotReady("coded bridge not configured")
+        missing = sorted(set(int(p) for p in survivors) - set(self._coded_held))
+        if missing:
+            raise SecureAggregationNotReady(f"round {round_num}: missing coded shares from {missing}")
+        sorted_peers = sorted(int(p) for p in self._cohort)
+        peer_idx = sorted_peers.index(int(self.partition))
+        total = np.mod(
+            np.sum(np.stack([self._coded_held[int(p)] for p in survivors]), axis=0),
+            self._coded_bridge.params.prime,
+        )
+        return peer_idx, total
 
     # ---- phase 3b -------------------------------------------------------------------------
     def finish_round(

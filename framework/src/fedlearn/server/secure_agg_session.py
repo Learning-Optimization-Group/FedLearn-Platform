@@ -22,13 +22,28 @@ WHAT THE SERVER LEARNS, AND WHAT IT DOES NOT
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 import threading
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 
-from fedlearn.security.lightsecagg import PRIME, recover_aggregate
+from fedlearn.privacy.distributed_skellam import SkellamPlan
+from fedlearn.security.lightsecagg import (
+    PRIME,
+    VSSCommitments,
+    VSSShare,
+    aggregate_vss_commitments,
+    recover_aggregate,
+    recover_vss_aggregate,
+    verify_vss_share,
+)
+from fedlearn.security.lightsecagg_coded import (
+    CodedParams,
+    CodedSecAggBridge,
+)
 from fedlearn.security.public_key_registry import PublicKeyRegistry
 
 log = logging.getLogger(__name__)
@@ -37,34 +52,57 @@ log = logging.getLogger(__name__)
 class SecureAggregationSession:
     """State for one secure-aggregation round.
 
-    Args:
-        round_index: the server round this session belongs to.
-        threshold: Shamir reconstruction threshold — how many summed shares are needed.
-        num_scalars: ``K * P``; every masked submission and summed share must have this length,
-            checked on arrival so a malformed client fails loudly instead of corrupting a decode.
+    Supports both scalar DeComFL payloads (LightSecAgg Slice 2/3 with optional
+    Pedersen VSS verification) and dense tensor / distributed-Skellam payloads
+    via Coded LightSecAgg.
     """
 
-    def __init__(self, round_index: int, threshold: int, num_scalars: int) -> None:
+    def __init__(
+        self,
+        round_index: int,
+        threshold: int,
+        num_scalars: int,
+        *,
+        prime: int = PRIME,
+        scale: int = 1_000_000,
+        coded_params: Optional[CodedParams] = None,
+        skellam_plan: Optional[SkellamPlan] = None,
+        require_vss: bool = False,
+        round_seed: Optional[int] = None,
+    ) -> None:
         if threshold < 1:
             raise ValueError(f"threshold must be >= 1, got {threshold}")
         if num_scalars < 1:
             raise ValueError(f"num_scalars must be >= 1, got {num_scalars}")
+        if skellam_plan is not None and prime == PRIME and skellam_plan.prime != PRIME:
+            prime = skellam_plan.prime
+        if coded_params is not None and coded_params.prime != prime:
+            raise ValueError(f"coded_params.prime ({coded_params.prime}) != prime ({prime})")
 
         self.round_index = int(round_index)
         self.threshold = int(threshold)
         self.num_scalars = int(num_scalars)
+        self.prime = int(prime)
+        self.scale = int(scale)
+        self.coded_params = coded_params
+        self.skellam_plan = skellam_plan
+        self.require_vss = bool(require_vss)
+        self.round_seed = int(round_index) if round_seed is None else int(round_seed)
+        self._coded_bridge = (
+            CodedSecAggBridge(coded_params, scale=self.scale, skellam_plan=skellam_plan)
+            if coded_params is not None else None
+        )
 
         self._registry = PublicKeyRegistry()
         # (sender_partition, recipient_partition) -> sealed ciphertext the server cannot open.
         self._relayed: Dict[int, Dict[int, bytes]] = {}
         self._masked: Dict[int, torch.Tensor] = {}
         self._summed: Dict[int, torch.Tensor] = {}
+        self._vss_commitments: Dict[int, VSSCommitments] = {}
+        self._vss_summed: Dict[int, VSSShare] = {}
+        self._coded_summed: Dict[int, np.ndarray] = {}
         self._closed = False
         self._cohort_closed = False
-        # gRPC serves clients from a thread pool, so every mutator below can run concurrently.
-        # The coordinator guards its own state this way; a session holds the same kind of
-        # read-then-write state (the key registry's first-write-wins check, the close trigger)
-        # and needs the same discipline. Re-entrant because recover() calls _assert_recoverable.
         self._lock = threading.RLock()
 
     # ---- phase 1: key publication ----------------------------------------------------------
@@ -167,8 +205,43 @@ class SecureAggregationSession:
                 f"masked submission from partition {partition} has {len(elements)} elements, "
                 f"expected num_scalars = {self.num_scalars}"
             )
-        self._masked[int(partition)] = torch.tensor(list(elements), dtype=torch.int64) % PRIME
+        self._masked[int(partition)] = torch.tensor(list(elements), dtype=torch.int64) % self.prime
         return sorted(self._masked)
+
+    def submit_masked_dense(
+        self,
+        partition: int,
+        elements: Union[Sequence[int], np.ndarray, torch.Tensor],
+    ) -> List[int]:
+        """Record one client's masked dense field vector (fixed-point or Skellam)."""
+        vals = elements.tolist() if isinstance(elements, (np.ndarray, torch.Tensor)) else list(elements)
+        return self.submit_masked(partition=partition, elements=vals)
+
+    def publish_vss_commitments(
+        self,
+        partition: int,
+        commitments: Union[VSSCommitments, bytes],
+    ) -> None:
+        """Record a dealer's public Pedersen VSS commitments for Slice 3 verification."""
+        parsed = commitments if isinstance(commitments, VSSCommitments) else VSSCommitments.from_bytes(commitments)
+        if parsed.threshold != self.threshold:
+            raise ValueError(
+                f"VSS threshold {parsed.threshold} from partition {partition} != session threshold {self.threshold}"
+            )
+        if parsed.num_elements != self.num_scalars:
+            raise ValueError(
+                f"VSS element count {parsed.num_elements} from partition {partition} != num_scalars {self.num_scalars}"
+            )
+        with self._lock:
+            existing = self._vss_commitments.get(int(partition))
+            if existing is not None and existing != parsed:
+                raise ValueError(f"partition {partition} attempted to replace its VSS commitments")
+            self._vss_commitments[int(partition)] = parsed
+
+    def vss_commitments(self) -> Dict[int, VSSCommitments]:
+        """Snapshot of dealer partition -> VSSCommitments."""
+        with self._lock:
+            return dict(self._vss_commitments)
 
     @property
     def survivors(self) -> List[int]:
@@ -253,26 +326,75 @@ class SecureAggregationSession:
             )
         with self._lock:
             self._summed[int(holder_index)] = (
-                torch.tensor(list(share), dtype=torch.int64) % PRIME
+                torch.tensor(list(share), dtype=torch.int64) % self.prime
             )
             return max(0, self.threshold - len(self._summed))
+
+    def submit_vss_summed_share(
+        self,
+        holder_index: int,
+        share: Union[VSSShare, bytes],
+    ) -> int:
+        """Verify and record one holder's Pedersen-VSS summed share over frozen survivors."""
+        parsed = share if isinstance(share, VSSShare) else VSSShare.from_bytes(share)
+        with self._lock:
+            if not self._closed:
+                raise ValueError(
+                    f"round {self.round_index}: submissions must be closed before verifying summed VSS shares"
+                )
+            if parsed.holder_index != int(holder_index):
+                raise ValueError(
+                    f"VSSShare holder_index {parsed.holder_index} != expected {holder_index}"
+                )
+            missing_comms = [p for p in self.survivors if p not in self._vss_commitments]
+            if missing_comms:
+                raise ValueError(
+                    f"missing VSS commitments for surviving dealer(s): {missing_comms}"
+                )
+            agg_commit = aggregate_vss_commitments([self._vss_commitments[p] for p in self.survivors])
+            if not verify_vss_share(parsed, agg_commit, holder_index=int(holder_index)):
+                raise ValueError(
+                    f"summed VSS share from holder {holder_index} failed Pedersen commitment verification"
+                )
+            self._vss_summed[int(holder_index)] = parsed
+            return max(0, self.threshold - len(self._vss_summed))
+
+    def submit_coded_summed_share(
+        self,
+        holder_index: int,
+        coded_share: Union[Sequence[int], np.ndarray, torch.Tensor],
+    ) -> int:
+        """Record one peer's summed Coded LightSecAgg share (0-based peer index)."""
+        if self.coded_params is None:
+            raise ValueError("submit_coded_summed_share requires coded_params on the session")
+        expected_len = self.coded_params.piece_length(self.num_scalars)
+        arr = (
+            coded_share.detach().cpu().numpy().astype(np.int64)
+            if isinstance(coded_share, torch.Tensor)
+            else np.asarray(coded_share, dtype=np.int64).reshape(-1)
+        )
+        if arr.size != expected_len:
+            raise ValueError(
+                f"coded summed share from peer {holder_index} has {arr.size} elements, expected {expected_len}"
+            )
+        with self._lock:
+            self._coded_summed[int(holder_index)] = np.mod(arr, self.prime)
+            return max(0, self.coded_params.target - len(self._coded_summed))
 
     # ---- recovery ----------------------------------------------------------------------------
     def ready(self) -> bool:
         """True once enough summed shares are in to decode."""
         with self._lock:
-            return len(self._summed) >= self.threshold and bool(self._masked)
+            if not self._masked:
+                return False
+            if self.coded_params is not None and self._coded_summed:
+                return len(self._coded_summed) >= self.coded_params.target
+            if self.require_vss or self._vss_summed:
+                return len(self._vss_summed) >= self.threshold
+            return len(self._summed) >= self.threshold
 
     def recovery_inputs(self):
-        """``(masked_values, summed_shares)`` in the shape the strategy's secure path expects.
-
-        Returned as copies of the stored tensors' references in a fresh list/dict so a caller
-        cannot mutate the session's state, and so the strategy never reaches into it.
-
-        Raises:
-            ValueError: if the round is not yet recoverable — the same preconditions as
-                :meth:`recover`, checked here so a caller cannot build a half-valid input set.
-        """
+        """``(masked_values, summed_shares)`` in the shape the strategy's secure path expects."""
         with self._lock:
             self._assert_recoverable()
             return [self._masked[p] for p in self.survivors], dict(self._summed)
@@ -286,29 +408,88 @@ class SecureAggregationSession:
             )
         if not self._masked:
             raise ValueError(f"round {self.round_index}: no masked submissions to aggregate")
+        if self.coded_params is not None and self._coded_summed:
+            if len(self._coded_summed) < self.coded_params.target:
+                raise ValueError(
+                    f"round {self.round_index}: have {len(self._coded_summed)} coded shares, "
+                    f"target is {self.coded_params.target}"
+                )
+            return
+        if self.require_vss or self._vss_summed:
+            if len(self._vss_summed) < self.threshold:
+                raise ValueError(
+                    f"round {self.round_index}: have {len(self._vss_summed)} VSS summed shares, "
+                    f"threshold is {self.threshold}"
+                )
+            return
         if len(self._summed) < self.threshold:
             raise ValueError(
                 f"round {self.round_index}: have {len(self._summed)} summed shares, "
                 f"threshold is {self.threshold}"
             )
 
+    def recover_vss(self) -> torch.Tensor:
+        """Recover the plaintext sum using verified Pedersen VSS summed shares."""
+        with self._lock:
+            self._assert_recoverable()
+            survivor_comms = [self._vss_commitments[p] for p in self.survivors]
+            return recover_vss_aggregate(
+                masked_values=[self._masked[p] for p in self.survivors],
+                summed_shares=self._vss_summed,
+                dealer_commitments=survivor_comms,
+                threshold=self.threshold,
+                scale=self.scale,
+                prime=self.prime,
+            )
+
+    def recover_dense(
+        self,
+        *,
+        average: bool = False,
+        template: Optional[OrderedDict[str, torch.Tensor]] = None,
+    ) -> Union[torch.Tensor, OrderedDict[str, torch.Tensor]]:
+        """Recover dense tensor or state_dict sum/mean using Coded LightSecAgg + optional Skellam."""
+        with self._lock:
+            self._assert_recoverable()
+            masked_list = [self._masked[p] for p in self.survivors]
+            if self._coded_bridge is not None and self._coded_summed:
+                return self._coded_bridge.recover_sum(
+                    masked_values=masked_list,
+                    summed_shares=self._coded_summed,
+                    length=self.num_scalars,
+                    round_seed=self.round_seed,
+                    num_clients=len(masked_list),
+                    average=average,
+                    template=template,
+                )
+            raw_sum = self.recover()
+            if average and masked_list:
+                raw_sum = raw_sum / float(len(masked_list))
+            if template is None:
+                return raw_sum
+            out: OrderedDict[str, torch.Tensor] = OrderedDict()
+            offset = 0
+            for key, ref in template.items():
+                n_elem = ref.numel()
+                out[key] = raw_sum[offset:offset + n_elem].reshape(ref.shape).clone()
+                offset += n_elem
+            return out
+
     def recover(self) -> torch.Tensor:
-        """The plaintext sum over the surviving clients, as float32.
-
-        One Lagrange interpolation regardless of how many clients dropped — the LightSecAgg
-        property. The server never holds an individual client's mask or contribution.
-
-        Raises:
-            ValueError: if fewer than ``threshold`` summed shares have arrived, or no masked
-                submissions have.
-        """
-        self._assert_recoverable()
-        log.info(
-            "Secure aggregation round %d: recovering over %d survivors from %d summed shares",
-            self.round_index, len(self._masked), len(self._summed),
-        )
-        return recover_aggregate(
-            masked_values=[self._masked[p] for p in self.survivors],
-            summed_shares=self._summed,
-            threshold=self.threshold,
-        )
+        """The plaintext sum over the surviving clients, as float32."""
+        with self._lock:
+            self._assert_recoverable()
+            if self.coded_params is not None and self._coded_summed:
+                return self.recover_dense(average=False)  # type: ignore[return-value]
+            if self.require_vss or self._vss_summed:
+                return self.recover_vss()
+            log.info(
+                "Secure aggregation round %d: recovering over %d survivors from %d summed shares",
+                self.round_index, len(self._masked), len(self._summed),
+            )
+            return recover_aggregate(
+                masked_values=[self._masked[p] for p in self.survivors],
+                summed_shares=self._summed,
+                threshold=self.threshold,
+                scale=self.scale,
+            )
