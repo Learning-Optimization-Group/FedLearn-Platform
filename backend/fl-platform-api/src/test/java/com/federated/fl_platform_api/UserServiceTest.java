@@ -66,7 +66,7 @@ class UserServiceTest {
         verify(orgMembershipRepository).save(membershipCaptor.capture());
         assertEquals(ProjectService.DEFAULT_ORG_ID, membershipCaptor.getValue().getOrgId());
         assertEquals(42L, membershipCaptor.getValue().getUserId());
-        assertEquals(OrgRole.MEMBER, membershipCaptor.getValue().getRole());
+        assertEquals(OrgRole.MEMBER, membershipCaptor.getValue().getOrgRole());
     }
 
     @Test
