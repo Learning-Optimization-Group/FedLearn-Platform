@@ -105,16 +105,16 @@ MODULES_SPEC: List[Dict[str, str]] = [
     {
         "id": "M4",
         "domain": "Domain III · Aggregation, Async & Scale",
-        "title": "Async & Heterogeneity-Aware Server Strategies",
-        "paths": "framework/src/fedlearn/server/, simulation/",
-        "interfaces": "FedBuffStrategy, SCAFFOLDStrategy, FedNovaStrategy, FedAvg, FedProx, FedOpt, SimulatedFederation",
+        "title": "Network Protocol, FedBuff Async & Runtime Hardening",
+        "paths": "framework/src/fedlearn/client/, server/, communication/, fl-runtime/",
+        "interfaces": "FedBuffStrategy, SCAFFOLDStrategy, FedNovaStrategy, safetensors wire, fl_server.py, client.py, recipes.py",
     },
     {
         "id": "M5",
         "domain": "Domain III · Aggregation, Async & Scale",
-        "title": "Executable FL Runtime & 9-Recipe Catalog",
-        "paths": "fl-runtime/",
-        "interfaces": "fl_server.py, client.py, recipes.py (--describe), TRAINING_ARMS (FULL/FROZEN_HEAD/OVA_LP)",
+        "title": "Full-Stack DP & Robust Aggregation API/UI",
+        "paths": "backend/fl-platform-api/, frontend/src/, fedlearn-desktop/",
+        "interfaces": "DP/Robust project config DTOs, Ledger strategy controls, Desktop training orchestrator",
     },
     {
         "id": "M6",

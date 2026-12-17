@@ -115,6 +115,10 @@ check_local_template_and_tools() {
         local required_patterns=(
             "__FEDLEARN_DOMAIN__"
             "Strict-Transport-Security"
+            "Content-Security-Policy"
+            "Referrer-Policy"
+            "Permissions-Policy"
+            "X-Content-Type-Options"
             "try_files \$uri \$uri/ /index.html;"
             "location /api/"
             "location /ws-logs"
@@ -199,6 +203,13 @@ check_2_https_hsts_wss() {
         else
             log_fail "HTTPS :443 response missing Strict-Transport-Security max-age=31536000"
         fi
+        for hdr in "content-security-policy" "referrer-policy" "permissions-policy" "x-content-type-options"; do
+            if printf '%s\n' "$headers" | grep -qi "^${hdr}:"; then
+                log_pass "HTTPS :443 serves security header: ${hdr}"
+            else
+                log_fail "HTTPS :443 response missing security header: ${hdr}"
+            fi
+        done
     else
         log_fail "HTTPS GET/HEAD failed on https://$HOST/"
     fi
