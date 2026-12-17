@@ -148,6 +148,17 @@ function isShapedLikeCertificatePem(val: unknown): boolean {
   return val.startsWith('-----BEGIN CERTIFICATE-----') && val.trimEnd().endsWith('-----END CERTIFICATE-----');
 }
 
+function isValidServerCertFingerprint(val: unknown): boolean {
+  if (val === undefined || val === null || val === '') {
+    return true;
+  }
+  if (typeof val !== 'string' || val.length > MAX_STRING_LENGTH) {
+    console.error('[Preload:Validation] Server certificate fingerprint is not a bounded string');
+    return false;
+  }
+  return /^[0-9a-fA-F]{64}$/.test(val.replace(/[:\s]/g, ''));
+}
+
 // ========== Secure API exposed to Renderer ==========
 
 export interface TrainingConfigInput {
@@ -161,9 +172,10 @@ export interface TrainingConfigInput {
   connectionToken?: string;
   strategy?: string;
   trainingArm?: string;
-  // Server trust from the connection payload: whether to dial TLS, and the certificate to verify the server with.
+  // Server trust from the connection payload: whether to dial TLS, and the certificate + optional SHA-256 fingerprint to verify the server with.
   grpcTls?: boolean | null;
   grpcServerCertPem?: string | null;
+  grpcServerCertFingerprint?: string | null;
   // Execution contract v1 from the connection payload: the active run, its contract state and, when READY, the
   // contract as ProtoJSON.
   runId?: string | null;
@@ -247,6 +259,9 @@ contextBridge.exposeInMainWorld('fedLearnAPI', {
     if (!isShapedLikeCertificatePem(config.grpcServerCertPem)) {
       return { success: false, error: 'Invalid server certificate' };
     }
+    if (!isValidServerCertFingerprint(config.grpcServerCertFingerprint)) {
+      return { success: false, error: 'Invalid server certificate fingerprint' };
+    }
     // Main validates the contract fully and writes it to a file; reject what cannot be what the backend sent.
     if (config.runId !== undefined && config.runId !== null
         && (typeof config.runId !== 'string' || !RUN_ID.test(config.runId))) {
@@ -275,6 +290,7 @@ contextBridge.exposeInMainWorld('fedLearnAPI', {
       trainingArm: config.trainingArm,
       grpcTls: config.grpcTls ?? undefined,
       grpcServerCertPem: config.grpcServerCertPem ?? undefined,
+      grpcServerCertFingerprint: config.grpcServerCertFingerprint ?? undefined,
       runId: config.runId ?? undefined,
       contractState: config.contractState ?? undefined,
       executionContract: config.executionContract ?? undefined,

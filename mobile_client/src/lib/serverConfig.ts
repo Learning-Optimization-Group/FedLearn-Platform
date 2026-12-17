@@ -19,12 +19,12 @@ function transition<T>(action: () => Promise<T>): Promise<T> {
   return result;
 }
 
-// The committed EC2 demo backend (frontend .env.ec2demo → VITE_PROXY_TARGET). The mobile restClient
-// calls absolute `/api/...` paths, so the base URL is the host root (no `/api` suffix).
-// Keep this an https origin: release builds enforce TLS-only (network_security_config.xml), so a
-// plaintext default would fail there anyway. For a local demo, point a DEBUG build at the LAN
-// host once via the in-app Settings screen — it persists to storage; never commit a LAN IP here.
-export const DEFAULT_BASE_URL = 'https://fedlearn.duckdns.org';
+// Placeholder default HTTPS backend origin. The mobile restClient calls absolute `/api/...` paths,
+// so the base URL is the host root (no `/api` suffix). Keep this an https origin: release builds
+// enforce TLS-only (network_security_config.xml), so a plaintext default would fail there anyway.
+// Point DEBUG or deployed builds at the real backend via the in-app Settings screen — it persists
+// to encrypted storage; never commit a LAN IP or private deployment host here.
+export const DEFAULT_BASE_URL = 'https://api.example.com';
 
 /** Trim, drop any trailing slash, and require an http(s) origin. Throws on invalid input. */
 export function normalizeBaseUrl(raw: string): string {

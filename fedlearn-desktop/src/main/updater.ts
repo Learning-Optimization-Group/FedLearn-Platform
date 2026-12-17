@@ -1,7 +1,7 @@
 import { autoUpdater } from 'electron-updater';
 import log from 'electron-log';
 import { app, BrowserWindow } from 'electron';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as path from 'path';
 
 // autoUpdater is a process-wide singleton. createWindow() can run more than once
@@ -11,7 +11,16 @@ import * as path from 'path';
 let updaterInitialized = false;
 let activeWindow: BrowserWindow | null = null;
 
-function isTrustedPackagedBuild(): boolean {
+/**
+ * Returns true only for packaged builds whose binary signature can be trusted
+ * for automatic update download/installation:
+ *   - Unpackaged dev runs always return false.
+ *   - Explicit opt-in via FEDLEARN_ALLOW_UNSIGNED_UPDATES=1 enables packaged builds.
+ *   - macOS requires a valid strict deep signature from a Developer ID Application
+ *     authority (rejecting ad-hoc signatures).
+ *   - Windows and Linux fail closed unless FEDLEARN_ALLOW_UNSIGNED_UPDATES=1.
+ */
+export function isTrustedPackagedBuild(): boolean {
   if (!app?.isPackaged) {
     return false;
   }
@@ -20,16 +29,30 @@ function isTrustedPackagedBuild(): boolean {
   }
   if (process.platform === 'darwin') {
     try {
+      if (!process.resourcesPath) {
+        return false;
+      }
       const bundlePath = path.resolve(process.resourcesPath, '..', '..');
       execFileSync('codesign', ['--verify', '--deep', '--strict', bundlePath], {
         stdio: 'ignore',
       });
-      return true;
+      const details = spawnSync('codesign', ['-dv', '--verbose=2', bundlePath], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      if (details.status !== 0) {
+        return false;
+      }
+      const output = `${details.stdout ?? ''}\n${details.stderr ?? ''}`;
+      return (
+        output.includes('Authority=Developer ID Application') &&
+        !output.includes('Signature=adhoc')
+      );
     } catch {
       return false;
     }
   }
-  return true;
+  return false;
 }
 
 function sendToWindow(channel: string, ...args: unknown[]) {

@@ -36,7 +36,7 @@ function stubAdapter(status: number) {
 describe('isAuthHandshakeRequest', () => {
   it('matches the login endpoint and the /auth/me probe on any host', () => {
     expect(isAuthHandshakeRequest('http://localhost:8081/api/auth/login')).toBe(true);
-    expect(isAuthHandshakeRequest('https://fedlearn.duckdns.org/api/auth/me')).toBe(true);
+    expect(isAuthHandshakeRequest('https://api.example.com/api/auth/me')).toBe(true);
   });
 
   it('does not match other authenticated endpoints', () => {

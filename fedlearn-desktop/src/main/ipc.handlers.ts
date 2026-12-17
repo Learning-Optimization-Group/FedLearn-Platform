@@ -32,6 +32,7 @@ import { ClientProjectService } from './client-projects.service';
 import { InferenceStreamService } from './inference-stream.service';
 import { detectHardware } from './hardware.probe';
 import { collectDeviceCapabilities } from './deviceCapabilities.collector';
+import { isTrustedPackagedBuild } from './updater';
 
 const MAX_IMAGE_BASE64_LEN = 14 * 1024 * 1024; // ~10 MB decoded
 const MAX_VECTOR_LEN = 100_000;
@@ -551,6 +552,13 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
   // ===================== Auto Updater =====================
   ipcMain.handle('updater:install', async () => {
     try {
+      if (!isTrustedPackagedBuild()) {
+        log.warn('[IPC:updater:install] Refused update install on untrusted or unpackaged build');
+        return {
+          success: false,
+          error: 'Auto-update installation is disabled on unpackaged or unsigned builds.',
+        };
+      }
       log.info('[IPC:updater:install] User requested restart to install update');
       autoUpdater.quitAndInstall();
       return { success: true };

@@ -45,6 +45,7 @@ declare global {
         trainingArm?: string;
         grpcTls?: boolean;
         grpcServerCertPem?: string;
+        grpcServerCertFingerprint?: string | null;
         runId?: string;
         contractState?: string;
         executionContract?: Record<string, unknown>;
@@ -328,6 +329,7 @@ const App: React.FC = () => {
       trainingArm?: string;
       grpcTls?: boolean;
       grpcServerCertPem?: string;
+      grpcServerCertFingerprint?: string | null;
       runId?: string;
       contractState?: string;
       executionContract?: Record<string, unknown>;
