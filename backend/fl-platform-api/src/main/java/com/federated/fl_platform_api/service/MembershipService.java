@@ -141,11 +141,7 @@ public class MembershipService {
         if (project.getOrgId() == null) {
             return false;
         }
-        List<OrganizationMembership> memberships = orgMembershipRepository.findByUserId(target.getId());
-        if (memberships.isEmpty()) {
-            return ProjectService.DEFAULT_ORG_ID.equals(project.getOrgId());
-        }
-        return memberships.stream()
+        return orgMembershipRepository.findByUserId(target.getId()).stream()
                 .anyMatch(m -> project.getOrgId().equals(m.getOrgId()));
     }
 

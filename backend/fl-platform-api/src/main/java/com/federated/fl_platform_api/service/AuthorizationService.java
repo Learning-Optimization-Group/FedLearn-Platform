@@ -158,9 +158,8 @@ public class AuthorizationService {
 
     /**
      * Off-request-thread equivalent of the {@code orgScope.allows(orgId)} gate.
-     * Mirrors {@code OrgScopeFilter}: platform admins are unrestricted; a user with no
-     * org memberships falls back to the bootstrap org, and a user with memberships sees
-     * exactly those orgs.
+     * Platform admins are unrestricted; every other user must hold an explicit
+     * membership in the project's organization (empty memberships fail closed).
      */
     private void requireOrgVisible(Project project) {
         User self = currentUser();
@@ -170,10 +169,7 @@ public class AuthorizationService {
         Set<UUID> visibleOrgIds = orgMembershipRepository.findByUserId(self.getId()).stream()
                 .map(OrganizationMembership::getOrgId)
                 .collect(Collectors.toSet());
-        if (visibleOrgIds.isEmpty()) {
-            visibleOrgIds = Set.of(ProjectService.DEFAULT_ORG_ID);
-        }
-        if (!visibleOrgIds.contains(project.getOrgId())) {
+        if (visibleOrgIds.isEmpty() || !visibleOrgIds.contains(project.getOrgId())) {
             throw new AccessDeniedException("Project is outside your organization scope");
         }
     }
