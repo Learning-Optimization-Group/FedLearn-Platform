@@ -25,7 +25,7 @@ from .histogram import (
     encode_sketch_payload,
 )
 from .model import MAX_TREE_DEPTH, _xgb, canonical, load_model, train_delta, validate_model
-from .schema import MODEL_SCHEMAS, model_schema
+from .schema import MODEL_SCHEMAS, STRATEGY_CODECS, model_schema
 
 MAX_SEND_BYTES = 8 * 1024 * 1024
 MAX_RECV_BYTES = 32 * 1024 * 1024
@@ -95,8 +95,13 @@ def run_client(args) -> int:
     contract = parse_contract(Path(args.execution_contract).read_text(), run_id=args.run_id, project_id=args.project_id)
     identifier = contract_id(contract)
     task_spec = contract_task_spec(contract)
-    if args.strategy not in ("XgbBagging", "XgbCyclic", "XgbHist") or args.training_arm != "FULL" or args.device != "cpu":
+    if args.strategy not in STRATEGY_CODECS or args.training_arm != "FULL" or args.device != "cpu":
         raise ValueError("XGBoost requires XgbBagging/XgbCyclic/XgbHist, FULL and cpu")
+    if STRATEGY_CODECS[args.strategy] != task_spec.contribution_codec:
+        raise ValueError(
+            f"strategy {args.strategy!r} requires contribution_codec {STRATEGY_CODECS[args.strategy]!r}, "
+            f"but contract specifies {task_spec.contribution_codec!r}"
+        )
 
     names = task_spec.feature_names
     custom_features = [f.strip() for f in args.feature_names.split(",")] if getattr(args, "feature_names", None) else None

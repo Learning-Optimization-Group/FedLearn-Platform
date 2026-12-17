@@ -725,10 +725,17 @@ class SplitCandidate:
 
 
 def node_totals(hist: NodeHistogram) -> tuple[float, float]:
-    """Compute total (G, H) across bins and NaNs for a node histogram (using feature 0)."""
-    g_total = sum(hist.g_bins[0]) + hist.g_nan[0]
-    h_total = sum(hist.h_bins[0]) + hist.h_nan[0]
-    return float(g_total), float(h_total)
+    """Compute total (G, H) for a node histogram; averages across features under DP to cut variance."""
+    num_features = len(hist.g_bins)
+    if num_features == 0:
+        return 0.0, 0.0
+    if hist.counts is not None:
+        g_total = sum(hist.g_bins[0]) + hist.g_nan[0]
+        h_total = sum(hist.h_bins[0]) + hist.h_nan[0]
+        return float(g_total), float(h_total)
+    g_mean = sum(sum(hist.g_bins[f]) + hist.g_nan[f] for f in range(num_features)) / float(num_features)
+    h_mean = sum(sum(hist.h_bins[f]) + hist.h_nan[f] for f in range(num_features)) / float(num_features)
+    return float(g_mean), float(h_mean)
 
 
 def find_best_split(
@@ -745,8 +752,6 @@ def find_best_split(
     if len(bin_edges) != num_features:
         raise ValueError("bin_edges length disagrees with histogram feature count")
 
-    g_parent, h_parent = node_totals(hist)
-    parent_score = _leaf_score(g_parent, h_parent, reg_lambda, reg_alpha)
     best: SplitCandidate | None = None
 
     for feat_idx in range(num_features):
@@ -759,6 +764,9 @@ def find_best_split(
         h_nan = hist.h_nan[feat_idx]
         g_nonnan_total = sum(g_row)
         h_nonnan_total = sum(h_row)
+        g_parent_f = g_nonnan_total + g_nan
+        h_parent_f = h_nonnan_total + h_nan
+        parent_score_f = _leaf_score(g_parent_f, h_parent_f, reg_lambda, reg_alpha)
         c_row = hist.counts[feat_idx] if hist.counts is not None else None
         c_nan = hist.nan_counts[feat_idx] if hist.nan_counts is not None else 0
         c_nonnan_total = sum(c_row) if c_row is not None else 0
@@ -799,7 +807,7 @@ def find_best_split(
                 gain = (
                     _leaf_score(g_l, h_l, reg_lambda, reg_alpha)
                     + _leaf_score(g_r, h_r, reg_lambda, reg_alpha)
-                    - parent_score
+                    - parent_score_f
                     - min_split_loss
                 )
                 if gain <= 1e-12:
@@ -812,8 +820,8 @@ def find_best_split(
                         threshold=float(threshold),
                         default_left=default_left,
                         gain=float(gain),
-                        g_parent=g_parent,
-                        h_parent=h_parent,
+                        g_parent=float(g_parent_f),
+                        h_parent=float(h_parent_f),
                         g_left=float(g_l),
                         h_left=float(h_l),
                         g_right=float(g_r),

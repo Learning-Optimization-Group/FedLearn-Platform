@@ -35,6 +35,11 @@ REGRESSION_OBJECTIVES = ("reg:squarederror",)
 SUPPORTED_OBJECTIVES = (BINARY_OBJECTIVE, *MULTICLASS_OBJECTIVES, *REGRESSION_OBJECTIVES)
 SUPPORTED_MISSING_POLICIES = ("reject", "allow")
 SUPPORTED_CONTRIBUTION_CODECS = ("xgboost-json-v1", "xgboost-cyclic-v1", "histogram-json-v1")
+STRATEGY_CODECS = {
+    "XgbBagging": "xgboost-json-v1",
+    "XgbCyclic": "xgboost-cyclic-v1",
+    "XgbHist": "histogram-json-v1",
+}
 
 _FORBIDDEN_FEATURE_CHARS = frozenset({",", "\n", "\r", "\t", "\x00"})
 

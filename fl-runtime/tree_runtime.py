@@ -30,7 +30,7 @@ from fedlearn.tree.model import (
     predict_model,
     validate_model,
 )
-from fedlearn.tree.schema import MODEL_SCHEMAS, SUPPORTED_OBJECTIVES, model_schema
+from fedlearn.tree.schema import MODEL_SCHEMAS, STRATEGY_CODECS, SUPPORTED_OBJECTIVES, model_schema
 from fedlearn.tree.transport import add_tree_services
 
 
@@ -243,6 +243,11 @@ def server_main() -> int:
     validate_contract(contract, project_id=args.project_id, run_id=os.environ.get("FEDLEARN_RUN_ID"))
     task_spec = contract_task_spec(contract)
 
+    if STRATEGY_CODECS[args.strategy] != task_spec.contribution_codec:
+        raise ValueError(
+            f"strategy {args.strategy!r} requires contribution_codec {STRATEGY_CODECS[args.strategy]!r}, "
+            f"but contract specifies {task_spec.contribution_codec!r}"
+        )
     if args.model_name == "custom":
         expected_names = _resolve_feature_names(args, allow_from_model=True, model_features=task_spec.feature_names)
     else:
