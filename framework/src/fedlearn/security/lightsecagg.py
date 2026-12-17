@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 import secrets
+import threading
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -240,19 +241,21 @@ class VSSVerificationError(ValueError):
 
 
 _VSS_BASIS_CACHE: List[Tuple[int, int]] = [P256_G]
+_VSS_BASIS_LOCK = threading.Lock()
 
 
 def _vss_generators(num_slots: int) -> List[Tuple[int, int]]:
     """Return ``num_slots`` independent nothing-up-my-sleeve P-256 generators."""
-    while len(_VSS_BASIS_CACHE) < num_slots:
-        idx = len(_VSS_BASIS_CACHE)
-        tag = f"fedlearn/lightsecagg/vss-gen/v1|{idx}|".encode()
-        pt = _derive_generator_point(tag)
-        while pt == P256_H or pt in _VSS_BASIS_CACHE:
-            tag = tag + b"x"
+    with _VSS_BASIS_LOCK:
+        while len(_VSS_BASIS_CACHE) < num_slots:
+            idx = len(_VSS_BASIS_CACHE)
+            tag = f"fedlearn/lightsecagg/vss-gen/v1|{idx}|".encode()
             pt = _derive_generator_point(tag)
-        _VSS_BASIS_CACHE.append(pt)
-    return _VSS_BASIS_CACHE[:num_slots]
+            while pt == P256_H or pt in _VSS_BASIS_CACHE:
+                tag = tag + b"x"
+                pt = _derive_generator_point(tag)
+            _VSS_BASIS_CACHE.append(pt)
+        return list(_VSS_BASIS_CACHE[:num_slots])
 
 
 def _jac_equal_jac(p1: Tuple[int, int, int], p2: Tuple[int, int, int]) -> bool:

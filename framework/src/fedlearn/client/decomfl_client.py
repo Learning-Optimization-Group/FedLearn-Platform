@@ -415,5 +415,6 @@ class DeComFLClient(Client):
             proofs=bundle.proofs,
             bound=int(zkp_bound),
             scale=int(zkp_scale),
+            blindings=bundle.blindings,
         )
         return grad_scalars, num_examples, submission

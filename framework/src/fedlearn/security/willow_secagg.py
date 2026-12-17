@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import hashlib
 import math
 import os
+import threading
 import time
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -106,15 +107,17 @@ class _NegacyclicNTT:
 
 
 _NTT_CACHE: Dict[Tuple[int, int], _NegacyclicNTT] = {}
+_NTT_CACHE_LOCK = threading.Lock()
 
 
 def _get_ntt(ring_dim: int, prime: int) -> _NegacyclicNTT:
     key = (int(ring_dim), int(prime))
-    ntt = _NTT_CACHE.get(key)
-    if ntt is None:
-        ntt = _NegacyclicNTT(ring_dim, prime)
-        _NTT_CACHE[key] = ntt
-    return ntt
+    with _NTT_CACHE_LOCK:
+        ntt = _NTT_CACHE.get(key)
+        if ntt is None:
+            ntt = _NegacyclicNTT(ring_dim, prime)
+            _NTT_CACHE[key] = ntt
+        return ntt
 
 
 def _prg_uniform_mod_q(seed: bytes, length: int, prime: int) -> np.ndarray:

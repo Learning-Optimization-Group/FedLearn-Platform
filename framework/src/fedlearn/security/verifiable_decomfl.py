@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import hashlib
 import math
 import secrets
+import threading
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -261,14 +262,16 @@ def _build_fixed_table(pt: Tuple[int, int]) -> List[List[Optional[Tuple[int, int
 
 
 _FIXED_TABLES: Dict[Tuple[int, int], List[List[Optional[Tuple[int, int]]]]] = {}
+_FIXED_TABLES_LOCK = threading.Lock()
 
 
 def _get_fixed_table(pt: Tuple[int, int]) -> List[List[Optional[Tuple[int, int]]]]:
-    tbl = _FIXED_TABLES.get(pt)
-    if tbl is None:
-        tbl = _build_fixed_table(pt)
-        _FIXED_TABLES[pt] = tbl
-    return tbl
+    with _FIXED_TABLES_LOCK:
+        tbl = _FIXED_TABLES.get(pt)
+        if tbl is None:
+            tbl = _build_fixed_table(pt)
+            _FIXED_TABLES[pt] = tbl
+        return tbl
 
 
 def _mul_fixed_jac(scalar: int, pt: Tuple[int, int]) -> Tuple[int, int, int]:
@@ -395,6 +398,7 @@ class VerifiableScalarSubmission:
     proofs: Tuple[PedersenRangeProof, ...]
     bound: int
     scale: int = 1_000_000
+    blindings: Optional[Tuple[int, ...]] = None
 
 
 def pedersen_commit(value: int, blinding: Optional[int], bound: int) -> Tuple[bytes, int]:
@@ -404,11 +408,15 @@ def pedersen_commit(value: int, blinding: Optional[int], bound: int) -> Tuple[by
     """
     if bound < 0:
         raise ValueError(f"bound must be >= 0, got {bound}")
-    r = (secrets.randbelow(P256_N - 1) + 1) if blinding is None else (int(blinding) % P256_N)
+    if blinding is None:
+        r = secrets.randbelow(P256_N - 1) + 1
+    else:
+        r = int(blinding) % P256_N
+        if r == 0:
+            raise ValueError("blinding must be non-zero modulo P256_N")
     v_shift = (int(value) + int(bound)) % P256_N
     pt = _to_affine(_mul_comb_gh(v_shift, r))
     if pt is None:
-        # Degenerate zero point occurs only for adversarial value=-bound, r=0.
         raise ValueError("commitment evaluated to point at infinity; choose non-zero blinding")
     return point_to_bytes(pt), r
 
@@ -575,6 +583,8 @@ def prove_scalar_range(
     B = int(bound)
     if B < 0:
         raise ValueError(f"bound must be >= 0, got {B}")
+    if blinding is not None and (int(blinding) % P256_N) == 0:
+        raise ValueError("blinding must be non-zero modulo P256_N")
     if not (-B <= s <= B):
         raise ValueError(f"scalar {s} is outside [-{B}, {B}]")
     m = max(1, (2 * B).bit_length())
@@ -784,9 +794,13 @@ def verify_verifiable_submission(
     *,
     context_prefix: Optional[bytes] = None,
 ) -> bool:
-    """Verify a client's scalar submission: finiteness, range proofs, and quantized bounds."""
+    """Verify a client's scalar submission: shapes, finiteness, range proofs, and openings."""
+    if submission.bound < 0 or submission.scale <= 0:
+        return False
     flat = [float(v) for row in submission.grad_scalars for v in row]
     if not flat or not all(math.isfinite(v) for v in flat):
+        return False
+    if len(submission.commitments) != len(flat) or len(submission.proofs) != len(flat):
         return False
     prefix = (
         f"round={submission.round_index}|client={submission.client_id}".encode()
@@ -798,6 +812,17 @@ def verify_verifiable_submission(
     max_float_bound = submission.bound / float(submission.scale)
     if any(abs(v) > max_float_bound + 0.5 / float(submission.scale) for v in flat):
         return False
+    if submission.blindings is not None:
+        if len(submission.blindings) != len(flat):
+            return False
+        for c_bytes, v, r in zip(submission.commitments, flat, submission.blindings):
+            if (int(r) % P256_N) == 0:
+                return False
+            q_val = int(round(v * submission.scale))
+            if not (-submission.bound <= q_val <= submission.bound):
+                return False
+            if not verify_pedersen_opening(c_bytes, q_val, int(r), submission.bound):
+                return False
     return True
 
 
