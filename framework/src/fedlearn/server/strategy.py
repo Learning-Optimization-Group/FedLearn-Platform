@@ -1,4 +1,3 @@
-import inspect
 import logging
 import math
 from abc import ABC, abstractmethod
@@ -371,9 +370,7 @@ class FedLoRA(Strategy):
             )
             if self.subspace_dim is not None:
                 from fedlearn.privacy.subspace_dp import subspace_dp_aggregate
-                subspace_kwargs = {}
-                if "csprng_noise" in inspect.signature(subspace_dp_aggregate).parameters:
-                    subspace_kwargs["csprng_noise"] = self.csprng_noise
+                subspace_kwargs = {"csprng_noise": self.csprng_noise}
                 aggregated = subspace_dp_aggregate(
                     results,
                     global_params=self._global,
@@ -666,9 +663,7 @@ class DPFedAvg(FedAvg):
             )
             if self.subspace_dim is not None:
                 from fedlearn.privacy.subspace_dp import subspace_dp_aggregate
-                subspace_kwargs = {}
-                if "csprng_noise" in inspect.signature(subspace_dp_aggregate).parameters:
-                    subspace_kwargs["csprng_noise"] = self.csprng_noise
+                subspace_kwargs = {"csprng_noise": self.csprng_noise}
                 aggregated = subspace_dp_aggregate(
                     results,
                     global_params=self._global,
