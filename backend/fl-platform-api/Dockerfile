@@ -47,6 +47,20 @@ COPY <<'EOF' /app/entrypoint.sh
 #!/bin/sh
 set -eu
 
+# Percent-decode URL userinfo (RFC 3986) so passwords containing @ : / % authenticate.
+urldecode() {
+  printf '%s' "$1" | awk '
+    BEGIN { for (i = 1; i < 256; i++) hex[sprintf("%02X", i)] = sprintf("%c", i) }
+    {
+      s = $0; out = ""
+      while (match(s, /%[0-9A-Fa-f][0-9A-Fa-f]/)) {
+        out = out substr(s, 1, RSTART - 1) hex[toupper(substr(s, RSTART + 1, 2))]
+        s = substr(s, RSTART + 3)
+      }
+      printf "%s", out s
+    }'
+}
+
 if [ -n "${DATABASE_URL:-}" ]; then
   raw_url="$DATABASE_URL"
   case "$raw_url" in
@@ -59,18 +73,20 @@ if [ -n "${DATABASE_URL:-}" ]; then
       ;;
   esac
 
-  case "$rest" in
+  base="${rest%%\?*}"
+  if [ "$base" != "$rest" ]; then
+    query="?${rest#*\?}"
+  else
+    query=""
+  fi
+  case "$base" in
     */*)
-      authority="${rest%%/*}"
-      path_and_query="/${rest#*/}"
-      ;;
-    *\?*)
-      authority="${rest%%\?*}"
-      path_and_query="?${rest#*\?}"
+      authority="${base%%/*}"
+      path_and_query="/${base#*/}${query}"
       ;;
     *)
-      authority="$rest"
-      path_and_query=""
+      authority="$base"
+      path_and_query="${query}"
       ;;
   esac
 
@@ -80,11 +96,11 @@ if [ -n "${DATABASE_URL:-}" ]; then
       hostport="${authority##*@}"
       case "$userinfo" in
         *:*)
-          db_user="${userinfo%%:*}"
-          db_pass="${userinfo#*:}"
+          db_user="$(urldecode "${userinfo%%:*}")"
+          db_pass="$(urldecode "${userinfo#*:}")"
           ;;
         *)
-          db_user="$userinfo"
+          db_user="$(urldecode "$userinfo")"
           db_pass=""
           ;;
       esac
