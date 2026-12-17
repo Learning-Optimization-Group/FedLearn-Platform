@@ -1626,6 +1626,9 @@ def run_training(args, recovery=None, resolved_device=None, stop_event=None):
 
         print(f"{'='*60}\n")
 
+        # Sample while this round's work is still on the device; reporting happens after training ends.
+        round_gpu_utilization = _sample_server_gpu_utilization()
+
         # Clear GPU memory after evaluation
         memory_guard_mod.maybe_empty_cache()
 
@@ -1664,7 +1667,7 @@ def run_training(args, recovery=None, resolved_device=None, stop_event=None):
         ))
         round_clock["last"] = _now
 
-        metrics = {"accuracy": accuracy}
+        metrics = {"accuracy": accuracy, "gpu_utilization": round_gpu_utilization}
         if nih_metrics is not None:
             metrics.update({key: value for key, value in nih_metrics.items() if key != "accuracy"})
         return avg_loss, metrics
@@ -1838,7 +1841,7 @@ def run_training(args, recovery=None, resolved_device=None, stop_event=None):
                 "serverRound": r,
                 "loss": float(metrics.get("loss", 0.0)),
                 "accuracy": decimal_accuracy,
-                "gpuUtilization": _sample_server_gpu_utilization(),
+                "gpuUtilization": float(metrics.get("gpu_utilization", 0.0)),
                 "timeDataLoadingS": timings.get("time_data_loading_s"),
                 "timeForwardBackwardS": timings.get("time_forward_backward_s"),
                 "timeOptimizerStepS": timings.get("time_optimizer_step_s"),
