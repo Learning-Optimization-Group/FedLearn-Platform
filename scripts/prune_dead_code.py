@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -15,7 +16,6 @@ ARTIFACT_SUFFIXES = frozenset({".pkl", ".png", ".pth", ".csv", ".npz"})
 
 ARCHIVE_MANIFEST_PATHS: Tuple[str, ...] = (
     "framework/test.desc",
-    "fl-runtime/models.py",
     "fl-runtime/architecture",
     "fl-runtime/run_clients.sh",
     "fl-runtime/benchmarks_persistent_worker.py",
@@ -74,21 +74,61 @@ def _discover_example_artifacts(repo_root: Path, covered_dirs: Iterable[Path]) -
     return found
 
 
-def _count_java_references(repo_root: Path, target_rel: str) -> int:
-    src_root = repo_root / "backend" / "fl-platform-api" / "src"
-    if not src_root.is_dir():
-        return 0
+_LIVE_SCAN_SUFFIXES = frozenset({".py", ".sh", ".java", ".yml", ".yaml", ".ts", ".tsx", ".gradle"})
+_SKIP_SCAN_PARTS = frozenset({
+    ".git", ".venv", "node_modules", "build", "dist", "research",
+    "__pycache__", ".gradle", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+})
+
+
+def _collect_live_sources(
+    repo_root: Path, manifest_paths: Iterable[str]
+) -> List[Tuple[Path, str]]:
+    """Read non-manifest live source, test, and CI files once with pruned directory traversal."""
+    excluded = {(repo_root / p).resolve() for p in manifest_paths}
+    excluded.add(Path(__file__).resolve())
+    corpus: List[Tuple[Path, str]] = []
+    for root_name in (".github", "backend", "frontend", "framework", "fl-runtime", "client-docker", "fedlearn-desktop", "scripts"):
+        root = repo_root / root_name
+        if not root.exists():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_SCAN_PARTS]
+            dp = Path(dirpath)
+            for fname in filenames:
+                src = dp / fname
+                if src.suffix.lower() not in _LIVE_SCAN_SUFFIXES and not fname.startswith("Dockerfile"):
+                    continue
+                resolved = src.resolve()
+                if any(ex == resolved or ex in resolved.parents for ex in excluded):
+                    continue
+                corpus.append((resolved, src.read_text(encoding="utf-8", errors="ignore")))
+    return corpus
+
+
+def _count_live_references(
+    repo_root: Path, target_rel: str, corpus: List[Tuple[Path, str]]
+) -> int:
+    """Count references to ``target_rel`` across the preloaded live source corpus."""
     target_path = (repo_root / target_rel).resolve()
-    pat = re.compile(rf"\b{re.escape(Path(target_rel).stem)}\b")
-    return sum(
-        1 for src in src_root.rglob("*.java")
-        if src.resolve() != target_path
-        and pat.search(src.read_text(encoding="utf-8", errors="ignore"))
-    )
+    stem = Path(target_rel).stem
+    name = Path(target_rel).name
+    if target_rel.endswith(".java"):
+        pat = re.compile(rf"\b{re.escape(stem)}\b")
+    elif target_rel.endswith(".py"):
+        pat = re.compile(rf"(?:\bimport\s+{re.escape(stem)}\b|\bfrom\s+{re.escape(stem)}\b|{re.escape(name)})")
+    elif target_path.is_dir():
+        pat = re.compile(rf"(?:\bimport\s+{re.escape(name)}\b|\bfrom\s+{re.escape(name)}[.\s]|{re.escape(name)}/)")
+    else:
+        pat = re.compile(re.escape(name))
+    return sum(1 for src, text in corpus if src != target_path and pat.search(text))
 
 
 def build_manifest(repo_root: Path, scope: str) -> List[PruneItem]:
-    items = [PruneItem(p, action="archive_delete", scope="core") for p in ARCHIVE_MANIFEST_PATHS]
+    items = [
+        PruneItem(p, action="archive_delete", scope="core", require_zero_ref=True)
+        for p in ARCHIVE_MANIFEST_PATHS
+    ]
     items.extend(_discover_example_artifacts(repo_root, [Path(p) for p in ARCHIVE_MANIFEST_PATHS]))
     if scope == "all":
         items.extend(
@@ -130,13 +170,15 @@ def run_prune(
 ) -> Dict[str, Any]:
     archived, deleted, skipped_missing, skipped_referenced = [], [], [], []
     archived_bytes = deleted_bytes = 0
-    for item in build_manifest(repo_root, scope):
+    manifest_items = build_manifest(repo_root, scope)
+    corpus = _collect_live_sources(repo_root, [m.rel_path for m in manifest_items])
+    for item in manifest_items:
         src = repo_root / item.rel_path
         if not src.exists():
             skipped_missing.append(item.rel_path)
             continue
         if item.require_zero_ref:
-            refs = _count_java_references(repo_root, item.rel_path)
+            refs = _count_live_references(repo_root, item.rel_path, corpus)
             if refs > 0:
                 skipped_referenced.append({"path": item.rel_path, "references": refs})
                 continue
@@ -168,8 +210,7 @@ def run_prune(
 def main(argv: Optional[List[str]] = None) -> int:
     default_repo = Path(__file__).resolve().parent.parent
     default_archive = (
-        Path("/Users/anurag/code/FedLearn-Platform/research/archive")
-        / "legacy-platform-cleanup-2026-12-17"
+        default_repo / "research" / "archive" / "legacy-platform-cleanup-2026-12-17"
     )
     ap = argparse.ArgumentParser(description="Archive and prune verified dead code safely.")
     ap.add_argument("--repo-root", type=Path, default=default_repo)

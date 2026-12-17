@@ -36,8 +36,12 @@ import argparse
 import json
 import sys
 import traceback
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import torch
 
 
 class InputError(ValueError):

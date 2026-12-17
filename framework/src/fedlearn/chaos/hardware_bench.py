@@ -150,15 +150,41 @@ def profile_device_step(
 def summarize_hardware_matrix(
     devices: Optional[Sequence[str]] = None, **profile_kwargs: Any
 ) -> Dict[str, Any]:
-    """Probe torch + optional fedlearn.hardware capabilities and profile devices."""
+    """Probe torch + optional fedlearn.hardware capabilities across MPS/Orin/GH200/CPU targets."""
     torch = importlib.import_module("torch")
+    hw_profile: Optional[Dict[str, Any]] = None
+    small_model_device = "cpu"
+    jetson_pin_memory = True
+    gh200_recommended = False
     try:
-        importlib.import_module("fedlearn.hardware")
+        hw = importlib.import_module("fedlearn.hardware")
         hw_available = True
+        prof = hw.detect_hardware()
+        plan_small = hw.plan_runtime(prof, trainable_params=4096, device_choice="auto")
+        small_model_device = plan_small.device
+        jetson_pin_memory = bool(plan_small.dataloader.pin_memory)
+        gh200_recommended = bool(prof.is_gh200)
+        hw_profile = {
+            "arch": prof.arch,
+            "os_name": prof.os_name,
+            "is_mps": bool(prof.is_mps),
+            "is_jetson": bool(prof.is_jetson),
+            "is_gh200": bool(prof.is_gh200),
+            "unified_memory": bool(prof.unified_memory),
+            "cuda_mps_active": bool(prof.cuda_mps_active),
+            "usable_cores": int(prof.usable_cores),
+            "avail_ram_mb": float(prof.avail_ram_mb),
+            "shm_free_mb": prof.shm_free_mb,
+        }
     except ImportError:
         hw_available = False
+        small_model_device = "cpu"
     avail = _available_devices(torch)
     profiles = {dev: profile_device_step(dev, **profile_kwargs) for dev in (devices or avail)}
+    # Verify CPU small-model fallback step throughput cleanly regardless of accelerator availability.
+    small_kwargs = dict(profile_kwargs)
+    small_kwargs.setdefault("hidden_features", 16)
+    small_profile = profile_device_step(small_model_device, **small_kwargs)
     fastest = min(
         (p for p in profiles.values() if p.get("available")),
         key=lambda p: p["mean_step_ms"],
@@ -168,5 +194,22 @@ def summarize_hardware_matrix(
         "platform": platform.platform(), "python_version": platform.python_version(),
         "torch_available": True, "torch_version": torch.__version__,
         "fedlearn_hardware_available": hw_available, "available_devices": avail,
+        "hardware_profile": hw_profile,
+        "targets": {
+            "mps": {"available": "mps" in avail},
+            "jetson_agx_orin": {
+                "detected": bool(hw_profile and hw_profile.get("is_jetson")),
+                "unified_memory": bool(hw_profile and hw_profile.get("unified_memory")),
+                "pin_memory": False if (hw_profile and hw_profile.get("is_jetson")) else jetson_pin_memory,
+            },
+            "gh200": {
+                "detected": gh200_recommended,
+                "cuda_mps_active": bool(hw_profile and hw_profile.get("cuda_mps_active")),
+            },
+            "cpu_small_model_fallback": {
+                "resolved_device": small_model_device,
+                "mean_step_ms": small_profile["mean_step_ms"],
+            },
+        },
         "profiles": profiles, "fastest_device": fastest["device"] if fastest else None,
     }
