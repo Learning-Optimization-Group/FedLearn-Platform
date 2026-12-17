@@ -5,11 +5,14 @@ import com.federated.fl_platform_api.dto.ProjectResponseDto;
 import com.federated.fl_platform_api.model.AccessRequestStatus;
 import com.federated.fl_platform_api.model.JoinedVia;
 import com.federated.fl_platform_api.model.MembershipRole;
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.ProjectAccessRequest;
 import com.federated.fl_platform_api.model.ProjectMembership;
 import com.federated.fl_platform_api.model.ProjectVisibility;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectAccessRequestRepository;
 import com.federated.fl_platform_api.repository.ProjectMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
@@ -78,6 +81,7 @@ class DashboardListN1Test {
     @Autowired ProjectRepository projectRepository;
     @Autowired UserRepository userRepository;
     @Autowired ProjectMembershipRepository membershipRepository;
+    @Autowired OrganizationMembershipRepository orgMembershipRepository;
     @Autowired ProjectAccessRequestRepository accessRequestRepository;
     @Autowired EntityManagerFactory emf;
 
@@ -101,14 +105,16 @@ class DashboardListN1Test {
         SecurityContextHolder.setContext(ctx);
         FilterChain noop = mock(FilterChain.class);
         orgScopeFilter.doFilter(new MockHttpServletRequest(), new MockHttpServletResponse(), noop);
-        // A membership-less user falls back to exactly the default org, so all
-        // seeded projects must live there to be visible.
+        // Caller has an explicit membership in DEFAULT_ORG_ID, matching production tenant isolation.
         assertEquals(Set.of(ProjectService.DEFAULT_ORG_ID), orgScope.visibleOrgIds());
     }
 
     private User newUser(String base) {
         String tag = base + "_" + SEQ.incrementAndGet();
-        return userRepository.saveAndFlush(new User(tag, tag + "@example.com", "h"));
+        User u = userRepository.saveAndFlush(new User(tag, tag + "@example.com", "h"));
+        orgMembershipRepository.saveAndFlush(new OrganizationMembership(
+                ProjectService.DEFAULT_ORG_ID, u.getId(), OrgRole.MEMBER));
+        return u;
     }
 
     private Project newProject(String name, User owner, ProjectVisibility vis) {

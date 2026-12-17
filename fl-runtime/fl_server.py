@@ -1077,15 +1077,16 @@ def resolve_run_seed(args) -> int:
 def main():
     args = build_arg_parser().parse_args()
     resolve_fedopt_settings(args)
+    resolved_device = resolve_device(getattr(args, "device", "auto"))
     from recovery import runtime_recovery
     with runtime_recovery(args) as recovery:
         resolve_run_seed(args)  # Restore the original seed before any model/data initialization.
         if recovery is not None:
             args.init_model_path = str(recovery.initial_model)
-        return run_training(args, recovery)
+        return run_training(args, recovery, resolved_device=resolved_device)
 
 
-def run_training(args, recovery=None):
+def run_training(args, recovery=None, resolved_device=None):
     is_mlp = args.model_type == 'MLP'
     dataset_path, num_clients = apply_ecg_run_settings(args)
 
@@ -1101,7 +1102,7 @@ def run_training(args, recovery=None):
 
     logging.info(f"--- Starting gRPC FedLearn Server for Project: {args.project_id} ---")
 
-    DEVICE = resolve_device(getattr(args, "device", "auto"))
+    DEVICE = resolved_device if resolved_device is not None else resolve_device(getattr(args, "device", "auto"))
     logging.info(f"Server is configured to use device: {DEVICE}")
 
     # Determine if LLM or MLP

@@ -2,10 +2,13 @@ package com.federated.fl_platform_api.service;
 
 import com.federated.fl_platform_api.dto.ModelBundleDto;
 import com.federated.fl_platform_api.orchestration.FlServerManager;
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.PlatformRole;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.ProjectVisibility;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -67,6 +70,7 @@ class ModelBundleAutostageIntegrationTest {
 
     @Autowired TestRestTemplate restTemplate;
     @Autowired UserRepository userRepository;
+    @Autowired OrganizationMembershipRepository orgMembershipRepository;
     @Autowired ProjectRepository projectRepository;
     @Autowired PasswordEncoder passwordEncoder;
     @Autowired ScriptModelBundleStager stager;
@@ -104,7 +108,8 @@ class ModelBundleAutostageIntegrationTest {
     void startingTinynetGoldenRun_autostagesTheMobileBundle_servedAt200() {
         User owner = new User("ba16-owner", "ba16-owner@example.com", passwordEncoder.encode("Password1!"));
         owner.setPlatformRole(PlatformRole.PROJECT_OWNER);
-        userRepository.save(owner);
+        owner = userRepository.save(owner);
+        orgMembershipRepository.save(new OrganizationMembership(DEFAULT_ORG_ID, owner.getId(), OrgRole.OWNER));
         String cookie = login("ba16-owner");
 
         Project p = new Project();

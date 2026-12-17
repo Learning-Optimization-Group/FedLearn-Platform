@@ -45,7 +45,8 @@ def test_two_client_rounds_preserve_old_trees_and_add_deltas_once(rows):
 @pytest.mark.parametrize("mutation", [
     lambda d: d.update(version=[3, 0, 0]),
     lambda d: d.update(version=[3, 4, True]),
-    lambda d: d["learner"].update(feature_names=["f1", "f0", "f2", "f3"]),
+    lambda d: d["learner"].update(feature_names=["f0", "f0", "f2", "f3"]),
+    lambda d: d["learner"].update(feature_names=["f0", "f1,f2", "f3", "f4"]),
     lambda d: d["learner"]["objective"].update(name="reg:squarederror"),
     lambda d: d["learner"]["learner_model_param"].update(base_score="[8E-1]"),
     lambda d: d["learner"]["gradient_booster"]["model"].update(tree_info=[1]),
@@ -67,12 +68,25 @@ def test_malformed_contributions_are_rejected_before_native_loading(rows, mutati
         validate_model(json.dumps(delta).encode(), expected_trees=1)
 
 
-def test_full_parent_cannot_be_submitted_as_delta_and_duplicate_ids_are_refused(rows):
+def test_reordered_schema_is_rejected_when_parent_schema_expected(rows):
+    x, y = rows
+    delta = json.loads(train_delta(initial_model(), x, y, cohort_size=2, seed=1))
+    delta["learner"]["feature_names"] = ["f1", "f0", "f2", "f3"]
+    reordered_blob = json.dumps(delta).encode()
+    with pytest.raises(ValueError):
+        validate_model(reordered_blob, expected_trees=1, feature_names=("f0", "f1", "f2", "f3"))
+    with pytest.raises(ValueError):
+        merge_trees(initial_model(), [("a", reordered_blob)])
+
+
+def test_full_parent_fails_single_round_delta_check_and_duplicate_ids_are_refused(rows):
     x, y = rows
     delta = train_delta(initial_model(), x, y, cohort_size=2, seed=1)
     parent = merge_trees(initial_model(), [("a", delta), ("b", delta)])
     with pytest.raises(ValueError):
-        merge_trees(parent, [("a", parent)])
+        validate_model(parent, expected_rounds=1)
+    with pytest.raises(ValueError):
+        merge_trees(parent, [("a", initial_model())])
     with pytest.raises(ValueError):
         merge_trees(initial_model(), [("a", delta), ("a", delta)])
 

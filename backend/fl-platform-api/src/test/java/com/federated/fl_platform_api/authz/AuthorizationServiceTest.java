@@ -1,8 +1,10 @@
 package com.federated.fl_platform_api.authz;
 
 import com.federated.fl_platform_api.model.*;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectMembershipRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
+import com.federated.fl_platform_api.security.OrgScope;
 import com.federated.fl_platform_api.service.AuthorizationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,6 +33,7 @@ class AuthorizationServiceTest {
 
     @Mock UserRepository userRepository;
     @Mock ProjectMembershipRepository membershipRepository;
+    @Mock OrganizationMembershipRepository orgMembershipRepository;
     @Mock SecurityContext securityContext;
     @Mock Authentication authentication;
 
@@ -114,5 +117,37 @@ class AuthorizationServiceTest {
         ProjectMembership m = new ProjectMembership();
         m.setRole(role);
         return m;
+    }
+
+    @Test
+    void requireSubscribable_failsClosedWhenUserHasNoOrgMemberships() {
+        loggedInAs(owner);
+        UUID orgId = UUID.randomUUID();
+        project.setOrgId(orgId);
+        when(orgMembershipRepository.findByUserId(owner.getId())).thenReturn(List.of());
+
+        assertThrows(AccessDeniedException.class, () -> authz.requireSubscribable(project));
+    }
+
+    @Test
+    void requireSubscribable_passesWhenUserHasExplicitOrgMembershipAndIsOwner() {
+        loggedInAs(owner);
+        UUID orgId = UUID.randomUUID();
+        project.setOrgId(orgId);
+        when(orgMembershipRepository.findByUserId(owner.getId()))
+                .thenReturn(List.of(new OrganizationMembership(orgId, owner.getId(), OrgRole.OWNER)));
+
+        assertDoesNotThrow(() -> authz.requireSubscribable(project));
+    }
+
+    @Test
+    void isInOrgScope_checksOrgScopeBean() {
+        UUID orgId = UUID.randomUUID();
+        OrgScope scope = new OrgScope();
+        scope.set(java.util.Set.of(orgId), false);
+        authz.setOrgScope(scope);
+
+        assertTrue(authz.isInOrgScope(orgId));
+        assertFalse(authz.isInOrgScope(UUID.randomUUID()));
     }
 }

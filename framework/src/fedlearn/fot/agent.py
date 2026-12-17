@@ -80,7 +80,11 @@ class ReasoningAgent:
                 + "\n".join(f"- {s}" for s in library.statements())
             )
         if rag_coordinator is not None and rag_query_vector is not None:
-            retrieved = rag_coordinator.retrieve(rag_query_vector, k=rag_top_k)
+            retrieved = rag_coordinator.retrieve(
+                rag_query_vector,
+                top_n=rag_top_k,
+                k_per_silo=rag_top_k,
+            )
             rag_block = rag_coordinator.render_fot_context(retrieved)
             if rag_block:
                 context_parts.append("Private federated evidence (use carefully):\n" + rag_block)

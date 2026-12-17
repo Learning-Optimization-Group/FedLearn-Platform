@@ -155,6 +155,8 @@ class SIFUUnlearner:
             }
         )
         for r in all_rounds:
+            if r < 1:
+                continue
             digests = recorder.get_round_digests(r)
             if not digests:
                 unlearner.record_round(r, {}, lipschitz_factor=lipschitz_factor)

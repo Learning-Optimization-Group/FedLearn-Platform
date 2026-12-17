@@ -6,9 +6,12 @@ import * as fs from 'fs';
 import {
   sanitizeDatasetPath,
   validateHardwareProfile,
+  validateModelName,
+  validateModelType,
   validateProjectId,
   validatePartitionId,
   validateServerAddress,
+  validateStrategy,
   validateStringInput,
 } from '../main/validators';
 
@@ -23,18 +26,27 @@ describe('sanitizeDatasetPath', () => {
   });
 
   afterEach(() => {
-    fs.rmdirSync(tempDir);
+    fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  test('returns resolved path for a valid existing directory', () => {
+  test('returns canonical resolved path for a valid existing directory', () => {
     const result = sanitizeDatasetPath(tempDir);
-    expect(result).not.toBeNull();
+    expect(result).toBe(fs.realpathSync(tempDir));
     expect(path.isAbsolute(result!)).toBe(true);
   });
 
-  test.each(['csv','zip'])('accepts a selected local dataset %s file', (extension) => {
-    const file=path.join(tempDir,`input.${extension}`);fs.writeFileSync(file,'data');
-    try { expect(sanitizeDatasetPath(file)).toBe(file); } finally { fs.unlinkSync(file); }
+  test.each(['csv', 'zip'])('accepts a selected local dataset %s file', (extension) => {
+    const file = path.join(tempDir, `input.${extension}`);
+    fs.writeFileSync(file, 'data');
+    expect(sanitizeDatasetPath(file)).toBe(fs.realpathSync(file));
+  });
+
+  test('resolves a symlinked directory to its canonical realpath', () => {
+    const targetDir = path.join(tempDir, 'real-dir');
+    const linkDir = path.join(tempDir, 'link-dir');
+    fs.mkdirSync(targetDir);
+    fs.symlinkSync(targetDir, linkDir);
+    expect(sanitizeDatasetPath(linkDir)).toBe(fs.realpathSync(targetDir));
   });
 
   test('returns null for a non-string input' , () => {
@@ -112,10 +124,12 @@ describe('validateProjectId', () => {
     expect(validateProjectId('a'.repeat(129))).toBe(false);
   });
 
-  test('rejects strings with special characters', () => {
+  test('rejects strings with special characters, leading hyphens, or traversal', () => {
     expect(validateProjectId('project/id')).toBe(false);
     expect(validateProjectId('project id')).toBe(false);
     expect(validateProjectId('../etc')).toBe(false);
+    expect(validateProjectId('a..b')).toBe(false);
+    expect(validateProjectId('-leading')).toBe(false);
     expect(validateProjectId('project;rm -rf')).toBe(false);
   });
 
@@ -166,14 +180,38 @@ describe('validateServerAddress', () => {
     expect(validateServerAddress('')).toBe(false);
   });
 
-  test('rejects strings with disallowed characters', () => {
+  test('rejects strings with disallowed characters, leading hyphens, or traversal', () => {
     expect(validateServerAddress('server;cmd')).toBe(false);
     expect(validateServerAddress('server\ninjection')).toBe(false);
     expect(validateServerAddress('server$(whoami)')).toBe(false);
+    expect(validateServerAddress('-host:50000')).toBe(false);
+    expect(validateServerAddress('host..evil:50000')).toBe(false);
   });
 
   test('rejects non-string input', () => {
     expect(validateServerAddress(null)).toBe(false);
+  });
+});
+
+// ─── validateModelType / validateModelName / validateStrategy ───────────────
+
+describe('validateModelType, validateModelName, and validateStrategy', () => {
+  test('accepts valid model types, names, and strategies', () => {
+    expect(validateModelType('NIH_PNEUMONIA_CNN')).toBe(true);
+    expect(validateModelName('resnet50-v1.0')).toBe(true);
+    expect(validateStrategy('DeComFL')).toBe(true);
+    expect(validateStrategy('ADFedAdam_v1.2')).toBe(true);
+  });
+
+  test('rejects leading hyphens, .. traversal, empty strings, and oversized tokens', () => {
+    for (const bad of ['', '-flag', 'a..b', 'bad/name', 'bad space', null, 42]) {
+      expect(validateModelType(bad)).toBe(false);
+      expect(validateModelName(bad)).toBe(false);
+      expect(validateStrategy(bad)).toBe(false);
+    }
+    expect(validateModelType('a'.repeat(129))).toBe(false);
+    expect(validateModelName('a'.repeat(129))).toBe(false);
+    expect(validateStrategy('a'.repeat(65))).toBe(false);
   });
 });
 

@@ -1,8 +1,11 @@
 package com.federated.fl_platform_api.accessrequest;
 
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.ProjectVisibility;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
 import org.junit.jupiter.api.Test;
@@ -26,6 +29,7 @@ class AccessRequestControllerIntegrationTest {
 
     @Autowired TestRestTemplate restTemplate;
     @Autowired UserRepository userRepository;
+    @Autowired OrganizationMembershipRepository orgMembershipRepository;
     @Autowired ProjectRepository projectRepository;
     @Autowired PasswordEncoder passwordEncoder;
 
@@ -42,8 +46,11 @@ class AccessRequestControllerIntegrationTest {
     }
 
     private User createUser(String username) {
-        return userRepository.save(new User(username, username + "@example.com",
+        User u = userRepository.save(new User(username, username + "@example.com",
             passwordEncoder.encode("Password1!")));
+        orgMembershipRepository.save(new OrganizationMembership(
+            UUID.fromString("00000000-0000-0000-0000-000000000001"), u.getId(), OrgRole.MEMBER));
+        return u;
     }
 
     private Project createProject(User owner, ProjectVisibility v) {

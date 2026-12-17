@@ -1,9 +1,12 @@
 package com.federated.fl_platform_api.workflow;
 
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.PlatformRole;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.ProjectVisibility;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
 import com.federated.fl_platform_api.service.ModelInitializer;
@@ -40,6 +43,7 @@ class OwnerAndDeletionWorkflowIntegrationTest {
 
     @Autowired TestRestTemplate restTemplate;
     @Autowired UserRepository userRepository;
+    @Autowired OrganizationMembershipRepository orgMembershipRepository;
     @Autowired ProjectRepository projectRepository;
     @Autowired PasswordEncoder passwordEncoder;
 
@@ -48,7 +52,9 @@ class OwnerAndDeletionWorkflowIntegrationTest {
     private User createUser(String username, PlatformRole role) {
         User u = new User(username, username + "@example.com", passwordEncoder.encode("Password1!"));
         u.setPlatformRole(role);
-        return userRepository.save(u);
+        User saved = userRepository.save(u);
+        orgMembershipRepository.save(new OrganizationMembership(DEFAULT_ORG, saved.getId(), OrgRole.MEMBER));
+        return saved;
     }
 
     private Project createProject(User owner) {

@@ -5,7 +5,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { buildContainerBinds, buildContainerEnv, withGrpcTlsEnv, TrainingConfig } from '../main/docker.service';
+import { buildContainerBinds, buildContainerEnv, buildContainerMounts, withGrpcTlsEnv, TrainingConfig } from '../main/docker.service';
 import {
   CONTAINER_ROOT_CERT_PATH, isValidServerCertPem, resolveServerTrust, writeServerCertPem,
 } from '../main/grpcTls';
@@ -63,6 +63,10 @@ describe('docker path', () => {
       expect.arrayContaining(['FEDLEARN_GRPC_USE_TLS=1', `FEDLEARN_GRPC_ROOT_CERT=${CONTAINER_ROOT_CERT_PATH}`]),
     );
     expect(buildContainerBinds(cfg)).toEqual(['/data:/data', `/home/u/.fl/certs/fl-server-abc.pem:${CONTAINER_ROOT_CERT_PATH}:ro`]);
+    expect(buildContainerMounts(cfg)).toEqual([
+      { Type: 'bind', Source: '/data', Target: '/data', ReadOnly: true },
+      { Type: 'bind', Source: '/home/u/.fl/certs/fl-server-abc.pem', Target: CONTAINER_ROOT_CERT_PATH, ReadOnly: true },
+    ]);
   });
 
   test('dials TLS against the system roots when no certificate was sent', () => {
@@ -71,11 +75,17 @@ describe('docker path', () => {
     expect(env).toContain('FEDLEARN_GRPC_USE_TLS=1');
     expect(env.some((e) => e.startsWith('FEDLEARN_GRPC_ROOT_CERT='))).toBe(false);
     expect(buildContainerBinds(cfg)).toEqual(['/data:/data']);
+    expect(buildContainerMounts(cfg)).toEqual([
+      { Type: 'bind', Source: '/data', Target: '/data', ReadOnly: true },
+    ]);
   });
 
   test('a plaintext deployment adds nothing', () => {
     expect(buildContainerEnv(base).some((e) => e.startsWith('FEDLEARN_GRPC_'))).toBe(false);
     expect(buildContainerBinds(base)).toEqual(['/data:/data']);
+    expect(buildContainerMounts(base)).toEqual([
+      { Type: 'bind', Source: '/data', Target: '/data', ReadOnly: true },
+    ]);
   });
 });
 

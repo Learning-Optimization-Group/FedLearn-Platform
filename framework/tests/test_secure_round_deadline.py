@@ -38,7 +38,7 @@ def _servicer(threshold=2, K=1, P=2, clients_per_round=3, min_clients=2, round_t
     strategy.get_or_create_seeds(coord.current_round)
     # NOT registering the provider by hand: the servicer does it at construction, and these
     # tests are only meaningful if they run against that same wiring.
-    return FederatedLearningServiceServicer(coord, secure_agg_threshold=threshold)
+    return FederatedLearningServiceServicer(coord, secure_agg_threshold=threshold, secure_aggregation=True)
 
 
 def _mask_in(servicer, clients, values, round_num):
@@ -160,7 +160,7 @@ def test_constructing_the_servicer_registers_the_provider_with_the_coordinator()
     coord = FLCoordinator(strategy, min_clients_for_aggregation=2, clients_per_round=3)
     coord.bind_or_check_identity = MagicMock(return_value=True)
 
-    servicer = FederatedLearningServiceServicer(coord)   # nothing else
+    servicer = FederatedLearningServiceServicer(coord, secure_aggregation=True)   # nothing else
 
     assert coord._current_secure_session() is None, "asking created a session"
     created = servicer._secure_session(coord.current_round)

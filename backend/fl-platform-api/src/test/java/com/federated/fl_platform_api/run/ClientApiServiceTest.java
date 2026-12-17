@@ -14,7 +14,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.*;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.security.access.AccessDeniedException;
 
 import java.util.List;
 import java.util.Optional;
@@ -107,7 +106,7 @@ class ClientApiServiceTest {
     }
 
     @Test
-    void join_restrictedIsForbidden() {
+    void join_restrictedIsHiddenAsNotFound() {
         User me = user(1L);
         UUID pid = UUID.randomUUID();
         Project restr = proj(pid, ProjectVisibility.RESTRICTED, user(2L));
@@ -116,7 +115,7 @@ class ClientApiServiceTest {
         when(authz.currentUser()).thenReturn(me);
         when(membershipRepository.findByIdProjectIdAndIdUserId(pid, 1L)).thenReturn(Optional.empty());
 
-        assertThrows(AccessDeniedException.class, () -> service.join(pid));
+        assertThrows(ResourceNotFoundException.class, () -> service.join(pid));
     }
 
     @Test
@@ -189,7 +188,7 @@ class ClientApiServiceTest {
         p.setStatus("RUNNING");
         p.setActiveRunId(rid);
         when(projectRepository.findById(pid)).thenReturn(Optional.of(p));
-        // authz.requireOrgScope is a mocked void — no stub needed; orgScope is not called directly.
+        when(orgScope.allows(p.getOrgId())).thenReturn(true);
 
         com.federated.fl_platform_api.dto.EnrollmentDto enr = new com.federated.fl_platform_api.dto.EnrollmentDto();
         enr.setGrpcEndpoint("localhost:50007");
@@ -212,6 +211,7 @@ class ClientApiServiceTest {
         p.setStatus("RUNNING");
         p.setActiveRunId(rid);
         when(projectRepository.findById(pid)).thenReturn(Optional.of(p));
+        when(orgScope.allows(p.getOrgId())).thenReturn(true);
 
         com.federated.fl_platform_api.dto.EnrollmentDto enr = new com.federated.fl_platform_api.dto.EnrollmentDto();
         enr.setGrpcEndpoint("localhost:50007");
@@ -248,6 +248,7 @@ class ClientApiServiceTest {
         p.setStatus("RUNNING");
         p.setActiveRunId(rid);
         when(projectRepository.findById(pid)).thenReturn(Optional.of(p));
+        when(orgScope.allows(p.getOrgId())).thenReturn(true);
         var manifest = new com.federated.fl_platform_api.dto.RunManifestDto();
         manifest.setContractState("READY");
         manifest.setContractId("c".repeat(64));
@@ -272,6 +273,7 @@ class ClientApiServiceTest {
         p.setStatus("RUNNING");
         p.setActiveRunId(rid);
         when(projectRepository.findById(pid)).thenReturn(Optional.of(p));
+        when(orgScope.allows(p.getOrgId())).thenReturn(true);
         var manifest = new com.federated.fl_platform_api.dto.RunManifestDto();
         manifest.setContractState("UNAVAILABLE");
         manifest.setContractUnavailableReason("NOT_REPRESENTABLE");
@@ -294,6 +296,7 @@ class ClientApiServiceTest {
         p.setModelName("net");
         p.setTrainingArm(com.federated.fl_platform_api.model.TrainingArm.FULL);
         when(projectRepository.findById(pid)).thenReturn(Optional.of(p));
+        when(orgScope.allows(p.getOrgId())).thenReturn(true);
         when(runService.enroll(rid)).thenReturn(enrollmentWith(null));
         com.federated.fl_platform_api.model.Run run = new com.federated.fl_platform_api.model.Run();
         run.setStrategy("FedAvg");
@@ -311,10 +314,21 @@ class ClientApiServiceTest {
         Project p = proj(pid, ProjectVisibility.PUBLIC, user(2L));
         p.setActiveRunId(null);
         when(projectRepository.findById(pid)).thenReturn(Optional.of(p));
-        // authz.requireOrgScope is a mocked void — no stub needed; orgScope is not called directly.
+        when(orgScope.allows(p.getOrgId())).thenReturn(true);
 
         assertThrows(com.federated.fl_platform_api.exception.ProjectStateException.class,
                 () -> service.getConnection(pid));
+    }
+
+    @Test
+    void getConnection_outOfOrgScope_throwsNotFound() {
+        UUID pid = UUID.randomUUID();
+        Project p = proj(pid, ProjectVisibility.PUBLIC, user(2L));
+        when(projectRepository.findById(pid)).thenReturn(Optional.of(p));
+        when(orgScope.allows(p.getOrgId())).thenReturn(false);
+
+        assertThrows(ResourceNotFoundException.class, () -> service.getConnection(pid));
+        verify(runService, never()).enroll(any());
     }
 
     @Test
@@ -345,6 +359,7 @@ class ClientApiServiceTest {
         p.setStatus("RUNNING");
         p.setActiveRunId(rid);
         when(projectRepository.findById(pid)).thenReturn(Optional.of(p));
+        when(orgScope.allows(p.getOrgId())).thenReturn(true);
 
         com.federated.fl_platform_api.dto.EnrollmentDto enr = new com.federated.fl_platform_api.dto.EnrollmentDto();
         enr.setGrpcEndpoint("fl.example.org:50007");

@@ -102,7 +102,7 @@ def test_failed_merge_does_not_record_an_accepted_last_contribution(monkeypatch)
     coordinator.register("a",partition=0); coordinator.register("b",partition=1)
     a,b=request(coordinator,"a"),request(coordinator,"b")
     coordinator.submit(a); before=coordinator.parent
-    def refuse(parent,contributions): raise ValueError("ensemble size limit")
+    def refuse(parent,contributions,**_kwargs): raise ValueError("ensemble size limit")
     monkeypatch.setattr("fedlearn.tree.coordinator.merge_trees",refuse)
     with pytest.raises(ValueError):coordinator.submit(b)
     assert coordinator.parent==before and coordinator.accepted_count==1

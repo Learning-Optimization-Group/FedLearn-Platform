@@ -265,11 +265,20 @@ class FedLoRA(Strategy):
                 adjacency=self.dp_adjacency,
                 public_cohort=self.clients_per_round,
             )
-        # Re-attach the frozen A exactly as the non-DP FFA path does (bit-identical, never noised).
+        # Re-attach the frozen A and preserve the client/initial key order so checkpoints never drift.
         if self.aggregation == "FFA_LORA":
             agg_device = next((t.device for t in aggregated.values() if isinstance(t, torch.Tensor)), None)
-            for k, v in self._frozen_a.items():
-                aggregated[k] = v.to(agg_device).clone() if agg_device is not None else v.clone()
+            ordered = OrderedDict()
+            for k in self._client_keys(results):
+                if k in aggregated:
+                    ordered[k] = aggregated[k]
+                elif k in self._frozen_a:
+                    v = self._frozen_a[k]
+                    ordered[k] = v.to(agg_device).clone() if agg_device is not None else v.clone()
+            for k, v in aggregated.items():
+                if k not in ordered:
+                    ordered[k] = v
+            return ordered
         return aggregated
 
     @staticmethod

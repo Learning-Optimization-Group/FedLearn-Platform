@@ -36,6 +36,11 @@ class StartProjectStrategyValidationTest {
     @Test void fedProxAccepted() { assertFalse(strategyRejected("FedProx")); }
     // FR-25 / Track C: Anchor-Decoupled FedAdam eliminates causal optimizer drag
     @Test void adFedAdamAccepted() { assertFalse(strategyRejected("ADFedAdam")); }
+    // M5 strategy catalog additions
+    @Test void fedLoraAccepted() { assertFalse(strategyRejected("FedLoRA")); }
+    @Test void fedBuffAccepted() { assertFalse(strategyRejected("FedBuff")); }
+    @Test void scaffoldAccepted() { assertFalse(strategyRejected("SCAFFOLD")); }
+    @Test void fedNovaAccepted() { assertFalse(strategyRejected("FedNova")); }
 
     // Deliberately still rejected.
     @Test void unknownRejected() { assertTrue(strategyRejected("Nonsense")); }

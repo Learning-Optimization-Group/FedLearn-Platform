@@ -69,24 +69,35 @@ class TestThereIsOneUploadPath:
         import ast
 
         src = ast.parse(open(os.path.join(HERE, "..", "client.py")).read())
-        fits = [n for n in ast.walk(src)
-                if isinstance(n, ast.FunctionDef) and n.name == "fit"]
-        assert fits, "client.fit() not found"
+        classes = [n for n in ast.walk(src) if isinstance(n, ast.ClassDef)]
+        fits = []
+        for cls in classes:
+            if cls.name == "PersistentDaemonFLClient":
+                continue
+            for node in cls.body:
+                if isinstance(node, ast.FunctionDef) and node.name == "fit":
+                    fits.append((cls.name, node))
+        assert fits, "no in-process client.fit() found"
 
         offenders = []
-        for fn in fits:
+        for cls_name, fn in fits:
             for node in ast.walk(fn):
                 if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Tuple):
                     continue
                 payload = node.value.elts[0] if node.value.elts else None
                 unparsed = ast.unparse(payload) if payload is not None else ""
                 if "get_parameters" not in unparsed:
-                    offenders.append(f"line {node.lineno}: returns {unparsed[:60]}")
+                    offenders.append(f"{cls_name} line {node.lineno}: returns {unparsed[:60]}")
         assert not offenders, (
             "client.fit() builds its upload payload somewhere other than get_parameters():\n  "
             + "\n  ".join(offenders)
             + "\nget_parameters() owns what this client federates for every arm; a second path "
               "around it bypasses the wire filter.")
+
+        daemon_src = open(os.path.join(HERE, "..", "worker_daemon.py")).read()
+        assert "trainable_state(self.model)" in daemon_src and "federable_state(self.model.state_dict())" in daemon_src, (
+            "worker_daemon.DaemonState.execute_round must apply trainable_state/federable_state before upload"
+        )
 
 
 class TestTheArmSurvivesTheBuildChain:

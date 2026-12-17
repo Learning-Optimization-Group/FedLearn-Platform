@@ -289,7 +289,11 @@ class OneRunFDPAuditResult:
         """Non-parametric empirical delta(epsilon) = sup_alpha (1 - beta(alpha) - e^eps * alpha)."""
         if epsilon < 0.0:
             raise ValueError(f"epsilon must be >= 0, got {epsilon!r}")
-        vals = 1.0 - self.beta_empirical - math.exp(epsilon) * self.alpha_grid
+        scale = math.inf if epsilon > 709.0 else math.exp(epsilon)
+        if math.isinf(scale):
+            vals = np.where(self.alpha_grid == 0.0, 1.0 - self.beta_empirical, -math.inf)
+        else:
+            vals = 1.0 - self.beta_empirical - scale * self.alpha_grid
         return float(max(0.0, float(np.max(vals))))
 
 
@@ -347,21 +351,35 @@ def one_run_fdp_audit(
     h_b = curve["hull_betas"]
 
     def dual_delta(eps: float) -> float:
-        return float(max(0.0, float(np.max(1.0 - h_b - math.exp(eps) * h_a))))
+        if eps > 709.0:
+            zero_mask = h_a == 0.0
+            if not np.any(zero_mask):
+                return 0.0
+            return float(max(0.0, float(np.max(1.0 - h_b[zero_mask]))))
+        scale = math.exp(eps)
+        return float(max(0.0, float(np.max(1.0 - h_b - scale * h_a))))
 
     if dual_delta(0.0) <= delta:
         eps_np = 0.0
+    elif np.any((h_a == 0.0) & ((1.0 - h_b) > delta)):
+        eps_np = math.inf
     else:
         lo_e, hi_e = 0.0, 1.0
-        while dual_delta(hi_e) > delta and hi_e < 1e4:
-            lo_e, hi_e = hi_e, hi_e * 2.0
-        for _ in range(60):
-            mid = 0.5 * (lo_e + hi_e)
-            if dual_delta(mid) > delta:
-                lo_e = mid
-            else:
-                hi_e = mid
-        eps_np = hi_e
+        while hi_e < 709.0 and dual_delta(hi_e) > delta:
+            lo_e = hi_e
+            hi_e = min(709.0, hi_e * 2.0)
+            if hi_e == lo_e:
+                break
+        if dual_delta(hi_e) > delta:
+            eps_np = math.inf
+        else:
+            for _ in range(60):
+                mid = 0.5 * (lo_e + hi_e)
+                if dual_delta(mid) > delta:
+                    lo_e = mid
+                else:
+                    hi_e = mid
+            eps_np = hi_e
 
     return OneRunFDPAuditResult(
         mu_empirical=mu_emp,

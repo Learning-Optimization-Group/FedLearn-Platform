@@ -335,4 +335,126 @@ describe('AuthService — saved credentials ("Save password")', () => {
     // The stale blob was scrubbed, so a subsequent read is also null.
     expect(auth.getSavedCredentials()).toBeNull();
   });
+
+  it('binds saved credentials to the normalized server origin and clears them when origin changes', () => {
+    const auth = new AuthService();
+    auth.setApiUrl('https://Alpha.Example:8443/api');
+    expect(auth.saveCredentials('alice', 's3cret')).toBe(true);
+
+    // Same normalized origin (different path/casing) still reads the saved credentials.
+    auth.setApiUrl('https://alpha.example:8443/v2/api');
+    expect(auth.getSavedCredentials()).toEqual({ username: 'alice', password: 's3cret' });
+
+    // Switching to another origin clears saved credentials immediately.
+    auth.setApiUrl('https://beta.example:8443/api');
+    expect(auth.getSavedCredentials()).toBeNull();
+  });
+
+  it('scrubs and refuses a stored credential blob whose origin mismatches or is missing', () => {
+    const auth = new AuthService();
+    auth.setApiUrl('https://alpha.example/api');
+    const foreignBlob = Buffer.from(
+      JSON.stringify({ username: 'alice', password: 's3cret', origin: 'https://other.example' }),
+      'utf8',
+    ).toString('base64');
+    asInternals(auth).store.set('savedCredentials', foreignBlob);
+
+    expect(auth.getSavedCredentials()).toBeNull();
+    // Restoring the other origin still yields null because the mismatched blob was scrubbed.
+    auth.setApiUrl('https://other.example/api');
+    expect(auth.getSavedCredentials()).toBeNull();
+
+    // Legacy blobs without an origin field are also rejected and scrubbed.
+    const legacyBlob = Buffer.from(
+      JSON.stringify({ username: 'alice', password: 's3cret' }),
+      'utf8',
+    ).toString('base64');
+    asInternals(auth).store.set('savedCredentials', legacyBlob);
+    expect(auth.getSavedCredentials()).toBeNull();
+  });
+
+  it('loginWithSavedCredentials authenticates inside main without returning passwords', async () => {
+    const auth = new AuthService();
+    const post = jest.spyOn(http, 'post').mockResolvedValue({
+      status: 200,
+      data: { accessToken: 'saved-jwt', username: 'alice' },
+      headers: {},
+    } as never);
+    try {
+      // No saved credentials -> fails without hitting the network.
+      expect(await auth.loginWithSavedCredentials()).toEqual({ success: false });
+      expect(post).not.toHaveBeenCalled();
+
+      auth.saveCredentials('alice', 's3cret');
+      const res = await auth.loginWithSavedCredentials();
+      expect(res).toEqual({ success: true, username: 'alice' });
+      expect(post).toHaveBeenCalledWith(
+        expect.stringContaining('/auth/login'),
+        { username: 'alice', password: 's3cret' },
+        expect.any(Object),
+      );
+      expect(auth.isAuthenticated()).toBe(true);
+      expect(auth.getAuthHeader()).toBe('Bearer saved-jwt');
+    } finally {
+      post.mockRestore();
+    }
+  });
+});
+
+describe('AuthService.logoutFromServer', () => {
+  beforeEach(() => {
+    (safeStorage.isEncryptionAvailable as jest.Mock).mockReturnValue(true);
+  });
+
+  it('notifies /api/auth/logout with the current Bearer header and clears local JWT', async () => {
+    const { win } = fakeWindow();
+    const auth = new AuthService(win);
+    auth.setApiUrl('https://api.example/api');
+    asInternals(auth).storeJwt('jwt-logout', 'alice');
+
+    const post = jest.spyOn(http, 'post').mockResolvedValue({ status: 204, data: '', headers: {} } as never);
+    try {
+      await auth.logoutFromServer();
+      expect(post).toHaveBeenCalledWith(
+        'https://api.example/api/auth/logout',
+        {},
+        expect.objectContaining({
+          headers: { Authorization: 'Bearer jwt-logout' },
+          withCredentials: true,
+          maxRedirects: 0,
+        }),
+      );
+      expect(auth.isAuthenticated()).toBe(false);
+      expect(auth.getAuthHeader()).toBeNull();
+    } finally {
+      post.mockRestore();
+    }
+  });
+
+  it('still clears local JWT when /api/auth/logout fails on the network', async () => {
+    const { win } = fakeWindow();
+    const auth = new AuthService(win);
+    asInternals(auth).storeJwt('jwt-offline', 'alice');
+
+    const post = jest.spyOn(http, 'post').mockRejectedValue(new Error('ECONNREFUSED'));
+    try {
+      await expect(auth.logoutFromServer()).resolves.toBeUndefined();
+      expect(auth.isAuthenticated()).toBe(false);
+      expect(auth.getAuthHeader()).toBeNull();
+    } finally {
+      post.mockRestore();
+    }
+  });
+
+  it('skips server call when unauthenticated', async () => {
+    const auth = new AuthService();
+    const post = jest.spyOn(http, 'post').mockResolvedValue({ status: 204 } as never);
+    try {
+      await auth.logoutFromServer();
+      expect(post).not.toHaveBeenCalled();
+      expect(auth.isAuthenticated()).toBe(false);
+    } finally {
+      post.mockRestore();
+    }
+  });
 });

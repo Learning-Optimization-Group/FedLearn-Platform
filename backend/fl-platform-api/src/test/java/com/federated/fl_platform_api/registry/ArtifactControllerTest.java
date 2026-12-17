@@ -12,8 +12,10 @@ import com.federated.fl_platform_api.service.AuthorizationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Optional;
@@ -26,10 +28,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -121,14 +125,21 @@ class ArtifactControllerTest {
     @Test
     void blob_download_returns_the_bytes_with_the_content_hash_etag() throws Exception {
         UUID id = UUID.randomUUID(), org = UUID.randomUUID();
+        String sha = "a".repeat(64);
         byte[] bytes = "model weights".getBytes(StandardCharsets.UTF_8);
         when(artifacts.findById(id)).thenReturn(Optional.of(artifact(id, org)));
-        when(blobStore.get("a".repeat(64))).thenReturn(bytes);
+        when(blobStore.verifyAndSize(sha)).thenReturn((long) bytes.length);
+        when(blobStore.openStream(sha)).thenReturn(new ByteArrayInputStream(bytes));
 
-        mvc(scopeOf(org)).perform(get("/api/artifacts/{id}/blob", id))
+        MockMvc mockMvc = mvc(scopeOf(org));
+        MvcResult started = mockMvc.perform(get("/api/artifacts/{id}/blob", id))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(started))
                 .andExpect(status().isOk())
                 .andExpect(content().contentType("application/octet-stream"))
-                .andExpect(header().string("ETag", "\"" + "a".repeat(64) + "\""))
+                .andExpect(header().string("ETag", "\"" + sha + "\""))
+                .andExpect(header().longValue("Content-Length", bytes.length))
                 .andExpect(content().bytes(bytes));
     }
 
@@ -139,6 +150,8 @@ class ArtifactControllerTest {
 
         mvc(scopeOf(UUID.randomUUID())).perform(get("/api/artifacts/{id}/blob", id))
                 .andExpect(status().isNotFound());
+        verify(blobStore, never()).verifyAndSize(anyString());
+        verify(blobStore, never()).openStream(anyString());
         verify(blobStore, never()).get(anyString()); // no blob read for an out-of-org caller
     }
 
@@ -208,6 +221,8 @@ class ArtifactControllerTest {
 
         mvc(scopeOf(org)).perform(get("/api/artifacts/{id}/blob", id))
                 .andExpect(status().isNotFound());
+        verify(blobStore, never()).verifyAndSize(anyString());
+        verify(blobStore, never()).openStream(anyString());
         verify(blobStore, never()).get(anyString()); // the weights are never read for a non-participant
     }
 
@@ -224,12 +239,18 @@ class ArtifactControllerTest {
     @Test
     void blob_is_ok_for_a_participant() throws Exception {
         UUID id = UUID.randomUUID(), org = UUID.randomUUID(), pid = UUID.randomUUID();
+        String sha = "a".repeat(64);
         byte[] bytes = "weights".getBytes(StandardCharsets.UTF_8);
         when(artifacts.findById(id)).thenReturn(Optional.of(projectArtifact(id, org, pid)));
-        when(blobStore.get("a".repeat(64))).thenReturn(bytes);
+        when(blobStore.verifyAndSize(sha)).thenReturn((long) bytes.length);
+        when(blobStore.openStream(sha)).thenReturn(new ByteArrayInputStream(bytes));
         when(authz.isParticipant(any())).thenReturn(true);
 
-        mvc(scopeOf(org)).perform(get("/api/artifacts/{id}/blob", id))
+        MockMvc mockMvc = mvc(scopeOf(org));
+        MvcResult started = mockMvc.perform(get("/api/artifacts/{id}/blob", id))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(started))
                 .andExpect(status().isOk())
                 .andExpect(content().bytes(bytes));
     }
@@ -275,14 +296,20 @@ class ArtifactControllerTest {
         // FE-12: an owner PUBLISHES an adapter to the org marketplace; a non-participant org member
         // must still be able to download it. The SE-16 gate must not break this intentional sharing.
         UUID id = UUID.randomUUID(), org = UUID.randomUUID(), pid = UUID.randomUUID();
+        String sha = "a".repeat(64);
         byte[] bytes = "published adapter".getBytes(StandardCharsets.UTF_8);
         ModelArtifact pub = projectArtifact(id, org, pid);
         pub.setPublished(true);
         when(artifacts.findById(id)).thenReturn(Optional.of(pub));
-        when(blobStore.get("a".repeat(64))).thenReturn(bytes);
+        when(blobStore.verifyAndSize(sha)).thenReturn((long) bytes.length);
+        when(blobStore.openStream(sha)).thenReturn(new ByteArrayInputStream(bytes));
         when(authz.isParticipant(any())).thenReturn(false); // NOT a participant — but it's published
 
-        mvc(scopeOf(org)).perform(get("/api/artifacts/{id}/blob", id))
+        MockMvc mockMvc = mvc(scopeOf(org));
+        MvcResult started = mockMvc.perform(get("/api/artifacts/{id}/blob", id))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(started))
                 .andExpect(status().isOk())
                 .andExpect(content().bytes(bytes));
     }

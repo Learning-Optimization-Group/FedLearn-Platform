@@ -457,7 +457,14 @@ def clip_l2_norm(
     is bounded jointly rather than per tensor. An update already within budget passes through
     unchanged (the scale is exactly 1.0).
     """
-    total_norm = torch.sqrt(sum((t.double() * t.double()).sum() for t in update.values()))
+    total_norm = torch.sqrt(
+        sum(
+            (t.detach().cpu().double() * t.detach().cpu().double()).sum()
+            if t.device.type == "mps"
+            else (t.double() * t.double()).sum()
+            for t in update.values()
+        )
+    )
     orig = float(total_norm.item())
     if math.isnan(orig) or math.isinf(orig):
         raise ValueError("Cannot clip update with non-finite norm (NaN/Inf).")

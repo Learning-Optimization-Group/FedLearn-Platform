@@ -29,6 +29,7 @@ _EXPORTS: Dict[str, Tuple[str, str | None]] = {
     "MemoryGuard": (".memory_guard", "MemoryGuard"),
     "memory_snapshot": (".memory_guard", "memory_snapshot"),
     "memory_guard": (".memory_guard", "memory_guard"),
+    "memory_guard_scope": (".memory_guard", "memory_guard"),
     "maybe_empty_cache": (".memory_guard", "maybe_empty_cache"),
     "ConcurrencyKnee": (".tigris_tuner", "ConcurrencyKnee"),
     "TigrisJobRecommendation": (".tigris_tuner", "TigrisJobRecommendation"),

@@ -1,10 +1,13 @@
 package com.federated.fl_platform_api;
 
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.ProjectVisibility;
 import com.federated.fl_platform_api.model.Run;
 import com.federated.fl_platform_api.model.RunStatus;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.RoundResultRepository;
 import com.federated.fl_platform_api.repository.RunRepository;
@@ -50,6 +53,7 @@ class RunResultIdempotencyIntegrationTest {
     @Autowired ProjectRepository projects;
     @Autowired RunRepository runs;
     @Autowired UserRepository users;
+    @Autowired OrganizationMembershipRepository orgMemberships;
     @Autowired RoundResultRepository results;
     @Autowired RunTokenRegistry tokens;
     @SpyBean RunService lifecycle;
@@ -65,14 +69,16 @@ class RunResultIdempotencyIntegrationTest {
 
     private ActiveRun activeRun() {
         String suffix = UUID.randomUUID().toString();
+        UUID defaultOrg = UUID.fromString("00000000-0000-0000-0000-000000000001");
         User owner = users.save(new User("result-" + suffix, suffix + "@example.com", "test-only-hash"));
+        orgMemberships.save(new OrganizationMembership(defaultOrg, owner.getId(), OrgRole.OWNER));
         Project project = new Project();
         project.setName("result-" + suffix);
         project.setUser(owner);
         project.setModelType("CNN");
         project.setModelName("net");
         project.setStatus("RUNNING");
-        project.setOrgId(UUID.fromString("00000000-0000-0000-0000-000000000001"));
+        project.setOrgId(defaultOrg);
         project.setVisibility(ProjectVisibility.PRIVATE);
         return newRun(projects.saveAndFlush(project));
     }

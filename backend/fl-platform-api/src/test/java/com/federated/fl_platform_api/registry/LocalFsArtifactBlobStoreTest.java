@@ -1,14 +1,23 @@
 package com.federated.fl_platform_api.registry;
 
+import com.federated.fl_platform_api.repository.ArtifactBlobRepository;
+import com.federated.fl_platform_api.repository.ModelArtifactRepository;
 import com.federated.fl_platform_api.service.LocalFsArtifactBlobStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class LocalFsArtifactBlobStoreTest {
 
@@ -75,5 +84,63 @@ class LocalFsArtifactBlobStoreTest {
         assertThatThrownBy(() -> s.get(key))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("integrity check failed");
+    }
+
+    @Test
+    void verifyAndSize_and_openStream_verifyBytesWithoutTampering(@TempDir Path root) throws Exception {
+        LocalFsArtifactBlobStore s = store(root);
+        byte[] content = "streaming-model-payload".getBytes(StandardCharsets.UTF_8);
+        String key = s.put(content);
+
+        assertThat(s.verifyAndSize(key)).isEqualTo(content.length);
+        try (InputStream in = s.openStream(key)) {
+            assertThat(in.readAllBytes()).isEqualTo(content);
+        }
+
+        Path blobPath = root.resolve(key.substring(0, 2)).resolve(key.substring(2, 4)).resolve(key);
+        Files.write(blobPath, "CORRUPT".getBytes(StandardCharsets.UTF_8));
+        assertThatThrownBy(() -> s.verifyAndSize(key))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("integrity check failed");
+        try (InputStream tampered = s.openStream(key)) {
+            assertThatThrownBy(tampered::readAllBytes)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("integrity check failed");
+        }
+    }
+
+    @Test
+    void purgeUnreferencedBlobs_dryRunAndLiveSweep_respectsReferencedSetAndPrunesDirs(@TempDir Path root) {
+        ModelArtifactRepository artifactRepo = mock(ModelArtifactRepository.class);
+        ArtifactBlobRepository blobRepo = mock(ArtifactBlobRepository.class);
+        LocalFsArtifactBlobStore s = new LocalFsArtifactBlobStore(root.toString(), artifactRepo, blobRepo);
+
+        byte[] keepBytes = "kept-weights".getBytes(StandardCharsets.UTF_8);
+        byte[] orphanBytes = "orphan-weights".getBytes(StandardCharsets.UTF_8);
+        String keepKey = s.put(keepBytes);
+        String orphanKey = s.put(orphanBytes);
+
+        when(artifactRepo.findAllReferencedBlobSha256s()).thenReturn(Set.of(keepKey));
+        when(blobRepo.countUnreferencedBlobs()).thenReturn(1L);
+        when(blobRepo.deleteUnreferencedBlobs()).thenReturn(1);
+
+        LocalFsArtifactBlobStore.GcResult dry = s.purgeUnreferencedBlobs(true);
+        assertThat(dry.dryRun()).isTrue();
+        assertThat(dry.scannedBlobs()).isEqualTo(2);
+        assertThat(dry.orphanBlobs()).isEqualTo(1);
+        assertThat(dry.reclaimedBytes()).isEqualTo(orphanBytes.length);
+        assertThat(dry.purgedDbRows()).isEqualTo(1L);
+        assertThat(dry.purgedSha256s()).containsExactly(orphanKey);
+        assertThat(s.exists(orphanKey)).isTrue();
+        verify(blobRepo, never()).deleteUnreferencedBlobs();
+
+        LocalFsArtifactBlobStore.GcResult live = s.purgeUnreferencedBlobs(false);
+        assertThat(live.dryRun()).isFalse();
+        assertThat(live.orphanBlobs()).isEqualTo(1);
+        assertThat(live.purgedDbRows()).isEqualTo(1L);
+        assertThat(s.exists(orphanKey)).isFalse();
+        assertThat(s.exists(keepKey)).isTrue();
+        assertThat(Files.exists(root.resolve(orphanKey.substring(0, 2)).resolve(orphanKey.substring(2, 4)))).isFalse();
+        verify(blobRepo).deleteUnreferencedBlobs();
     }
 }

@@ -2,11 +2,14 @@ package com.federated.fl_platform_api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.federated.fl_platform_api.model.OrgRole;
+import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.RoundResult;
 import com.federated.fl_platform_api.model.Run;
 import com.federated.fl_platform_api.model.RunStatus;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectRepository;
 import com.federated.fl_platform_api.repository.RoundResultRepository;
 import com.federated.fl_platform_api.repository.RunRepository;
@@ -36,6 +39,7 @@ class ProjectResultRunSelectionIntegrationTest {
     @Autowired RunRepository runs;
     @Autowired RoundResultRepository results;
     @Autowired UserRepository users;
+    @Autowired OrganizationMembershipRepository orgMemberships;
     @Autowired PasswordEncoder passwords;
     @Autowired ObjectMapper json;
 
@@ -43,8 +47,11 @@ class ProjectResultRunSelectionIntegrationTest {
 
     private User user() {
         String suffix = UUID.randomUUID().toString();
-        return users.saveAndFlush(new User("result-" + suffix, suffix + "@example.invalid",
+        User saved = users.saveAndFlush(new User("result-" + suffix, suffix + "@example.invalid",
                 passwords.encode("test-only-password")));
+        orgMemberships.saveAndFlush(new OrganizationMembership(
+                UUID.fromString("00000000-0000-0000-0000-000000000001"), saved.getId(), OrgRole.MEMBER));
+        return saved;
     }
 
     private Run run(Project project, int rounds) {

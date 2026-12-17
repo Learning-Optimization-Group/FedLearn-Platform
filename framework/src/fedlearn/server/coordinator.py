@@ -550,7 +550,7 @@ class FLCoordinator:
         if self.client_selector is None:
             return list(candidates)
         k = self.clients_per_round if target_k is None else int(target_k)
-        return self.client_selector.select(candidates, k, self.current_round)
+        return self.client_selector.select(self.current_round, candidates, k)
 
     def evaluate_readiness(self, profiles):
         """Run pre-round cohort readiness validation via an attached M19 gate."""
@@ -1089,6 +1089,13 @@ class FLCoordinator:
                 raise ValueError("fixed cohort initial parameters must be finite float32 head tensors")
             self._fixed_head_layout = {key: (tuple(value.shape), value.dtype) for key, value in params.items()}
         self._global_model_params = params
+        if (
+            self.update_recorder is not None
+            and not self.is_privacy_protected()
+            and params
+            and self.update_recorder.get_checkpoint(0) is None
+        ):
+            self.update_recorder.record_checkpoint(0, params)
 
     def _ordered_client_updates(self):
         """Keep fixed-cohort reduction independent of network arrival order."""

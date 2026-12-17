@@ -728,3 +728,65 @@ it('retries a snapshot round race and submits only the matching current round', 
   expect(ops.saveSubmittedRound).toHaveBeenCalledWith('r', 3);
   expect(ops.rejoin).not.toHaveBeenCalled();
 });
+
+describe('thermal and battery pause gating (MO-10)', () => {
+  it('pauses native compute on SERIOUS thermal state, tunes thermal threadpool, and resumes once NOMINAL', async () => {
+    const pauseEvents: (string | null)[] = [];
+    const h = {
+      ...hooks(),
+      onPauseChange: (p: { reason: string } | null) => pauseEvents.push(p ? p.reason : null),
+    };
+    const getDeviceMetrics = jest
+      .fn()
+      .mockResolvedValueOnce({ peakRssBytes: 1024, thermalState: 'SERIOUS', batteryLevel: 0.8, batteryCharging: false })
+      .mockResolvedValue({ peakRssBytes: 1024, thermalState: 'NOMINAL', batteryLevel: 0.8, batteryCharging: false });
+    const setThermalState = jest.fn().mockResolvedValue(2);
+    const getServerStatus = jest
+      .fn()
+      .mockResolvedValueOnce({ serverState: 'TRAINING', currentRound: 1 })
+      .mockResolvedValueOnce({ serverState: 'TRAINING', currentRound: 1 })
+      .mockResolvedValue({ serverState: 'COMPLETED', currentRound: 1 });
+    const ops = baseOps({
+      getServerStatus,
+      getDeviceMetrics,
+      setThermalState,
+    });
+
+    await runResilientRoundLoop({ runId: 'r', isFedAvg: true, cfg: CFG }, ops, { ...POLICY, pausePollMs: 5 }, h);
+
+    expect(setThermalState).toHaveBeenCalledWith('SERIOUS');
+    expect(setThermalState).toHaveBeenCalledWith('NOMINAL');
+    expect(ops.delay).toHaveBeenCalledWith(5);
+    expect(pauseEvents).toEqual(['thermal', null, null]);
+    expect(ops.runFedAvgRound).toHaveBeenCalledTimes(1);
+    expect(h.logs.some((l) => l.includes('thermal state: SERIOUS'))).toBe(true);
+    expect(h.logs).toContain('Device conditions safe — resuming training.');
+  });
+
+  it('pauses on low battery (< 0.15 unplugged) and exits cleanly on cooperative Stop', async () => {
+    let stop = false;
+    const pauseEvents: (string | null)[] = [];
+    const h = {
+      ...hooks(),
+      shouldStop: () => stop,
+      onPauseChange: (p: { reason: string } | null) => pauseEvents.push(p ? p.reason : null),
+    };
+    const ops = baseOps({
+      getDeviceMetrics: jest.fn().mockResolvedValue({
+        peakRssBytes: 1024,
+        thermalState: 'NOMINAL',
+        batteryLevel: 0.1,
+        batteryCharging: false,
+      }),
+      delay: jest.fn(async () => {
+        stop = true;
+      }),
+    });
+
+    await runResilientRoundLoop({ runId: 'r', isFedAvg: true, cfg: CFG }, ops, { ...POLICY, pausePollMs: 5 }, h);
+
+    expect(ops.runFedAvgRound).not.toHaveBeenCalled();
+    expect(pauseEvents).toEqual(['battery', null]);
+    expect(h.logs.some((l) => l.includes('Battery low'))).toBe(true);
+  });
+});

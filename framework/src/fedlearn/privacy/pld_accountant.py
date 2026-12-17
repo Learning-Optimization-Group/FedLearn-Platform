@@ -288,9 +288,15 @@ class DiscretizedPLD:
         per_op_tol = tail_tol / max(1, 2 * n.bit_length())
         while n > 0:
             if n & 1:
-                result = power if result is None else result.convolve(
-                    power, tail_tol=per_op_tol, max_grid_points=max_grid_points
-                )
+                if result is None:
+                    result = power
+                else:
+                    if power.dy > result.dy:
+                        result = result.coarsen_to_dy(power.dy)
+                    p_step = power.coarsen_to_dy(result.dy) if result.dy > power.dy else power
+                    result = result.convolve(
+                        p_step, tail_tol=per_op_tol, max_grid_points=max_grid_points
+                    )
             n >>= 1
             if n > 0:
                 power = power.convolve(power, tail_tol=per_op_tol, max_grid_points=max_grid_points)
@@ -556,6 +562,8 @@ class SubsampledGaussianPLD:
             y_min = -(math.log(q) + exponent)
         else:
             y_min = -math.log((1.0 - q) + q * math.exp(exponent))
+        if y_min > y_max:
+            y_min = y_max
 
         def cdf_fn(y: float) -> float:
             if y >= y_max:

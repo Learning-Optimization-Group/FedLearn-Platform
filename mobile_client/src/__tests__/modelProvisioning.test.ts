@@ -1,15 +1,25 @@
 import { api } from '../lib/restClient';
 import nativeCore from '../lib/nativeCore';
-import { fetchArtifact } from '../lib/artifactService';
+import { fetchArtifact, isArtifactServiceAvailable } from '../lib/artifactService';
 import { provisionTrainingBundle, ModelDeliveryUnavailableError, type ContractProgram } from '../lib/modelProvisioning';
 
 jest.mock('../lib/restClient', () => ({ api: { get: jest.fn(), defaults: { baseURL: 'http://127.0.0.1:8082' } } }));
-jest.mock('../lib/nativeCore', () => ({ __esModule: true, default: { stageBundleFile: jest.fn() } }));
-jest.mock('../lib/artifactService', () => ({ fetchArtifact: jest.fn() }));
+jest.mock('../lib/nativeCore', () => ({
+  __esModule: true,
+  default: { stageBundleFile: jest.fn() } as {
+    stageBundleFile: jest.Mock;
+    stageBundleFileChunk?: jest.Mock;
+  },
+}));
+jest.mock('../lib/artifactService', () => ({
+  fetchArtifact: jest.fn(),
+  isArtifactServiceAvailable: jest.fn(() => false),
+}));
 
 const mApi = api as unknown as { get: jest.Mock };
-const mCore = nativeCore as unknown as { stageBundleFile: jest.Mock };
+const mCore = nativeCore as unknown as { stageBundleFile: jest.Mock; stageBundleFileChunk?: jest.Mock };
 const mFetch = fetchArtifact as unknown as jest.Mock;
+const mArtifactAvail = isArtifactServiceAvailable as unknown as jest.Mock;
 
 const LOSS = 'a'.repeat(64);
 const INFER = 'b'.repeat(64);
@@ -44,7 +54,11 @@ function serve(dto: object = DTO) {
 }
 
 describe('provisionTrainingBundle', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mArtifactAvail.mockReturnValue(false);
+    delete mCore.stageBundleFileChunk;
+  });
 
   test('downloads each program the contract lists by its hash and size, streamed to disk natively', async () => {
     serve();
@@ -151,4 +165,65 @@ describe('provisionTrainingBundle', () => {
       serve({ ...DTO, [missing]: '' });
       await expect(provisionTrainingBundle('r1', PROGRAMS)).rejects.toBeInstanceOf(ModelDeliveryUnavailableError);
     });
+
+  test('streams fixture data via ArtifactService when available and SHA-256 + byte sizes are valid', async () => {
+    mArtifactAvail.mockReturnValue(true);
+    const inSha = 'D'.repeat(64);
+    const tgtSha = 'E'.repeat(64);
+    serve({ ...DTO, inputsSha256: inSha, targetsSha256: tgtSha, inputShape: [8, 4] });
+
+    const b = await provisionTrainingBundle('r1', PROGRAMS);
+
+    expect(mFetch).toHaveBeenCalledWith('/api/runs/r1/files/inputs.f32', 'd'.repeat(64), 8 * 4 * 4);
+    expect(mFetch).toHaveBeenCalledWith('/api/runs/r1/files/targets.i64', 'e'.repeat(64), 8 * 8);
+    expect(mCore.stageBundleFile).not.toHaveBeenCalled();
+    expect(b.inputsF32Path).toBe(`/data/files/artifacts/${'d'.repeat(64)}`);
+    expect(b.targetsI64Path).toBe(`/data/files/artifacts/${'e'.repeat(64)}`);
+  });
+
+  test('stages >48 KiB payloads in bounded 48 KiB chunks via stageBundleFileChunk when ArtifactService is unavailable', async () => {
+    const chunkSize = 48 * 1024;
+    const inputsBuf = new Uint8Array(chunkSize + 5);
+    inputsBuf.fill(0x41);
+    const targetsBuf = new Uint8Array([1, 2, 3, 4]);
+    const chunkMock = jest.fn().mockImplementation(
+      (name: string, _b64: string, idx: number, total: number) =>
+        Promise.resolve(idx === total - 1 ? `/data/files/chunked/${name}` : ''),
+    );
+    mCore.stageBundleFileChunk = chunkMock;
+
+    mApi.get.mockImplementation((url: string) => {
+      if (url === '/api/runs/r1/model-bundle') return Promise.resolve({ data: DTO });
+      if (url === '/api/runs/r1/files/inputs.f32') return Promise.resolve({ data: inputsBuf.buffer });
+      if (url === '/api/runs/r1/files/targets.i64') return Promise.resolve({ data: targetsBuf.buffer });
+      return Promise.reject(new Error('unexpected GET ' + url));
+    });
+    mFetch.mockImplementation((_url: string, sha: string) => Promise.resolve('/data/files/artifacts/' + sha));
+
+    const b = await provisionTrainingBundle('r1', PROGRAMS);
+
+    expect(b.inputsF32Path).toBe('/data/files/chunked/inputs.f32');
+    expect(b.targetsI64Path).toBe('/data/files/chunked/targets.i64');
+    expect(mCore.stageBundleFile).not.toHaveBeenCalled();
+
+    const inputsCalls = chunkMock.mock.calls.filter((c) => c[0] === 'inputs.f32');
+    expect(inputsCalls).toHaveLength(2);
+    expect(inputsCalls[0]).toEqual(['inputs.f32', expect.any(String), 0, 2, 'insha']);
+    // Intermediate 48 KiB chunk (divisible by 3) emits no base64 '=' padding.
+    expect((inputsCalls[0]![1] as string).endsWith('=')).toBe(false);
+    expect(inputsCalls[1]).toEqual(['inputs.f32', 'QUFBQUE=', 1, 2, 'insha']);
+  });
+
+  test('refuses >48 KiB payloads when neither ArtifactService nor stageBundleFileChunk is available', async () => {
+    const oversized = new Uint8Array(48 * 1024 + 1).buffer;
+    mApi.get.mockImplementation((url: string) => {
+      if (url === '/api/runs/r1/model-bundle') return Promise.resolve({ data: DTO });
+      if (url === '/api/runs/r1/files/inputs.f32') return Promise.resolve({ data: oversized });
+      if (url === '/api/runs/r1/files/targets.i64') return Promise.resolve({ data: new Uint8Array([1]).buffer });
+      return Promise.reject(new Error('unexpected GET ' + url));
+    });
+    mFetch.mockImplementation((_url: string, sha: string) => Promise.resolve('/data/files/artifacts/' + sha));
+
+    await expect(provisionTrainingBundle('r1', PROGRAMS)).rejects.toThrow(/legacy JSI limit/i);
+  });
 });
