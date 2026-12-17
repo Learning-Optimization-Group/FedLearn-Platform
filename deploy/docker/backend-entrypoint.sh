@@ -114,4 +114,15 @@ if [ "$is_deployed_profile" -eq 1 ] && [ "${APP_JWT_SECRET}" = "${APP_FL_TOKEN_S
   exit 1
 fi
 
+# Ensure every expected subdirectory exists on mounted persistent volumes so image symlinks
+# (such as /app/fl-runtime/data -> /var/lib/fedlearn/datasets) are never dangling across upgrades.
+mkdir -p \
+  /var/lib/fedlearn/models \
+  /var/lib/fedlearn/blob-cache \
+  /var/lib/fedlearn/artifact-store \
+  /var/lib/fedlearn/checkpoints \
+  /var/lib/fedlearn/bundles \
+  /var/lib/fedlearn/tmp \
+  /var/lib/fedlearn/datasets
+
 exec java -jar /app/app.jar "$@"
