@@ -20,6 +20,8 @@ __all__ = [
     "DPLedgerEntry",
     "GENESIS_PREV_SHA256",
     "UnlearningEvent",
+    "VALID_DP_ACCOUNTANTS",
+    "VALID_DP_ADJACENCIES",
     "WatermarkAttestation",
     "evaluate_regulatory_checks",
     "seal_compliance_card",
@@ -27,6 +29,8 @@ __all__ = [
 ]
 
 GENESIS_PREV_SHA256 = "0" * 64
+VALID_DP_ADJACENCIES = frozenset({"add_remove", "replace_one"})
+VALID_DP_ACCOUNTANTS = frozenset({"rdp", "gdp", "zcdp", "moments", "exact", "basic"})
 
 
 def _utc_now_iso() -> str:
@@ -163,6 +167,10 @@ def verify_card_chain(
                 errors.append(
                     f"card[{idx}] round_index regressed ({card.round_index} < {prev.round_index})"
                 )
+            if card.run_id != cards[0].run_id:
+                errors.append(
+                    f"card[{idx}] run_id mismatch ({card.run_id!r} != {cards[0].run_id!r})"
+                )
 
         try:
             payload = _canonical_card_bytes(card)
@@ -197,8 +205,9 @@ def evaluate_regulatory_checks(
     *,
     require_dp: bool = False,
     require_watermark: bool = False,
+    require_unlearning: bool = False,
 ) -> Dict[str, bool]:
-    """Evaluate EU AI Act (Art. 11/12/50) and HIPAA (§164.312(b)/§164.514(b)) checks."""
+    """Evaluate EU AI Act (Art. 11/12/50), HIPAA (§164.312(b)/§164.514(b)), and GDPR Art. 17."""
     seal_ok = _seal_intact(card)
     art11_ok = (
         bool(card.model_sha256.strip())
@@ -217,8 +226,11 @@ def evaluate_regulatory_checks(
         att = card.watermark_attestation
         art50_ok = (
             bool(att.verified)
+            and bool(att.model_sha256.strip())
             and att.model_sha256 == card.model_sha256
+            and math.isfinite(att.bit_detection_rate)
             and 0.0 <= att.bit_detection_rate <= 1.0
+            and math.isfinite(att.p_value)
             and 0.0 <= att.p_value <= 0.05
         )
     else:
@@ -232,17 +244,48 @@ def evaluate_regulatory_checks(
     )
 
     entries_ok = all(
-        math.isfinite(e.epsilon)
+        e.round_index >= 0
+        and math.isfinite(e.epsilon)
         and e.epsilon >= 0.0
         and math.isfinite(e.delta)
         and 0.0 < e.delta < 1.0
+        and math.isfinite(e.noise_multiplier)
+        and e.noise_multiplier >= 0.0
+        and math.isfinite(e.clip_norm)
+        and e.clip_norm >= 0.0
+        and e.cohort_size >= 0
         and bool(e.mechanism.strip())
+        and e.accountant in VALID_DP_ACCOUNTANTS
+        and e.adjacency in VALID_DP_ADJACENCIES
+        and (
+            e.cumulative_epsilon is None
+            or (math.isfinite(e.cumulative_epsilon) and e.cumulative_epsilon >= 0.0)
+        )
         for e in card.dp_ledger
     )
-    cum_vals = [e.cumulative_epsilon for e in card.dp_ledger if e.cumulative_epsilon is not None]
-    spent_eps = max(cum_vals) if cum_vals else sum(e.epsilon for e in card.dp_ledger)
-    eps_ok = (card.max_epsilon_budget is None) or (spent_eps <= card.max_epsilon_budget)
-    delta_ok = (
+    spent_eps = 0.0
+    prev_cum: Optional[float] = None
+    for entry in card.dp_ledger:
+        if entry.cumulative_epsilon is not None:
+            if prev_cum is not None and entry.cumulative_epsilon < prev_cum - 1e-12:
+                entries_ok = False
+            prev_cum = entry.cumulative_epsilon
+            spent_eps = max(spent_eps, entry.cumulative_epsilon)
+        else:
+            spent_eps += entry.epsilon
+
+    eps_budget_valid = (
+        card.max_epsilon_budget is None
+        or (math.isfinite(card.max_epsilon_budget) and card.max_epsilon_budget > 0.0)
+    )
+    delta_budget_valid = (
+        card.max_delta_budget is None
+        or (math.isfinite(card.max_delta_budget) and 0.0 < card.max_delta_budget < 1.0)
+    )
+    eps_ok = eps_budget_valid and (
+        card.max_epsilon_budget is None or spent_eps <= card.max_epsilon_budget
+    )
+    delta_ok = delta_budget_valid and (
         (card.max_delta_budget is None)
         or (not card.dp_ledger)
         or (max(e.delta for e in card.dp_ledger) <= card.max_delta_budget)
@@ -255,6 +298,17 @@ def evaluate_regulatory_checks(
         and delta_ok
         and (len(card.dp_ledger) > 0 if require_dp else True)
     )
+    unlearning_events_ok = all(
+        bool(ev.verified)
+        and bool(ev.event_id.strip())
+        and bool(ev.target_client_id.strip())
+        and bool(ev.method.strip())
+        and ev.round_index >= 0
+        for ev in card.unlearning_events
+    )
+    gdpr_art17_ok = unlearning_events_ok and (
+        len(card.unlearning_events) > 0 if require_unlearning else True
+    )
 
     return {
         "eu_ai_act_art11_technical_docs": art11_ok,
@@ -262,5 +316,6 @@ def evaluate_regulatory_checks(
         "eu_ai_act_art50_watermark_transparency": art50_ok,
         "hipaa_164_312b_audit_controls": hipaa_audit_ok,
         "hipaa_164_514b_deidentification": hipaa_deid_ok,
-        "unlearning_attestation_verified": all(ev.verified for ev in card.unlearning_events),
+        "gdpr_art17_right_to_erasure": gdpr_art17_ok,
+        "unlearning_attestation_verified": unlearning_events_ok,
     }

@@ -75,6 +75,12 @@ def _optimize_hinge(
     *, steps: int, lr: float, margin: float, anchor_lambda: float,
 ) -> np.ndarray:
     """Minimize hinge embedding loss plus continual-learning L2 anchor on one subspace."""
+    if steps < 1 or not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError("steps must be >= 1 and lr must be finite and > 0")
+    if not math.isfinite(margin) or margin <= 0.0:
+        raise ValueError("margin must be finite and > 0")
+    if not math.isfinite(anchor_lambda) or anchor_lambda < 0.0:
+        raise ValueError("anchor_lambda must be finite and >= 0")
     w = sub_w.astype(np.float64, copy=True)
     lip = float(np.linalg.norm(proj, ord=2) ** 2) + anchor_lambda
     step_lr = min(float(lr), 1.5 / lip) if lip > 0.0 else float(lr)
@@ -257,6 +263,10 @@ class FedWatermarkRegistry:
     ) -> OwnershipReport:
         """Run dual white-box (BDR + binomial tail) and optional black-box trigger checks."""
         arr = self._validate(model_params)
+        if not 0.0 < alpha < 1.0 or not math.isfinite(alpha):
+            raise ValueError("alpha must lie strictly in (0, 1)")
+        if not 0.0 <= bdr_threshold <= 1.0 or not math.isfinite(bdr_threshold):
+            raise ValueError("bdr_threshold must lie in [0, 1]")
         extracted = np.where(_matvec(self.E_global, arr[self.main_idx]) >= 0.0, 1.0, -1.0)
         matches = int(np.sum(extracted == self.global_bits))
         bdr = matches / self.watermark_bits
@@ -273,11 +283,15 @@ class FedWatermarkRegistry:
                 chance = float(res[2]) if len(res) > 2 else trigger_chance
                 if total < 1 or not 0 <= correct <= total:
                     raise ValueError(f"invalid trigger_eval counts {(correct, total)!r}")
+                if not 0.0 < chance < 1.0 or not math.isfinite(chance):
+                    raise ValueError(f"trigger_chance must lie in (0, 1), got {chance!r}")
                 trig_acc = correct / total
                 trig_p = _binom_upper_tail(correct, total, chance)
                 bb_ok = trig_p <= alpha
             else:
                 trig_acc = float(res)
+                if not 0.0 <= trig_acc <= 1.0 or not math.isfinite(trig_acc):
+                    raise ValueError(f"trigger_eval accuracy must lie in [0, 1], got {trig_acc!r}")
                 if trigger_total is not None and trigger_total > 0:
                     correct = max(0, min(trigger_total, int(round(trig_acc * trigger_total))))
                     trig_p = _binom_upper_tail(correct, trigger_total, trigger_chance)
@@ -292,6 +306,7 @@ class FedWatermarkRegistry:
 
     def trace_traitors(
         self, model_params: np.ndarray, *, top_k: Optional[int] = 5, fss_cap: float = 1.0,
+        alpha: float = 0.01, bonferroni: bool = True,
     ) -> List[TraitorAttribution]:
         """Rank enrolled clients by Tardos z-score, FedTracker FSS, and bit match rate."""
         arr = self._validate(model_params)
@@ -300,11 +315,15 @@ class FedWatermarkRegistry:
         bits = (_matvec(self.E_fp, arr[self.fp_idx]) >= 0.0).astype(np.int8)
         z_scores = self.codebook.score_clients(bits)
         match_rates = self.codebook.bit_match_rates(bits)
+        z_thresh = self.codebook.accusation_threshold(
+            alpha=alpha, num_clients=len(z_scores), bonferroni=bonferroni
+        )
         ranked = [
             TraitorAttribution(
                 client_id=cid, tardos_z_score=z_scores[cid],
                 fss_score=self.compute_fss(arr, cid, hinge_cap=fss_cap),
                 bit_match_rate=match_rates[cid],
+                is_accused=(z_scores[cid] >= z_thresh),
             )
             for cid in z_scores
         ]

@@ -15,6 +15,26 @@ import numpy as np
 __all__ = ["TardosCodebook", "TraitorAttribution"]
 
 
+def _normal_cdf(z: float) -> float:
+    return 0.5 * math.erfc(-z / math.sqrt(2.0))
+
+
+def _inv_normal_upper_tail(alpha: float) -> float:
+    """Return z such that P(N(0, 1) >= z) == alpha using stdlib math.erfc bisection."""
+    if not 0.0 < alpha < 0.5 or not math.isfinite(alpha):
+        raise ValueError(f"alpha must lie strictly in (0, 0.5), got {alpha!r}")
+    lo, hi = 0.0, 16.0
+    while 1.0 - _normal_cdf(hi) > alpha:
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if 1.0 - _normal_cdf(mid) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 @dataclass(frozen=True)
 class TraitorAttribution:
     """Attribution scores ranking an enrolled client as a potential leaker."""
@@ -23,6 +43,7 @@ class TraitorAttribution:
     tardos_z_score: float
     fss_score: float
     bit_match_rate: float
+    is_accused: bool = False
 
 
 class TardosCodebook:
@@ -114,3 +135,58 @@ class TardosCodebook:
             cid: float(np.mean(code == y_bits))
             for cid, code in self._codewords.items()
         }
+
+    def accusation_threshold(
+        self,
+        *,
+        alpha: float = 0.01,
+        num_clients: int | None = None,
+        bonferroni: bool = True,
+    ) -> float:
+        """Return the N(0, 1) Tardos z-score cutoff for false-positive rate ``alpha``.
+
+        Applies a Bonferroni correction over ``num_clients`` (or enrolled cohort size)
+        when ``bonferroni=True`` so family-wise innocent accusation probability <= ``alpha``.
+        """
+        if not 0.0 < alpha < 0.5 or not math.isfinite(alpha):
+            raise ValueError(f"alpha must lie strictly in (0, 0.5), got {alpha!r}")
+        n_enrolled = len(self._codewords) if num_clients is None else int(num_clients)
+        if n_enrolled < 1:
+            raise ValueError("num_clients must be >= 1")
+        eff_alpha = (alpha / float(n_enrolled)) if bonferroni else alpha
+        return float(_inv_normal_upper_tail(eff_alpha))
+
+    def collusion_bound_check(
+        self,
+        *,
+        alpha: float = 0.01,
+        num_clients: int | None = None,
+    ) -> Dict[str, float | int | bool]:
+        """Report asymptotic Tardos code-length sufficiency for ``max_colluders``."""
+        n_clients = max(1, len(self._codewords) if num_clients is None else int(num_clients))
+        if not 0.0 < alpha < 0.5 or not math.isfinite(alpha):
+            raise ValueError(f"alpha must lie strictly in (0, 0.5), got {alpha!r}")
+        # Symmetric Tardos scaling: m_min ~ ceil(pi^2 * c^2 * ln(N / alpha) / 2).
+        min_code_len = int(math.ceil(0.5 * (math.pi ** 2) * (self.max_colluders ** 2) * math.log(n_clients / alpha)))
+        return {
+            "code_len": self.code_len,
+            "max_colluders": self.max_colluders,
+            "num_clients": n_clients,
+            "recommended_min_code_len": min_code_len,
+            "meets_asymptotic_bound": self.code_len >= min_code_len,
+            "accusation_threshold_z": self.accusation_threshold(alpha=alpha, num_clients=n_clients),
+        }
+
+    def flag_suspects(
+        self,
+        extracted_bits: Sequence[float] | np.ndarray,
+        *,
+        alpha: float = 0.01,
+        bonferroni: bool = True,
+    ) -> Tuple[float, Dict[str, bool]]:
+        """Score enrolled clients and return ``(z_threshold, {client_id: is_accused})``."""
+        scores = self.score_clients(extracted_bits)
+        if not scores:
+            return self.accusation_threshold(alpha=alpha, num_clients=1, bonferroni=False), {}
+        thresh = self.accusation_threshold(alpha=alpha, num_clients=len(scores), bonferroni=bonferroni)
+        return thresh, {cid: (z >= thresh) for cid, z in scores.items()}

@@ -5,6 +5,8 @@ Pure Python + NumPy implementation using only standard-library and NumPy primiti
 
 from fedlearn.watermarking.compliance_card import (
     GENESIS_PREV_SHA256,
+    VALID_DP_ACCOUNTANTS,
+    VALID_DP_ADJACENCIES,
     ComplianceAuditCard,
     DPLedgerEntry,
     UnlearningEvent,
@@ -33,6 +35,8 @@ __all__ = [
     "TardosCodebook",
     "TraitorAttribution",
     "UnlearningEvent",
+    "VALID_DP_ACCOUNTANTS",
+    "VALID_DP_ADJACENCIES",
     "WatermarkAttestation",
     "evaluate_regulatory_checks",
     "seal_compliance_card",
