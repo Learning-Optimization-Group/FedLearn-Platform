@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Literal
+from typing import Any, Literal, Optional, Tuple
 
 import numpy as np
 
-DefenseMode = Literal["marvell", "maxnorm", "dp_grad", "none"]
-_VALID_MODES = frozenset({"marvell", "maxnorm", "dp_grad", "none"})
+DefenseMode = Literal["marvell", "maxnorm", "dp_grad", "rr_with_prior", "none"]
+_VALID_MODES = frozenset({"marvell", "maxnorm", "dp_grad", "rr_with_prior", "none"})
 _ADJACENCY_FACTORS = {"add_remove": 1.0, "replace_one": 2.0}
 _PHI = (math.sqrt(5.0) - 1.0) / 2.0
 _LOG_HALF = math.log(0.5)
@@ -56,7 +56,16 @@ def _ensure_finite_array(arr: np.ndarray, name: str) -> np.ndarray:
 
 @dataclass(frozen=True)
 class VFLDefenseConfig:
-    """Configuration for forward embedding and backward gradient defenses."""
+    """Configuration for forward embedding and backward gradient defenses.
+
+    Notes on ``mode="rr_with_prior"``:
+        Randomized Response is applied **once** to aligned labels before the
+        training epoch loop in ``VerticalSplitTrainer.fit()`` (never re-flipped per
+        epoch or batch). Formal ``epsilon``-LDP holds strictly when
+        ``rr_prior is None`` (uniform over non-true classes) or ``num_classes == 2``;
+        for ``K >= 3`` with a skewed ``rr_prior``, non-uniform transition ratios can
+        exceed ``exp(rr_epsilon)`` and violate formal ``epsilon``-LDP.
+    """
 
     mode: DefenseMode = "none"
     marvell_budget: float = 4.0
@@ -66,6 +75,9 @@ class VFLDefenseConfig:
     embed_noise_std: float = 0.0
     label_smoothing: float = 0.0
     use_passport: bool = False
+    rr_epsilon: Optional[float] = None
+    rr_prior: Optional[Tuple[float, ...]] = None
+    audit_max_samples: int = 512
 
     def __post_init__(self) -> None:
         if self.mode not in _VALID_MODES:
@@ -84,6 +96,19 @@ class VFLDefenseConfig:
         ls = _ensure_finite_float(self.label_smoothing, "label_smoothing")
         if not (0.0 <= ls < 1.0):
             raise ValueError("label_smoothing must satisfy 0.0 <= label_smoothing < 1.0")
+        if self.rr_epsilon is not None:
+            if _ensure_finite_float(self.rr_epsilon, "rr_epsilon") <= 0.0:
+                raise ValueError("rr_epsilon must be positive when provided")
+        if self.mode == "rr_with_prior" and self.rr_epsilon is None:
+            raise ValueError("rr_epsilon must be provided and positive when mode='rr_with_prior'")
+        if self.rr_prior is not None:
+            prior_tuple = tuple(_ensure_finite_float(p, "rr_prior") for p in self.rr_prior)
+            if len(prior_tuple) < 2 or any(p < 0.0 for p in prior_tuple) or sum(prior_tuple) <= 0.0:
+                raise ValueError("rr_prior must contain at least 2 finite non-negative entries with positive sum")
+            object.__setattr__(self, "rr_prior", prior_tuple)
+        if isinstance(self.audit_max_samples, bool) or int(self.audit_max_samples) < 1:
+            raise ValueError("audit_max_samples must be an integer >= 1")
+        object.__setattr__(self, "audit_max_samples", int(self.audit_max_samples))
 
 
 def _validate_binary_grads(
@@ -300,7 +325,13 @@ def rr_with_prior(
     prior: np.ndarray | None = None,
     rng: np.random.Generator | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Apply epsilon-LDP Randomized Response with optional prior-weighted flipping."""
+    """Apply Randomized Response with optional prior-weighted flipping.
+
+    Formal ``epsilon``-LDP holds strictly when ``prior is None`` (uniform over
+    non-true classes) or ``num_classes == 2``. For ``num_classes >= 3`` with a
+    skewed ``prior``, non-uniform flip weights can break the ``exp(epsilon)``
+    likelihood ratio bound.
+    """
     eps = _ensure_finite_float(epsilon, "epsilon")
     if eps <= 0.0:
         raise ValueError("epsilon must be positive")
@@ -415,3 +446,229 @@ def label_leak_auc(grads: np.ndarray, binary_labels: np.ndarray) -> dict[str, fl
     u = delta / dnorm
     cos_sim = np.sum(g * u[None, :], axis=1) / np.maximum(norms, 1e-12)
     return {"norm_auc": norm_auc, "direction_auc": _symmetric_roc_auc(y, cos_sim)}
+
+
+def _u_center_distance_matrix(dist: np.ndarray) -> np.ndarray:
+    """Compute U-centered symmetric zero-diagonal matrix for B >= 4."""
+    b = dist.shape[0]
+    row_sum = np.sum(dist, axis=1)
+    total = float(np.sum(row_sum))
+    u_mat = (
+        dist
+        - row_sum[:, None] / float(b - 2)
+        - row_sum[None, :] / float(b - 2)
+        + total / float((b - 1) * (b - 2))
+    )
+    np.fill_diagonal(u_mat, 0.0)
+    return u_mat
+
+
+def _empty_vfl_leakage_metrics() -> dict[str, float]:
+    return {
+        "norm_auc": 0.5,
+        "direction_auc": 0.5,
+        "spectral_auc": 0.5,
+        "grad_norm_cov": 0.0,
+        "grad_isotropy_ratio": 0.0,
+        "grad_label_dcor": 0.0,
+    }
+
+
+def audit_vfl_leakage(
+    grads_or_embeds: np.ndarray,
+    labels: np.ndarray,
+    *,
+    max_audit_samples: int = 512,
+    seed: int | None = 0,
+) -> dict[str, float]:
+    """Audit passive binary or multiclass label leakage in cut gradients/embeddings.
+
+    Pure-NumPy implementation bounded by ``max_audit_samples`` using Gram-based
+    pairwise distances (no ``(B, B, d)`` 3D broadcasting), nominal one-hot
+    U-centered distance correlation, and rank-bounded spectrum isotropy over
+    ``r = min(B - 1, d)``.
+    """
+    if isinstance(max_audit_samples, bool) or int(max_audit_samples) < 1:
+        raise ValueError("max_audit_samples must be an integer >= 1")
+    cap = int(max_audit_samples)
+
+    x = np.asarray(grads_or_embeds, dtype=np.float64)
+    if x.ndim != 2 or x.shape[1] == 0:
+        raise ValueError(f"grads_or_embeds must be non-empty 2D with d >= 1, got shape {x.shape}")
+    _ensure_finite_array(x, "grads_or_embeds")
+
+    y = np.asarray(labels)
+    if y.ndim != 1 or y.shape[0] != x.shape[0]:
+        raise ValueError(f"labels must have shape {(x.shape[0],)}, got {y.shape}")
+    if np.issubdtype(y.dtype, np.number):
+        _ensure_finite_array(y.astype(np.float64), "labels")
+
+    n_total = x.shape[0]
+    if n_total < 2:
+        return _empty_vfl_leakage_metrics()
+
+    if n_total > cap:
+        rng = np.random.default_rng(seed)
+        idx = np.sort(rng.choice(n_total, size=cap, replace=False))
+        x_sub = x[idx]
+        y_sub = y[idx]
+    else:
+        x_sub = x
+        y_sub = y
+
+    _, y_idx = np.unique(y_sub, return_inverse=True)
+    num_classes = int(np.max(y_idx)) + 1 if y_idx.size > 0 else 0
+    b_size, dim = x_sub.shape
+
+    norms = np.linalg.norm(x_sub, axis=1)
+    mean_norm = float(np.mean(norms))
+    grad_norm_cov = float(np.std(norms) / mean_norm) if mean_norm > 1e-12 else 0.0
+
+    if num_classes < 2:
+        norm_auc = 0.5
+        direction_auc = 0.5
+    else:
+        norm_aucs = [
+            _symmetric_roc_auc((y_idx == cls_id).astype(np.int64), norms)
+            for cls_id in range(num_classes)
+        ]
+        norm_auc = float(np.mean(norm_aucs))
+
+        dir_aucs: list[float] = []
+        safe_norms = np.maximum(norms, 1e-12)
+        for cls_id in range(num_classes):
+            mask = y_idx == cls_id
+            delta = x_sub[mask].mean(axis=0) - x_sub[~mask].mean(axis=0)
+            dnorm = float(np.linalg.norm(delta))
+            if dnorm <= 1e-12:
+                dir_aucs.append(0.5)
+            else:
+                cos_sim = np.einsum("bd,d->b", x_sub, delta / dnorm) / safe_norms
+                dir_aucs.append(_symmetric_roc_auc(mask.astype(np.int64), cos_sim))
+        direction_auc = float(np.mean(dir_aucs))
+
+    x_centered = x_sub - np.mean(x_sub, axis=0, keepdims=True)
+    rank_cap = min(b_size - 1, dim)
+    if rank_cap < 1 or float(np.max(np.abs(x_centered))) <= 1e-12:
+        grad_isotropy_ratio = 0.0
+        spectral_auc = 0.5
+    else:
+        u_mat, s_vals, _ = np.linalg.svd(x_centered, full_matrices=False)
+        s_rank = s_vals[:rank_cap]
+        if s_rank.size == 0 or s_rank[0] <= 1e-12:
+            grad_isotropy_ratio = 0.0
+            spectral_auc = 0.5
+        else:
+            grad_isotropy_ratio = float(np.clip((s_rank[-1] / s_rank[0]) ** 2, 0.0, 1.0))
+            if num_classes < 2:
+                spectral_auc = 0.5
+            else:
+                active_modes = int(np.sum(s_rank > 1e-12))
+                num_modes = min(num_classes - 1, rank_cap, active_modes)
+                if num_modes < 1:
+                    spectral_auc = 0.5
+                else:
+                    proj = u_mat[:, :num_modes] * s_rank[:num_modes][None, :]
+                    spec_aucs = []
+                    for cls_id in range(num_classes):
+                        cls_mask = (y_idx == cls_id).astype(np.int64)
+                        spec_aucs.append(
+                            max(
+                                _symmetric_roc_auc(cls_mask, proj[:, mode_idx])
+                                for mode_idx in range(num_modes)
+                            )
+                        )
+                    spectral_auc = float(np.mean(spec_aucs))
+
+    if b_size < 4 or num_classes < 2 or float(np.max(np.abs(x_centered))) <= 1e-12:
+        grad_label_dcor = 0.0
+    else:
+        sq_norms = np.sum(x_centered * x_centered, axis=1)
+        gram = np.einsum("ik,jk->ij", x_centered, x_centered)
+        dist_sq = sq_norms[:, None] + sq_norms[None, :] - 2.0 * gram
+        np.maximum(dist_sq, 0.0, out=dist_sq)
+        np.fill_diagonal(dist_sq, 0.0)
+        dist_x = np.sqrt(dist_sq)
+        dist_y = (y_idx[:, None] != y_idx[None, :]).astype(np.float64) * math.sqrt(2.0)
+
+        u_x = _u_center_distance_matrix(dist_x)
+        u_y = _u_center_distance_matrix(dist_y)
+        inv_scale = 1.0 / float(b_size * (b_size - 3))
+        dvar_x = float(np.sum(u_x * u_x)) * inv_scale
+        dvar_y = float(np.sum(u_y * u_y)) * inv_scale
+        if dvar_x <= 1e-18 or dvar_y <= 1e-18:
+            grad_label_dcor = 0.0
+        else:
+            dcov2_xy = max(0.0, float(np.sum(u_x * u_y)) * inv_scale)
+            grad_label_dcor = math.sqrt(min(1.0, dcov2_xy / math.sqrt(dvar_x * dvar_y)))
+
+    return {
+        "norm_auc": float(norm_auc),
+        "direction_auc": float(direction_auc),
+        "spectral_auc": float(spectral_auc),
+        "grad_norm_cov": float(grad_norm_cov),
+        "grad_isotropy_ratio": float(grad_isotropy_ratio),
+        "grad_label_dcor": float(grad_label_dcor),
+    }
+
+
+class LeakageAuditGate:
+    """Passive ``"observe"`` leakage audit gate that never mutates gradients or labels."""
+
+    def __init__(
+        self,
+        *,
+        mode: Literal["observe"] = "observe",
+        max_auc: float = 0.75,
+        max_dcor: float = 0.35,
+        max_norm_cov: Optional[float] = None,
+        max_audit_samples: int = 512,
+        seed: int | None = 0,
+    ) -> None:
+        if mode != "observe":
+            raise ValueError(f"LeakageAuditGate only supports passive mode='observe', got {mode!r}")
+        auc_lim = _ensure_finite_float(max_auc, "max_auc")
+        if not (0.5 <= auc_lim <= 1.0):
+            raise ValueError("max_auc must lie in [0.5, 1.0]")
+        dcor_lim = _ensure_finite_float(max_dcor, "max_dcor")
+        if not (0.0 <= dcor_lim <= 1.0):
+            raise ValueError("max_dcor must lie in [0.0, 1.0]")
+        if max_norm_cov is not None and _ensure_finite_float(max_norm_cov, "max_norm_cov") < 0.0:
+            raise ValueError("max_norm_cov must be non-negative when provided")
+        if isinstance(max_audit_samples, bool) or int(max_audit_samples) < 1:
+            raise ValueError("max_audit_samples must be an integer >= 1")
+        self.mode: Literal["observe"] = mode
+        self.max_auc = auc_lim
+        self.max_dcor = dcor_lim
+        self.max_norm_cov = None if max_norm_cov is None else float(max_norm_cov)
+        self.max_audit_samples = int(max_audit_samples)
+        self.seed = seed
+
+    def evaluate(self, grads_or_embeds: np.ndarray, labels: np.ndarray) -> dict[str, Any]:
+        """Compute passive leakage metrics and threshold warnings without mutating inputs."""
+        metrics = audit_vfl_leakage(
+            grads_or_embeds,
+            labels,
+            max_audit_samples=self.max_audit_samples,
+            seed=self.seed,
+        )
+        warnings: list[str] = []
+        for auc_key in ("norm_auc", "direction_auc", "spectral_auc"):
+            if metrics[auc_key] > self.max_auc:
+                warnings.append(f"{auc_key}={metrics[auc_key]:.4f} > max_auc={self.max_auc:.4f}")
+        if metrics["grad_label_dcor"] > self.max_dcor:
+            warnings.append(
+                f"grad_label_dcor={metrics['grad_label_dcor']:.4f} > max_dcor={self.max_dcor:.4f}"
+            )
+        if self.max_norm_cov is not None and metrics["grad_norm_cov"] > self.max_norm_cov:
+            warnings.append(
+                f"grad_norm_cov={metrics['grad_norm_cov']:.4f} > max_norm_cov={self.max_norm_cov:.4f}"
+            )
+        return {
+            "exceeded": bool(warnings),
+            "warnings": warnings,
+            "metrics": metrics,
+        }
+
+    observe = evaluate
+    __call__ = evaluate

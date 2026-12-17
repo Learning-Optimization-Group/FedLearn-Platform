@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from typing import Any, Protocol, Sequence, runtime_checkable
+import warnings
 
 import numpy as np
 
@@ -10,10 +11,11 @@ from fedlearn.vfl.ecdh_psi import PSIAlignment, run_ecdh_psi
 from fedlearn.vfl.label_defense import (
     FedPassPassport,
     VFLDefenseConfig,
+    audit_vfl_leakage,
     clip_and_noise,
-    label_leak_auc,
     marvell_perturb,
     maxnorm_perturb,
+    rr_with_prior,
 )
 
 
@@ -386,13 +388,14 @@ class VerticalSplitTrainer:
             )
         return g
 
-    def train_step(
+    def _execute_step(
         self,
         party_features: Sequence[np.ndarray],
         labels: np.ndarray,
+        *,
         compute_leakage: bool = False,
-    ) -> dict[str, Any]:
-        """Execute one forward, defense-perturbed backward, and optimizer step."""
+        capture_diag_grad: bool = False,
+    ) -> tuple[dict[str, Any], np.ndarray | None]:
         if len(party_features) != len(self.bottom_models):
             raise ValueError("party_features length must match bottom_models length")
         embeds = []
@@ -431,12 +434,42 @@ class VerticalSplitTrainer:
             model.step(self.lr)
 
         out: dict[str, Any] = {"loss": float(loss)}
-        if compute_leakage:
+        diag_grad: np.ndarray | None = None
+        if compute_leakage or capture_diag_grad:
             diag_idx = next(
                 (i for i in range(len(defended_grads)) if i != self.active_party),
                 0,
             )
-            out["leakage"] = label_leak_auc(defended_grads[diag_idx], labels)
+            diag_grad = defended_grads[diag_idx]
+            if compute_leakage:
+                out["leakage"] = audit_vfl_leakage(
+                    diag_grad,
+                    labels,
+                    max_audit_samples=self.defense.audit_max_samples,
+                )
+        return out, diag_grad if capture_diag_grad else None
+
+    def train_step(
+        self,
+        party_features: Sequence[np.ndarray],
+        labels: np.ndarray,
+        compute_leakage: bool = False,
+    ) -> dict[str, Any]:
+        """Execute one forward, defense-perturbed backward, and optimizer step."""
+        if self.defense.mode == "rr_with_prior":
+            warnings.warn(
+                "VFLDefenseConfig(mode='rr_with_prior') applies randomized response once in "
+                "VerticalSplitTrainer.fit(); calling train_step() directly uses labels as provided "
+                "without re-randomizing.",
+                UserWarning,
+                stacklevel=2,
+            )
+        out, _ = self._execute_step(
+            party_features,
+            labels,
+            compute_leakage=compute_leakage,
+            capture_diag_grad=False,
+        )
         return out
 
     def fit(
@@ -456,24 +489,71 @@ class VerticalSplitTrainer:
             ap = 0 if active_party is None else active_party
             xs, y, _ = self.align_datasets(party_ids, xs, y, active_party=ap)
         n = y.shape[0]
-        if n == 0:
+        if n == 0 or epochs <= 0:
             return []
         if batch_size is not None and batch_size <= 0:
             raise ValueError("batch_size must be positive when provided")
+
+        y_train = y
+        if self.defense.mode == "rr_with_prior":
+            if self.defense.rr_epsilon is None:
+                raise ValueError("rr_epsilon must be configured when mode='rr_with_prior'")
+            if hasattr(self.top_model, "num_classes"):
+                num_classes = int(self.top_model.num_classes)
+            elif self.defense.rr_prior is not None:
+                num_classes = len(self.defense.rr_prior)
+            else:
+                num_classes = max(2, int(np.max(y)) + 1)
+            prior_arr = (
+                np.asarray(self.defense.rr_prior, dtype=np.float64)
+                if self.defense.rr_prior is not None
+                else None
+            )
+            if prior_arr is not None and prior_arr.shape != (num_classes,):
+                raise ValueError(
+                    f"rr_prior length {prior_arr.shape[0]} must match num_classes={num_classes}"
+                )
+            y_train, _ = rr_with_prior(
+                y,
+                epsilon=self.defense.rr_epsilon,
+                num_classes=num_classes,
+                prior=prior_arr,
+                rng=self._rng,
+            )
+
         bs = n if batch_size is None or batch_size >= n else int(batch_size)
+        audit_cap = self.defense.audit_max_samples
         history: list[dict[str, Any]] = []
         for epoch in range(epochs):
             perm = self._rng.permutation(n)
             losses: list[float] = []
-            last_leak: dict[str, float] | None = None
+            audit_grads: list[np.ndarray] = []
+            audit_labels: list[np.ndarray] = []
+            audit_collected = 0
             for start in range(0, n, bs):
                 idx = perm[start : start + bs]
-                res = self.train_step([x[idx] for x in xs], y[idx], compute_leakage=compute_leakage)
+                need_grad = compute_leakage and len(idx) == bs and audit_collected < audit_cap
+                res, diag_grad = self._execute_step(
+                    [x[idx] for x in xs],
+                    y_train[idx],
+                    compute_leakage=False,
+                    capture_diag_grad=need_grad,
+                )
                 losses.append(res["loss"])
-                last_leak = res.get("leakage")
+                if need_grad and diag_grad is not None:
+                    audit_grads.append(diag_grad)
+                    audit_labels.append(y[idx])
+                    audit_collected += len(idx)
             entry: dict[str, Any] = {"epoch": epoch, "loss": float(np.mean(losses))}
-            if last_leak is not None:
-                entry["leakage"] = last_leak
+            if compute_leakage and audit_grads:
+                g_slice = np.concatenate(audit_grads, axis=0)[:audit_cap]
+                y_slice = np.concatenate(audit_labels, axis=0)[:audit_cap]
+                entry["leakage"] = audit_vfl_leakage(
+                    g_slice,
+                    y_slice,
+                    max_audit_samples=audit_cap,
+                    seed=epoch,
+                )
             history.append(entry)
         return history
 

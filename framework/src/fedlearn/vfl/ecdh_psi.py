@@ -1,4 +1,12 @@
-"""Pure-Python ECDH-PSI alignment over NIST P-256 using compressed SEC1 points."""
+"""Pure-Python ECDH-PSI alignment over NIST P-256 using compressed SEC1 points.
+
+Security note:
+    Although ``_scalar_mul`` uses a fixed-width Montgomery ladder with bitwise
+    conditional swaps and ``ECDHPSIParty`` applies fresh multiplicative-order
+    scalar blinding ``k' = k + m * _ORDER``, CPython ``int`` big-integer arithmetic
+    and heap allocation are NOT hardware constant-time against microarchitectural,
+    cache, or timing side-channel attacks.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -138,14 +146,29 @@ def _cswap_jac(
 
 
 def _scalar_mul(scalar: int, point: P256Point) -> P256Point:
-    """Fixed-length 256-bit Montgomery ladder scalar multiplication on NIST P-256."""
-    k = int(scalar) % _ORDER
-    if k == 0 or point.infinity:
+    """Montgomery ladder scalar multiplication on NIST P-256.
+
+    Note: CPython ``int`` big-integer arithmetic is not hardware constant-time.
+    Blinded scalars ``k' = k + m * _ORDER`` (``< 2**320``) execute a fixed 320-bit
+    ladder without reducing modulo ``_ORDER`` prior to the loop, while unblinded
+    256-bit scalars execute a fixed 256-bit ladder and zero-order multiples
+    return ``P256_INFINITY``.
+    """
+    raw = int(scalar)
+    if point.infinity or (raw % _ORDER) == 0:
         return P256_INFINITY
+    if raw < 0:
+        raw %= _ORDER
+    if raw < (1 << 256):
+        bit_width = 256
+    elif raw < (1 << 320):
+        bit_width = 320
+    else:
+        bit_width = raw.bit_length()
     r0 = _INF_JAC
     r1 = (point.x, point.y, 1)
-    for bit_idx in range(255, -1, -1):
-        bit = (k >> bit_idx) & 1
+    for bit_idx in range(bit_width - 1, -1, -1):
+        bit = (raw >> bit_idx) & 1
         r0, r1 = _cswap_jac(bit, r0, r1)
         r1 = _jadd(r0, r1)
         r0 = _jdouble(r0)
@@ -187,7 +210,11 @@ def decode_point(data: bytes) -> P256Point:
 
 
 class ECDHPSIParty:
-    """Single party in a two-party P-256 ECDH-PSI alignment exchange."""
+    """Single party in a two-party P-256 ECDH-PSI alignment exchange.
+
+    Applies per-point scalar blinding ``k' = k + m * _ORDER`` in ``blind_local``
+    and ``double_blind``; see module docstring for CPython ``int`` timing caveats.
+    """
 
     def __init__(
         self,
@@ -208,10 +235,13 @@ class ECDHPSIParty:
         rng = random.Random(seed) if seed is not None else secrets.SystemRandom()
         rng.shuffle(self._perm)
 
+    def _blind_scalar(self) -> int:
+        return self._scalar + ((1 << 63) + secrets.randbelow(1 << 63)) * _ORDER
+
     def blind_local(self) -> list[bytes]:
         """Hash, scalar-blind, and permute local identifiers."""
         return [
-            encode_point(_scalar_mul(self._scalar, hash_to_p256(self._items[idx])))
+            encode_point(_scalar_mul(self._blind_scalar(), hash_to_p256(self._items[idx])))
             for idx in self._perm
         ]
 
@@ -222,7 +252,7 @@ class ECDHPSIParty:
             raise ValueError("Duplicate blinded points received from peer")
         out: list[bytes] = []
         for raw in normalized:
-            pt = _scalar_mul(self._scalar, decode_point(raw))
+            pt = _scalar_mul(self._blind_scalar(), decode_point(raw))
             if pt.is_point_at_infinity():
                 raise ValueError("Double-blinding produced point at infinity")
             out.append(encode_point(pt))

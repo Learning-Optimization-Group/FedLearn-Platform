@@ -9,6 +9,7 @@ _EXPORTS = {
     "EdgeCombiner": (".hierarchical_combiner", "EdgeCombiner"),
     "HierarchicalReducer": (".hierarchical_combiner", "HierarchicalReducer"),
     "PartialAggregate": (".hierarchical_combiner", "PartialAggregate"),
+    "SpectralTopologyAdvisor": (".gossip_dp", "SpectralTopologyAdvisor"),
     "algebraic_connectivity": (".gossip_dp", "algebraic_connectivity"),
     "decor_rdp_per_round": (".gossip_dp", "decor_rdp_per_round"),
     "laplacian": (".gossip_dp", "laplacian"),

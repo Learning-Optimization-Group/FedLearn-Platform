@@ -6,7 +6,7 @@ import math
 import re
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -58,53 +58,114 @@ class RankedHit:
 
 
 class IndividualPrivacyLedger:
-    """Per-document privacy accountant tracking budget only for returned documents."""
+    """Two-tier per-document privacy accountant (lifetime cap + optional epoch cap)."""
 
-    def __init__(self, max_doc_epsilon: float = 10.0) -> None:
+    def __init__(
+        self,
+        max_doc_epsilon: float = 10.0,
+        *,
+        epoch_doc_epsilon: Optional[float] = None,
+    ) -> None:
         if not math.isfinite(max_doc_epsilon) or max_doc_epsilon <= 0.0:
             raise ValueError("max_doc_epsilon must be positive and finite")
+        if epoch_doc_epsilon is not None and (
+            not math.isfinite(epoch_doc_epsilon) or epoch_doc_epsilon <= 0.0
+        ):
+            raise ValueError("epoch_doc_epsilon must be positive and finite when provided")
         self.max_doc_epsilon = float(max_doc_epsilon)
+        self.epoch_doc_epsilon: Optional[float] = (
+            float(epoch_doc_epsilon) if epoch_doc_epsilon is not None else None
+        )
         self._lock = threading.RLock()
         self._spent: Dict[str, float] = {}
         self._retired: Set[str] = set()
+        self._epoch: int = 0
+        self._epoch_spent: Dict[str, float] = {}
+
+    @property
+    def epoch(self) -> int:
+        with self._lock:
+            return self._epoch
 
     def spent(self, doc_id: str) -> float:
         with self._lock:
             return self._spent.get(doc_id, 0.0)
 
+    def epoch_spent(self, doc_id: str) -> float:
+        with self._lock:
+            return self._epoch_spent.get(doc_id, 0.0)
+
     def remaining(self, doc_id: str) -> float:
         with self._lock:
             return max(0.0, self.max_doc_epsilon - self._spent.get(doc_id, 0.0))
+
+    def epoch_remaining(self, doc_id: str) -> float:
+        with self._lock:
+            if doc_id in self._retired:
+                return 0.0
+            life_rem = max(0.0, self.max_doc_epsilon - self._spent.get(doc_id, 0.0))
+            if self.epoch_doc_epsilon is None:
+                return life_rem
+            ep_rem = max(0.0, self.epoch_doc_epsilon - self._epoch_spent.get(doc_id, 0.0))
+            return min(life_rem, ep_rem)
 
     def is_retired(self, doc_id: str) -> bool:
         with self._lock:
             return doc_id in self._retired
 
+    def is_epoch_throttled(self, doc_id: str) -> bool:
+        with self._lock:
+            if self.epoch_doc_epsilon is None:
+                return False
+            return self._epoch_spent.get(doc_id, 0.0) >= self.epoch_doc_epsilon - 1e-12
+
+    def advance_epoch(self) -> int:
+        """Reset only per-epoch spend counters while keeping lifetime spend immutable."""
+        with self._lock:
+            self._epoch_spent.clear()
+            self._epoch += 1
+            return self._epoch
+
     def is_eligible(self, doc_id: str, epsilon: float) -> bool:
         if not math.isfinite(epsilon) or epsilon <= 0.0:
             raise ValueError("epsilon must be positive and finite")
+        eps = float(epsilon)
         with self._lock:
-            return doc_id not in self._retired and (
-                self._spent.get(doc_id, 0.0) + epsilon <= self.max_doc_epsilon + 1e-12
-            )
+            if doc_id in self._retired:
+                return False
+            if self._spent.get(doc_id, 0.0) + eps > self.max_doc_epsilon + 1e-12:
+                return False
+            if self.epoch_doc_epsilon is not None and (
+                self._epoch_spent.get(doc_id, 0.0) + eps > self.epoch_doc_epsilon + 1e-12
+            ):
+                return False
+            return True
 
     def record(self, doc_ids: Iterable[str], epsilon: float) -> List[str]:
-        """Charge epsilon to each unique returned doc_id and retire exhausted documents."""
+        """Atomically charge epsilon to all unique doc_ids and retire exhausted ones."""
         if not math.isfinite(epsilon) or epsilon <= 0.0:
             raise ValueError("epsilon must be positive and finite")
-        newly_retired: List[str] = []
+        eps = float(epsilon)
+        unique_ids = list(dict.fromkeys(doc_ids))
         with self._lock:
-            for doc_id in dict.fromkeys(doc_ids):
+            for doc_id in unique_ids:
                 if doc_id in self._retired or (
-                    self._spent.get(doc_id, 0.0) + epsilon > self.max_doc_epsilon + 1e-12
+                    self._spent.get(doc_id, 0.0) + eps > self.max_doc_epsilon + 1e-12
                 ):
                     raise ValueError(f"document '{doc_id}' exceeds remaining privacy budget")
-                updated = self._spent.get(doc_id, 0.0) + float(epsilon)
+                if self.epoch_doc_epsilon is not None and (
+                    self._epoch_spent.get(doc_id, 0.0) + eps > self.epoch_doc_epsilon + 1e-12
+                ):
+                    raise ValueError(f"document '{doc_id}' exceeds epoch privacy budget")
+            newly_retired: List[str] = []
+            for doc_id in unique_ids:
+                updated = self._spent.get(doc_id, 0.0) + eps
                 self._spent[doc_id] = updated
+                self._epoch_spent[doc_id] = self._epoch_spent.get(doc_id, 0.0) + eps
                 if updated >= self.max_doc_epsilon - 1e-12:
                     self._retired.add(doc_id)
                     newly_retired.append(doc_id)
-        return newly_retired
+            return newly_retired
 
 
 class LocalVectorSilo:
@@ -132,6 +193,8 @@ class LocalVectorSilo:
         self._doc_ids: Set[str] = set()
         self._vectors: List[np.ndarray] = []
         self._dim: Optional[int] = None
+        self._index_version: int = 0
+        self._centroid_cache: Dict[Tuple[int, int, float], np.ndarray] = {}
         if chunks:
             self.add_chunks(chunks)
 
@@ -147,13 +210,17 @@ class LocalVectorSilo:
             self._doc_ids.add(chunk.doc_id)
             self._chunks.append(chunk)
             self._vectors.append(vec)
+            self._index_version += 1
+            self._centroid_cache.clear()
 
     def add_chunks(self, chunks: Iterable[DocumentChunk]) -> None:
-        for chunk in chunks:
-            self.add_chunk(chunk)
+        with self._lock:
+            for chunk in chunks:
+                self.add_chunk(chunk)
 
     def __len__(self) -> int:
-        return len(self._chunks)
+        with self._lock:
+            return len(self._chunks)
 
     def _redact_text(self, text: str) -> str:
         if self._redactor is None:
@@ -168,16 +235,36 @@ class LocalVectorSilo:
         raise TypeError("redactor must be callable or expose redact_text/redact")
 
     def coarse_centroid(self, noise_std: float = 0.05) -> np.ndarray:
-        """Return an optionally perturbed L2-normalized centroid for private silo routing."""
-        if not self._vectors:
-            raise ValueError(f"silo '{self.silo_id}' has no indexed chunks")
+        """Return a thread-safe, epoch-memoized L2-normalized perturbed centroid.
+
+        Memoizing on ``(epoch_id, index_version, noise_std)`` and returning a fresh
+        ``.copy()`` prevents repeated routing queries from averaging out DP noise.
+        """
         if not math.isfinite(noise_std) or noise_std < 0.0:
             raise ValueError("noise_std must be >= 0 and finite")
-        centroid = np.mean(np.vstack(self._vectors), axis=0)
-        if noise_std > 0.0:
-            centroid = centroid + self._rng.normal(0.0, noise_std, size=centroid.shape[0])
-        norm = float(np.linalg.norm(centroid))
-        return centroid / norm if norm > 0.0 else centroid
+        std = 0.0 if noise_std == 0.0 else float(noise_std)
+        with self._lock:
+            if not self._vectors:
+                raise ValueError(f"silo '{self.silo_id}' has no indexed chunks")
+            epoch_id = int(getattr(self.ledger, "epoch", 0))
+            cache_key = (epoch_id, self._index_version, std)
+            cached = self._centroid_cache.get(cache_key)
+            if cached is not None:
+                return cached.copy()
+            centroid = np.mean(np.vstack(self._vectors), axis=0)
+            if std > 0.0:
+                centroid = centroid + self._rng.normal(0.0, std, size=centroid.shape[0])
+            norm = float(np.linalg.norm(centroid))
+            result = centroid / norm if norm > 0.0 else centroid
+            stale_keys = [
+                key
+                for key in self._centroid_cache
+                if key[0] != epoch_id or key[1] != self._index_version
+            ]
+            for key in stale_keys:
+                del self._centroid_cache[key]
+            self._centroid_cache[cache_key] = result
+            return result.copy()
 
     def query(
         self, query_vec: Union[np.ndarray, Sequence[float]], k: int = 5, epsilon: float = 1.0
