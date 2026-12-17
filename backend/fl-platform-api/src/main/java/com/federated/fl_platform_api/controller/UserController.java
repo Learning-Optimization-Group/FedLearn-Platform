@@ -57,9 +57,23 @@ public class UserController {
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('PLATFORM_ADMIN')")
     @SuppressWarnings("null")
-    public ResponseEntity<Map<String, String>> deleteUser(@PathVariable Long id) {
-        if (!userRepository.existsById(id)) {
-            throw ResourceNotFoundException.forEntity("User", id);
+    public ResponseEntity<Map<String, String>> deleteUser(
+            @PathVariable Long id,
+            org.springframework.security.core.Authentication auth) {
+        User target = userRepository.findById(id)
+                .orElseThrow(() -> ResourceNotFoundException.forEntity("User", id));
+        if (auth != null && target.getUsername() != null && target.getUsername().equals(auth.getName())) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    HttpStatus.CONFLICT, "Administrators cannot delete their own account");
+        }
+        if (target.getPlatformRole() == com.federated.fl_platform_api.model.PlatformRole.PLATFORM_ADMIN) {
+            long adminCount = userRepository.findAll().stream()
+                    .filter(u -> u.getPlatformRole() == com.federated.fl_platform_api.model.PlatformRole.PLATFORM_ADMIN)
+                    .count();
+            if (adminCount <= 1) {
+                throw new org.springframework.web.server.ResponseStatusException(
+                        HttpStatus.CONFLICT, "Cannot delete the last platform administrator");
+            }
         }
         userRepository.deleteById(id);
         return ResponseEntity.ok(Map.of("message", "User deleted successfully"));
