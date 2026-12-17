@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Dict, Optional
 
 from fedlearn.fot.backend import AgentBackend, ChatMessage
-from fedlearn.fot.model import INSIGHT_KEY_PREFIX, ReasoningTrace
+from fedlearn.fot.model import INSIGHT_KEY_PREFIX, ReasoningTrace, strip_json_fences
 from fedlearn.fot.redaction import TraceRedactor
 
 _SYSTEM = ChatMessage(
@@ -33,21 +33,9 @@ def _coerce_insight_key(name: str) -> str:
     return slug if slug.startswith(INSIGHT_KEY_PREFIX) else INSIGHT_KEY_PREFIX + slug
 
 
-def _strip_json_fences(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    return text
-
-
 def _parse_insights(raw: str) -> Dict[str, str]:
     try:
-        data = json.loads(_strip_json_fences(raw))
+        data = json.loads(strip_json_fences(raw))
     except (json.JSONDecodeError, TypeError):
         return {}
     if isinstance(data, dict) and isinstance(data.get("insights"), dict):

@@ -14,6 +14,19 @@ from typing import List, Mapping, Tuple
 INSIGHT_KEY_PREFIX = "insight_"
 
 
+def strip_json_fences(raw: str) -> str:
+    """Remove optional outer Markdown code fences around a JSON payload."""
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
 @dataclass(frozen=True)
 class ReasoningTrace:
     """One client's abstracted reasoning for one task in one round."""

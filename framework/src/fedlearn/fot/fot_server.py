@@ -22,6 +22,7 @@ from fedlearn.fot.backend import get_backend
 from fedlearn.fot.distiller import TraceDistiller
 from fedlearn.fot.fot_servicer import FotServicer
 from fedlearn.fot.model import InsightLibrary
+from fedlearn.fot.text_dp import TextDPMechanism
 from fedlearn.security.interceptor import ConnectionTokenInterceptor, interceptor_from_env
 from fedlearn.security.tls import (
     SERVER_CERT_ENV,
@@ -162,8 +163,10 @@ def start_fot_server(
     backend_url: Optional[str] = None,
     model: Optional[str] = None,
     api_key: Optional[str] = None,
-    quorum: int = 2,
+    quorum: Optional[int] = None,
+    mode: Optional[str] = None,
     max_insights: int = 37,
+    text_dp: Optional[TextDPMechanism] = None,
     on_round_complete: Optional[RoundCallback] = None,
 ) -> InsightLibrary:
     """Build + serve the FoT server and run the round loop. Used by the spawn entrypoint."""
@@ -176,12 +179,23 @@ def start_fot_server(
         backend_kwargs["api_key"] = api_key
 
     backend = get_backend(backend_name, **backend_kwargs)
-    servicer = FotServicer(
-        TraceDistiller(backend, quorum=quorum, max_insights=max_insights)
+    distiller = TraceDistiller(
+        backend,
+        quorum=quorum,
+        mode=mode,
+        max_insights=max_insights,
+        text_dp=text_dp,
     )
+    servicer = FotServicer(distiller)
     server = build_server(servicer, address)
     server.start()
-    emit("server_started", address=address, num_rounds=num_rounds, backend=backend_name)
+    emit(
+        "server_started",
+        address=address,
+        num_rounds=num_rounds,
+        backend=backend_name,
+        mode=distiller.mode,
+    )
     try:
         run_rounds(
             servicer,

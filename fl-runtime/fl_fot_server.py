@@ -41,6 +41,7 @@ _ensure_framework_on_path()
 
 from fedlearn.fot.fot_server import start_fot_server  # noqa: E402
 from fedlearn.fot.model import InsightLibrary  # noqa: E402
+from fedlearn.fot.text_dp import TextDPConfig, TextDPMechanism  # noqa: E402
 from server_binding import grpc_bind_host  # noqa: E402
 
 log = logging.getLogger("fl_fot_server")
@@ -178,7 +179,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, required=True, help="gRPC listen port")
     parser.add_argument("--num-rounds", type=int, default=5, help="Number of FoT distillation rounds")
     parser.add_argument("--round-seconds", type=float, default=5.0, help="Seconds to collect traces per round")
-    parser.add_argument("--quorum", type=int, default=2, help="Distinct client quorum required to promote insights")
+    parser.add_argument(
+        "--quorum",
+        type=int,
+        default=None,
+        help="Distinct client quorum required to promote insights (defaults to 2 in consensus mode, 1 in cross-domain mode)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("consensus", "cross-domain"),
+        default=None,
+        help="Distillation mode ('consensus' or 'cross-domain')",
+    )
+    parser.add_argument(
+        "--dp-epsilon",
+        type=float,
+        default=None,
+        help="Per-round differential-privacy epsilon for Exponential Mechanism insight selection",
+    )
+    parser.add_argument(
+        "--dp-total-epsilon",
+        type=float,
+        default=None,
+        help="Cumulative differential-privacy epsilon budget across the run",
+    )
     parser.add_argument(
         "--backend",
         choices=("stub", "ollama", "vllm", "local-http"),
@@ -218,8 +242,29 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--num-rounds must be >= 1")
     if args.round_seconds < 0:
         parser.error("--round-seconds must be >= 0")
-    if args.quorum < 1:
+    if args.quorum is not None and args.quorum < 1:
         parser.error("--quorum must be >= 1")
+
+    text_dp: Optional[TextDPMechanism] = None
+    if args.dp_epsilon is not None or args.dp_total_epsilon is not None:
+        eps_per_round = (
+            args.dp_epsilon
+            if args.dp_epsilon is not None
+            else args.dp_total_epsilon / float(args.num_rounds)
+        )
+        total_eps = (
+            args.dp_total_epsilon
+            if args.dp_total_epsilon is not None
+            else args.dp_epsilon * float(args.num_rounds)
+        )
+        try:
+            dp_cfg = TextDPConfig(
+                total_epsilon=total_eps,
+                epsilon_per_round=eps_per_round,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        text_dp = TextDPMechanism(dp_cfg)
 
     bind_host = grpc_bind_host(os.environ.get("FEDLEARN_GRPC_BIND_ADDRESS"))
     listen_address = f"{bind_host}:{args.port}"
@@ -246,17 +291,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                 collected_count,
             )
 
-    start_fot_server(
-        listen_address,
-        num_rounds=args.num_rounds,
-        round_seconds=args.round_seconds,
-        backend_name=args.backend,
-        backend_url=args.backend_url,
-        model=args.model,
-        api_key=args.api_key,
-        quorum=args.quorum,
-        on_round_complete=_on_round if (project_id and callback_headers is not None) else None,
-    )
+    try:
+        start_fot_server(
+            listen_address,
+            num_rounds=args.num_rounds,
+            round_seconds=args.round_seconds,
+            backend_name=args.backend,
+            backend_url=args.backend_url,
+            model=args.model,
+            api_key=args.api_key,
+            quorum=args.quorum,
+            mode=args.mode,
+            text_dp=text_dp,
+            on_round_complete=_on_round if (project_id and callback_headers is not None) else None,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if project_id and callback_headers is not None:
         _report_project_finished(backend_url, project_id, callback_headers)

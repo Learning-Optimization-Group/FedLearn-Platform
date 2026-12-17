@@ -44,7 +44,7 @@ from fedlearn.fot.fot_server import (
     start_fot_server,
 )
 from fedlearn.fot.fot_servicer import FotServicer
-from fedlearn.fot.model import Insight, InsightLibrary, ReasoningTrace
+from fedlearn.fot.model import Insight, InsightLibrary, ReasoningTrace, strip_json_fences
 from fedlearn.fot.provenance import InsightLedger
 from fedlearn.fot.redaction import LeakageScanner, TraceRedactor
 from fedlearn.fot.round import run_fot_round
@@ -85,6 +85,7 @@ __all__ = [
     "Insight",
     "InsightLibrary",
     "ReasoningTrace",
+    "strip_json_fences",
     "ReasoningAgent",
     "Task",
     "InsightLedger",

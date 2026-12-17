@@ -20,7 +20,13 @@ from fedlearn.fot.backend import (
     ChatMessage,
     DeterministicStubBackend,
 )
-from fedlearn.fot.model import INSIGHT_KEY_PREFIX, Insight, InsightLibrary, ReasoningTrace
+from fedlearn.fot.model import (
+    INSIGHT_KEY_PREFIX,
+    Insight,
+    InsightLibrary,
+    ReasoningTrace,
+    strip_json_fences,
+)
 from fedlearn.fot.provenance import insight_id, normalize
 from fedlearn.fot.text_dp import TextDPMechanism
 
@@ -84,22 +90,10 @@ def _synthesize_prompt(statements: Sequence[str]) -> str:
     )
 
 
-def _strip_json_fences(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    return text
-
-
 def _parse_json_object(raw: str, *, stage: str) -> Dict[str, object]:
     if not isinstance(raw, str) or not raw.strip():
         raise DistillationParseError(f"Empty response from backend during {stage}")
-    cleaned = _strip_json_fences(raw)
+    cleaned = strip_json_fences(raw)
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError as exc:
