@@ -12,7 +12,6 @@ import org.springframework.web.socket.config.annotation.EnableWebSocketMessageBr
 import org.springframework.web.socket.config.annotation.StompEndpointRegistry;
 import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
 
-import java.util.Arrays;
 import java.util.List;
 
 @Configuration
@@ -52,10 +51,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         // there is exactly one place to update when adding a new frontend host.
         // Patterns (not literal origins) so wildcards like "http://localhost:*"
         // work; matches Spring's REST CORS behaviour exactly.
-        List<String> origins = Arrays.stream(allowedOriginsCsv.split(","))
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .toList();
+        List<String> origins = CorsOriginNormalizer.parseAndNormalize(allowedOriginsCsv);
         if (origins.isEmpty()) {
             throw new IllegalStateException(
                     "app.cors.allowed-origins must be set to a non-empty allowlist for STOMP");

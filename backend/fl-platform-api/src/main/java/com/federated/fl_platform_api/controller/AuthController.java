@@ -32,9 +32,10 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
-import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -52,6 +53,7 @@ public class AuthController {
     private final AuditingAuthenticationSuccessHandler successHandler;
     private final AuditingAuthenticationFailureHandler failureHandler;
     private final LoginRateLimiter loginRateLimiter;
+    private final LoginRateLimiter registerRateLimiter;
     private final TokenRevocationService tokenRevocationService;
 
     @Value("${app.auth.cookie.secure:true}")
@@ -72,6 +74,18 @@ public class AuthController {
                           AuditingAuthenticationFailureHandler failureHandler,
                           LoginRateLimiter loginRateLimiter,
                           TokenRevocationService tokenRevocationService) {
+        this(userService, authenticationManager, tokenProvider, userRepository,
+                successHandler, failureHandler, loginRateLimiter, tokenRevocationService,
+                new LoginRateLimiter());
+    }
+
+    AuthController(UserService userService, AuthenticationManager authenticationManager,
+                   JwtTokenProvider tokenProvider, UserRepository userRepository,
+                   AuditingAuthenticationSuccessHandler successHandler,
+                   AuditingAuthenticationFailureHandler failureHandler,
+                   LoginRateLimiter loginRateLimiter,
+                   TokenRevocationService tokenRevocationService,
+                   LoginRateLimiter registerRateLimiter) {
         this.userService = userService;
         this.authenticationManager = authenticationManager;
         this.tokenProvider = tokenProvider;
@@ -80,6 +94,7 @@ public class AuthController {
         this.failureHandler = failureHandler;
         this.loginRateLimiter = loginRateLimiter;
         this.tokenRevocationService = tokenRevocationService;
+        this.registerRateLimiter = registerRateLimiter != null ? registerRateLimiter : new LoginRateLimiter();
     }
 
     @PostMapping("/register")
@@ -87,9 +102,30 @@ public class AuthController {
     // Caller is unauthenticated, so the aspect resolves actor=null. The generated user id
     // is unavailable as a method parameter, so we omit targetIdParam — the action enum
     // alone identifies the event. The aspect runs only after userService.registerUser
-    // succeeds; failed registrations (duplicate username, validation error) write no audit row.
+    // succeeds; failed registrations (duplicate username, validation error, rate limit) write no audit row.
     @Auditable(action = AuditAction.USER_REGISTERED, targetType = "USER")
-    public ResponseEntity<Map<String, Object>> registerUser(@Valid @RequestBody RegisterRequest registerRequest) {
+    public ResponseEntity<Map<String, Object>> registerUser(@Valid @RequestBody RegisterRequest registerRequest,
+                                                            HttpServletRequest http) {
+        String remoteAddr = (http != null && http.getRemoteAddr() != null) ? http.getRemoteAddr() : "unknown";
+        String ipKey = "reg-ip:" + remoteAddr;
+        if (registerRateLimiter.isLocked(ipKey)) {
+            long retryAfterSeconds = registerRateLimiter.retryAfter(ipKey)
+                    .map(d -> Math.max(1L, (long) Math.ceil(d.toMillis() / 1000.0)))
+                    .orElse(1L);
+            log.warn("Registration throttled from {} (retry after {}s)", remoteAddr, retryAfterSeconds);
+            HttpHeaders retryHeaders = new HttpHeaders();
+            retryHeaders.set(HttpHeaders.RETRY_AFTER, Long.toString(retryAfterSeconds));
+            throw new ResponseStatusException(
+                    HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many registration attempts. Please try again later.") {
+                @Override
+                public HttpHeaders getHeaders() {
+                    return retryHeaders;
+                }
+            };
+        }
+        registerRateLimiter.recordFailure(ipKey);
+
         // UserAlreadyExistsException → 409, validation → 400, anything else → 500,
         // all centralised in GlobalExceptionHandler.
         User newUser = new User();
@@ -117,7 +153,8 @@ public class AuthController {
         // USER_LOGIN_FAILED audit row, then rethrow so the existing 401 path is unchanged.
         // SE-4: throttle brute-force. Block a locked-out username or source IP before even
         // attempting authentication; a valid login below clears the account's counter.
-        String usernameKey = "u:" + loginRequest.getUsername();
+        String rawUsername = loginRequest.getUsername() == null ? "" : loginRequest.getUsername();
+        String usernameKey = "u:" + rawUsername.trim().toLowerCase(Locale.ROOT);
         String ipKey = "ip:" + http.getRemoteAddr();
         if (loginRateLimiter.isLocked(usernameKey) || loginRateLimiter.isLocked(ipKey)) {
             // SE-4 (done-when #1): tell the caller how long to back off. Use the longer of the two
@@ -165,10 +202,17 @@ public class AuthController {
         // the response so a transient DB issue surfaces as a 500 rather than a half-committed login.
         successHandler.onSuccess(authenticatedPrincipalName, http);
         loginRateLimiter.reset(usernameKey); // a good password ends the throttle for this account
+        if (authenticatedPrincipalName != null) {
+            String principalKey = "u:" + authenticatedPrincipalName.trim().toLowerCase(Locale.ROOT);
+            if (!principalKey.equals(usernameKey)) {
+                loginRateLimiter.reset(principalKey);
+            }
+        }
 
+        boolean effectiveSecure = cookieSecure || http.isSecure();
         ResponseCookie jwtCookie = ResponseCookie.from("jwtToken", jwt)
                 .httpOnly(true)
-                .secure(cookieSecure)
+                .secure(effectiveSecure)
                 .path("/")
                 .maxAge(jwtExpirationMs / 1000)   // SE-8: cookie expires with the JWT
                 .sameSite(cookieSameSite)
@@ -249,9 +293,10 @@ public class AuthController {
                 log.debug("logout: could not revoke token ({})", e.getClass().getSimpleName());
             }
         }
+        boolean effectiveSecure = cookieSecure || http.isSecure();
         ResponseCookie cleared = ResponseCookie.from("jwtToken", "")
                 .httpOnly(true)
-                .secure(cookieSecure)
+                .secure(effectiveSecure)
                 .path("/")
                 .maxAge(0)
                 .sameSite(cookieSameSite)

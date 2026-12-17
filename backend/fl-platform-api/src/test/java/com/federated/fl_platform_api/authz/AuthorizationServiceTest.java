@@ -15,11 +15,14 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.DisabledException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.userdetails.UsernameNotFoundException;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -149,5 +152,84 @@ class AuthorizationServiceTest {
 
         assertTrue(authz.isInOrgScope(orgId));
         assertFalse(authz.isInOrgScope(UUID.randomUUID()));
+    }
+
+    @Test
+    void currentUser_throwsDisabledException_whenSuspended() {
+        owner.setStatus(UserStatus.SUSPENDED);
+        loggedInAs(owner);
+
+        assertThrows(DisabledException.class, () -> authz.currentUser());
+    }
+
+    @Test
+    void currentUser_throwsDisabledException_whenPending() {
+        owner.setStatus(UserStatus.PENDING);
+        loggedInAs(owner);
+
+        assertThrows(DisabledException.class, () -> authz.currentUser());
+    }
+
+    @Test
+    void currentUser_throwsDisabledException_whenSoftDeleted() {
+        owner.setDeletedAt(Instant.now());
+        loggedInAs(owner);
+
+        assertThrows(DisabledException.class, () -> authz.currentUser());
+    }
+
+    @Test
+    void requireSubscribable_throwsDisabledException_whenUserSuspendedMidSession() {
+        UUID orgId = UUID.randomUUID();
+        project.setOrgId(orgId);
+        owner.setStatus(UserStatus.SUSPENDED);
+        loggedInAs(owner);
+        when(orgMembershipRepository.findByUserId(owner.getId()))
+                .thenReturn(List.of(new OrganizationMembership(orgId, owner.getId(), OrgRole.OWNER)));
+
+        assertThrows(DisabledException.class, () -> authz.requireSubscribable(project));
+    }
+
+    @Test
+    void requireSubscribable_throwsDisabledException_whenUserSoftDeletedMidSession() {
+        UUID orgId = UUID.randomUUID();
+        project.setOrgId(orgId);
+        owner.setDeletedAt(Instant.now());
+        loggedInAs(owner);
+
+        assertThrows(DisabledException.class, () -> authz.requireSubscribable(project));
+    }
+
+    @Test
+    void requireSubscribable_throwsDisabledException_whenPlatformAdminSuspendedMidSession() {
+        UUID orgId = UUID.randomUUID();
+        project.setOrgId(orgId);
+        admin.setStatus(UserStatus.SUSPENDED);
+        loggedInAs(admin);
+
+        assertThrows(DisabledException.class, () -> authz.requireSubscribable(project));
+    }
+
+    @Test
+    void currentUser_throwsWhenUnauthenticatedOrMissingUserRow() {
+        when(securityContext.getAuthentication()).thenReturn(null);
+        assertThrows(AccessDeniedException.class, () -> authz.currentUser());
+        assertFalse(authz.isPlatformAdmin());
+
+        when(securityContext.getAuthentication()).thenReturn(authentication);
+        when(authentication.getName()).thenReturn("ghost");
+        when(userRepository.findByUsername("ghost")).thenReturn(Optional.empty());
+        assertThrows(UsernameNotFoundException.class, () -> authz.currentUser());
+    }
+
+    @Test
+    void platformAdminAndProjectCreationGates_enforceAuthorities() {
+        loggedInAs(other);
+        assertThrows(AccessDeniedException.class, () -> authz.requirePlatformAdmin());
+        assertThrows(AccessDeniedException.class, () -> authz.requireCanCreateProject());
+
+        loggedInAs(admin);
+        assertDoesNotThrow(() -> authz.requirePlatformAdmin());
+        assertDoesNotThrow(() -> authz.requireCanCreateProject());
     }
 }

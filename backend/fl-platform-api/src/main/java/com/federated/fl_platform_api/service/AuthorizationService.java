@@ -5,12 +5,14 @@ import com.federated.fl_platform_api.model.OrganizationMembership;
 import com.federated.fl_platform_api.model.Project;
 import com.federated.fl_platform_api.model.ProjectMembership;
 import com.federated.fl_platform_api.model.User;
+import com.federated.fl_platform_api.model.UserStatus;
 import com.federated.fl_platform_api.repository.OrganizationMembershipRepository;
 import com.federated.fl_platform_api.repository.ProjectMembershipRepository;
 import com.federated.fl_platform_api.repository.UserRepository;
 import com.federated.fl_platform_api.security.OrgScope;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.DisabledException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -46,9 +48,13 @@ public class AuthorizationService {
     public User currentUser() {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth == null) throw new AccessDeniedException("No authenticated principal");
-        return userRepository.findByUsername(auth.getName())
+        User user = userRepository.findByUsername(auth.getName())
             .orElseThrow(() -> new UsernameNotFoundException(
                 "Authenticated principal has no matching user row: " + auth.getName()));
+        if (user.getStatus() != UserStatus.ACTIVE || user.getDeletedAt() != null) {
+            throw new DisabledException("User account is not active");
+        }
+        return user;
     }
 
     public boolean isPlatformAdmin() {
@@ -156,10 +162,10 @@ public class AuthorizationService {
      * membership in the project's organization (empty memberships fail closed).
      */
     private void requireOrgVisible(Project project) {
+        User self = currentUser();
         if (isPlatformAdmin()) {
             return;
         }
-        User self = currentUser();
         Set<UUID> visibleOrgIds = orgMembershipRepository.findByUserId(self.getId()).stream()
                 .map(OrganizationMembership::getOrgId)
                 .collect(Collectors.toSet());

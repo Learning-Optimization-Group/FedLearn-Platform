@@ -85,10 +85,7 @@ public class SecurityConfig {
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();
-        List<String> origins = Arrays.stream(allowedOriginsCsv.split(","))
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .toList();
+        List<String> origins = CorsOriginNormalizer.parseAndNormalize(allowedOriginsCsv);
         if (origins.isEmpty()) {
             throw new IllegalStateException("CORS_ALLOWED_ORIGINS must be set to an explicit, non-empty allowlist");
         }
@@ -105,7 +102,9 @@ public class SecurityConfig {
                 "Accept",
                 "X-Requested-With",
                 JwtAuthenticationFilter.NATIVE_CLIENT_HEADER));
+        configuration.setExposedHeaders(List.of("Retry-After"));
         configuration.setAllowCredentials(true);
+        configuration.setMaxAge(3600L);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", configuration);
         return source;
@@ -119,7 +118,9 @@ public class SecurityConfig {
                 "/api/auth/**",
                 "/ws-logs/**",
                 "/error",
-                "/actuator/health"
+                "/actuator/health",
+                "/actuator/health/liveness",
+                "/actuator/health/readiness"
         ));
 
         http
