@@ -35,6 +35,12 @@ def _logits_to_proba(logits: np.ndarray) -> np.ndarray:
     return exp_z / np.sum(exp_z, axis=1, keepdims=True)
 
 
+def _require_finite_array(arr: np.ndarray, name: str) -> np.ndarray:
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name} contains non-finite values (NaN/Inf)")
+    return arr
+
+
 @runtime_checkable
 class SplitBottomModel(Protocol):
     """Protocol for passive/party bottom encoders in vertical SplitNN."""
@@ -79,6 +85,9 @@ class LinearSplitBottom:
             raise ValueError("in_dim and embed_dim must be positive")
         if hidden_dim is not None and hidden_dim <= 0:
             raise ValueError("hidden_dim must be positive when provided")
+        if not math.isfinite(l2_reg) or l2_reg < 0.0:
+            raise ValueError("l2_reg must be finite and non-negative")
+        self._in_dim = int(in_dim)
         self._embed_dim = int(embed_dim)
         self._hidden_dim = hidden_dim
         self.l2_reg = float(l2_reg)
@@ -100,7 +109,9 @@ class LinearSplitBottom:
         return self._embed_dim
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _require_finite_array(np.asarray(x, dtype=np.float64), "x")
+        if arr.ndim != 2 or arr.shape[1] != self._in_dim or arr.shape[0] == 0:
+            raise ValueError(f"Expected non-empty 2D input with shape (N, {self._in_dim}), got {arr.shape}")
         if self.w2 is None:
             self._cache = (arr,)
             return np.einsum("bi,ij->bj", arr, self.w1) + self.b1
@@ -112,7 +123,10 @@ class LinearSplitBottom:
     def backward(self, grad_embed: np.ndarray) -> np.ndarray:
         if self._cache is None:
             raise RuntimeError("forward must be called before backward")
-        g = np.asarray(grad_embed, dtype=np.float64)
+        g = _require_finite_array(np.asarray(grad_embed, dtype=np.float64), "grad_embed")
+        expected_batch = self._cache[0].shape[0]
+        if g.shape != (expected_batch, self._embed_dim):
+            raise ValueError(f"Expected grad_embed shape {(expected_batch, self._embed_dim)}, got {g.shape}")
         if self.w2 is None:
             (x,) = self._cache
             gw1 = np.einsum("bi,bj->ij", x, g) + self.l2_reg * self.w1
@@ -129,6 +143,8 @@ class LinearSplitBottom:
     def step(self, lr: float) -> None:
         if self._grads is None:
             raise RuntimeError("backward must be called before step")
+        if not math.isfinite(lr) or lr <= 0.0:
+            raise ValueError("lr must be finite and positive")
         if self.w2 is None:
             gw1, gb1 = self._grads
             self.w1 -= lr * gw1
@@ -157,6 +173,8 @@ class LogisticSplitTop:
             raise ValueError("embed_dims must be non-empty positive integers")
         if num_classes < 2:
             raise ValueError("num_classes must be >= 2")
+        if not math.isfinite(l2_reg) or l2_reg < 0.0:
+            raise ValueError("l2_reg must be finite and non-negative")
         self.embed_dims = dims
         self.num_classes = int(num_classes)
         self.l2_reg = float(l2_reg)
@@ -172,9 +190,11 @@ class LogisticSplitTop:
     def forward(self, embeddings: Sequence[np.ndarray]) -> np.ndarray:
         if len(embeddings) != len(self.embed_dims):
             raise ValueError(f"Expected {len(self.embed_dims)} embeddings, got {len(embeddings)}")
-        arrays = [np.asarray(e, dtype=np.float64) for e in embeddings]
+        arrays = [_require_finite_array(np.asarray(e, dtype=np.float64), "embeddings") for e in embeddings]
         if any(a.ndim != 2 or a.shape[1] != d for a, d in zip(arrays, self.embed_dims)):
             raise ValueError(f"Embedding shapes do not match embed_dims={self.embed_dims}")
+        if len({a.shape[0] for a in arrays}) != 1:
+            raise ValueError("All party embeddings must share the same batch size")
         concat = np.concatenate(arrays, axis=1)
         if concat.shape[0] == 0:
             raise ValueError("Batch size must be positive")
@@ -189,7 +209,7 @@ class LogisticSplitTop:
     ) -> tuple[float, list[np.ndarray]]:
         if self._last_logits is None or self._last_concat is None:
             raise RuntimeError("forward must be called before backward")
-        if not (0.0 <= label_smoothing < 1.0):
+        if not math.isfinite(label_smoothing) or not (0.0 <= label_smoothing < 1.0):
             raise ValueError("label_smoothing must satisfy 0.0 <= label_smoothing < 1.0")
         y = np.asarray(labels)
         batch_size = self._last_logits.shape[0]
@@ -230,6 +250,8 @@ class LogisticSplitTop:
     def step(self, lr: float) -> None:
         if self._grads is None:
             raise RuntimeError("backward must be called before step")
+        if not math.isfinite(lr) or lr <= 0.0:
+            raise ValueError("lr must be finite and positive")
         gw, gb = self._grads
         self.weights -= lr * gw
         self.bias -= lr * gb
@@ -254,6 +276,8 @@ class VerticalSplitTrainer:
     ) -> None:
         if not bottom_models:
             raise ValueError("At least one bottom model is required")
+        if not math.isfinite(lr) or lr <= 0.0:
+            raise ValueError("lr must be finite and positive")
         self.bottom_models = list(bottom_models)
         self.top_model = top_model
         self.defense = defense if defense is not None else VFLDefenseConfig()
@@ -285,6 +309,13 @@ class VerticalSplitTrainer:
             raise ValueError("party_ids and party_features must match bottom_models length")
         if not (0 <= active_party < n_parties):
             raise ValueError("active_party index out of range")
+        for idx, (ids, feats) in enumerate(zip(party_ids, party_features)):
+            if len(ids) != np.asarray(feats).shape[0]:
+                raise ValueError(f"party_ids[{idx}] length does not match party_features[{idx}] row count")
+        y_arr = np.asarray(labels)
+        if y_arr.shape[0] != len(party_ids[active_party]):
+            raise ValueError("labels length must match active_party row count")
+
         if n_parties == 2:
             other = 1 - active_party
             a_align, p_align = run_ecdh_psi(party_ids[active_party], party_ids[other])
@@ -312,6 +343,8 @@ class VerticalSplitTrainer:
                     )
                     continue
                 a_align, p_align = run_ecdh_psi(anchor_ids, party_ids[idx])
+                if len(a_align.local_indices) != len(anchor_ids):
+                    raise RuntimeError("PSI intersection changed during multi-party alignment")
                 last_digest = p_align.protocol_digest
                 reordered = [0] * len(anchor_ids)
                 for anchor_pos, peer_row in zip(a_align.local_indices, p_align.local_indices):
@@ -334,23 +367,24 @@ class VerticalSplitTrainer:
             for idx, align in enumerate(alignments)
         ]
         y_idx = np.asarray(alignments[active_party].local_indices, dtype=np.int64)
-        aligned_y = np.asarray(labels)[y_idx]
+        aligned_y = y_arr[y_idx]
         return aligned_x, aligned_y, alignments
 
     def _defend_grad(self, grad: np.ndarray, labels: np.ndarray) -> np.ndarray:
+        g = _require_finite_array(np.asarray(grad, dtype=np.float64), "grad")
         mode = self.defense.mode
         if mode == "marvell":
-            return marvell_perturb(grad, labels, budget=self.defense.marvell_budget, rng=self._rng)
+            return marvell_perturb(g, labels, budget=self.defense.marvell_budget, rng=self._rng)
         if mode == "maxnorm":
-            return maxnorm_perturb(grad, rng=self._rng)
+            return maxnorm_perturb(g, rng=self._rng)
         if mode == "dp_grad":
             return clip_and_noise(
-                grad,
+                g,
                 clip_norm=self.defense.grad_clip_norm,
                 noise_std=self.defense.grad_noise_std,
                 rng=self._rng,
             )
-        return grad
+        return g
 
     def train_step(
         self,
@@ -359,9 +393,11 @@ class VerticalSplitTrainer:
         compute_leakage: bool = False,
     ) -> dict[str, Any]:
         """Execute one forward, defense-perturbed backward, and optimizer step."""
+        if len(party_features) != len(self.bottom_models):
+            raise ValueError("party_features length must match bottom_models length")
         embeds = []
         for idx, (model, x) in enumerate(zip(self.bottom_models, party_features)):
-            h = model.forward(x)
+            h = _require_finite_array(np.asarray(model.forward(x), dtype=np.float64), "bottom_embed")
             passport = self.passports[idx]
             if passport is not None:
                 h = passport.forward(h)
@@ -422,6 +458,8 @@ class VerticalSplitTrainer:
         n = y.shape[0]
         if n == 0:
             return []
+        if batch_size is not None and batch_size <= 0:
+            raise ValueError("batch_size must be positive when provided")
         bs = n if batch_size is None or batch_size >= n else int(batch_size)
         history: list[dict[str, Any]] = []
         for epoch in range(epochs):
