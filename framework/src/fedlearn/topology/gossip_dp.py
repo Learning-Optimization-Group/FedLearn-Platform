@@ -106,10 +106,16 @@ def _flatten_one(
 ) -> torch.Tensor:
     if isinstance(item, Mapping):
         order = keys if keys is not None else list(item.keys())
-        return torch.cat([item[k].reshape(-1).to(device=device, dtype=dtype) for k in order])
-    if isinstance(item, torch.Tensor):
-        return item.reshape(-1).to(device=device, dtype=dtype)
-    return torch.as_tensor(item, device=device, dtype=dtype).reshape(-1)
+        if keys is not None and set(item.keys()) != set(order):
+            raise ValueError("Mapping parameter keys do not match expected schema")
+        t = torch.cat([item[k].reshape(-1).to(device=device, dtype=dtype) for k in order])
+    elif isinstance(item, torch.Tensor):
+        t = item.reshape(-1).to(device=device, dtype=dtype)
+    else:
+        t = torch.as_tensor(item, device=device, dtype=dtype).reshape(-1)
+    if not torch.isfinite(t).all():
+        raise ValueError("Non-finite values (NaN/Inf) are not permitted in gossip models or gradients")
+    return t
 
 
 def _item_device(item: Any) -> torch.device:
@@ -220,6 +226,8 @@ class DecorSporadicGossip:
         active_adj: Optional[Any] = None,
     ) -> list:
         """Apply sporadic clipped gradient + independent/correlated DP noise + MH gossip mixing."""
+        if not math.isfinite(lr) or float(lr) < 0.0:
+            raise ValueError(f"lr must be finite and >= 0, got {lr!r}")
         n = self.num_nodes
         if len(models) != n or len(grads) != n:
             raise ValueError(f"Expected {n} models and grads, got {len(models)} and {len(grads)}.")

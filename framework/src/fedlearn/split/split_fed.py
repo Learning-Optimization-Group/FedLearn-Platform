@@ -32,10 +32,10 @@ class SplitFedClient:
         self._pending_cut: Optional[torch.Tensor] = None
 
     def forward_cut(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute cut activation and return a detached leaf tensor for the server."""
+        """Compute cut activation and return a detached contiguous leaf tensor for the server."""
         cut = self.model(x)
         self._pending_cut = cut
-        return cut.detach().clone().requires_grad_(True)
+        return cut.detach().clone().contiguous().requires_grad_(True)
 
     def backward_cut(self, cut_grad: torch.Tensor, *, step: bool = True) -> None:
         """Backpropagate cut-layer gradients through the bottom model."""
@@ -108,7 +108,7 @@ class SplitFedCoordinator:
         branch, opt = self._branch_and_opt(client_id)
         cut_leaf = (
             cut_activation if (cut_activation.is_leaf and cut_activation.requires_grad)
-            else cut_activation.detach().clone().requires_grad_(True)
+            else cut_activation.detach().clone().contiguous().requires_grad_(True)
         )
         if cut_leaf.grad is not None:
             cut_leaf.grad.zero_()
@@ -118,7 +118,7 @@ class SplitFedCoordinator:
         loss_tensor.backward()
         if cut_leaf.grad is None:
             raise RuntimeError("Cut activation received no gradient during server backward.")
-        cut_grad = cut_leaf.grad.detach().clone()
+        cut_grad = cut_leaf.grad.detach().clone().contiguous()
         if opt is not None and step:
             opt.step()
         if self.mode == "sflv1":
