@@ -15,10 +15,22 @@ function uuidv4(): string {
   });
 }
 
-export async function getOrCreateClientId(): Promise<string> {
-  const existing = await EncryptedStorage.getItem(KEY);
-  if (existing) return existing;
-  const id = uuidv4();
-  await EncryptedStorage.setItem(KEY, id);
-  return id;
+let inflight: Promise<string> | null = null;
+
+export function getOrCreateClientId(): Promise<string> {
+  if (inflight) return inflight;
+  inflight = (async () => {
+    try {
+      const existing = await EncryptedStorage.getItem(KEY);
+      if (existing) return existing;
+      const id = uuidv4();
+      await EncryptedStorage.setItem(KEY, id);
+      return id;
+    } catch {
+      return uuidv4();
+    }
+  })().finally(() => {
+    inflight = null;
+  });
+  return inflight;
 }

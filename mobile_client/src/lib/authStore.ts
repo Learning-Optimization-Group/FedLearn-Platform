@@ -79,7 +79,17 @@ export async function clearToken(admission?: AuthAdmission | null): Promise<void
   const guard = admission === undefined ? beginLogout() : admission;
   return mutateCredentials(async () => {
     if (guard ? !isCurrentAuthAdmission(guard) : getBackendScope() !== null) return;
-    try { await EncryptedStorage.removeItem(KEY); } catch { /* Reads remain revoked until a new sign-in. */ }
+    try {
+      await EncryptedStorage.removeItem(KEY);
+    } catch {
+      // Fallback: durably overwrite with a cleared tombstone so a failed removeItem cannot
+      // resurrect the prior token after an app restart.
+      try {
+        await EncryptedStorage.setItem(KEY, JSON.stringify({ schemaVersion: 1, cleared: true }));
+      } catch {
+        /* Reads remain revoked in-memory until a new sign-in. */
+      }
+    }
   });
 }
 
