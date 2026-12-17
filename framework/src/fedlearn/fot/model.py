@@ -60,6 +60,8 @@ class ReasoningTrace:
     @classmethod
     def from_json(cls, s: str) -> "ReasoningTrace":
         d = json.loads(s)
+        if not isinstance(d, dict):
+            raise ValueError(f"Expected JSON object for ReasoningTrace, got {type(d).__name__}")
         return cls(
             trace_id=d["trace_id"],
             client_id=d["client_id"],
@@ -116,6 +118,8 @@ class InsightLibrary:
     @classmethod
     def from_json(cls, s: str) -> "InsightLibrary":
         d = json.loads(s)
+        if not isinstance(d, dict):
+            raise ValueError(f"Expected JSON object for InsightLibrary, got {type(d).__name__}")
         return cls(
             version=int(d.get("version", 1)),
             insights=tuple(
@@ -134,9 +138,10 @@ class InsightLibrary:
         lines = [f"# Insight Library (v{self.version}) — {len(self.insights)} insights", ""]
         for i in self.insights:
             src = ", ".join(i.source_client_ids) if i.source_client_ids else "?"
+            tag_suffix = f" · tags: {', '.join(i.tags)}" if i.tags else ""
             lines.append(f"## {i.insight_id}")
             lines.append(i.statement)
-            lines.append(f"_support: {i.support_count} · sources: {src}_")
+            lines.append(f"_support: {i.support_count} · sources: {src}{tag_suffix}_")
             lines.append("")
         return "\n".join(lines)
 
