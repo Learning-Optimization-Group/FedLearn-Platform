@@ -71,7 +71,11 @@ target.build_configurations.each do |c|
   end
   c.build_settings['SWIFT_OBJC_BRIDGING_HEADER'] = 'FedLearn/FedLearn-Bridging-Header.h'
   c.build_settings['CODE_SIGN_STYLE'] = 'Automatic'
-  c.build_settings['DEVELOPMENT_TEAM'] ||= '$(FEDLEARN_DEVELOPMENT_TEAM)'
+  # Leave DEVELOPMENT_TEAM unset on target buildSettings so FedLearn.xcconfig / LocalSigning.xcconfig
+  # on the project configuration controls signing unless overridden on the command line or Xcode UI.
+  if c.build_settings['DEVELOPMENT_TEAM'] == '$(FEDLEARN_DEVELOPMENT_TEAM)'
+    c.build_settings.delete('DEVELOPMENT_TEAM')
+  end
   c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'
   c.build_settings['MARKETING_VERSION'] = '2.1.0'
   hsp = c.build_settings['HEADER_SEARCH_PATHS'] || ['$(inherited)']
