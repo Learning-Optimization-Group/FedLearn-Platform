@@ -1495,7 +1495,14 @@ def run_training(args, recovery=None):
     logging.info("--- Federated Learning session complete. ---")
 
     private_telemetry_redacted = bool(
-        getattr(args, "dp_enabled", False) or getattr(args, "secure_aggregation", False)
+        getattr(args, "dp_enabled", False)
+        or getattr(args, "secure_aggregation", False)
+        or getattr(strategy, "dp_enabled", False)
+        or any(
+            isinstance(getattr(strategy, attr, None), (int, float))
+            and float(getattr(strategy, attr, 0.0) or 0.0) > 0.0
+            for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier")
+        )
     )
 
     # Print training summary

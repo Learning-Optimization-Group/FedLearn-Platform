@@ -1128,8 +1128,11 @@ class PersistentDaemonFLClient(fl.Client):
             proximal_mu=proximal_mu,
         )
         updated = OrderedDict(deserialize_state_dict(res["weights_b64"]))
-        self.latest_timings = res.get("timings") or {}
-        return updated, int(res["num_examples"])
+        timings = res.get("timings")
+        if timings is None and "compute_ms" in res:
+            timings = {"time_forward_backward_s": round(float(res["compute_ms"]) / 1000.0, 6)}
+        self.latest_timings = timings or {}
+        return updated, int(res.get("num_examples", res.get("samples", 0)))
 
 
 def parse_args(argv=None):
