@@ -66,6 +66,8 @@ def reciprocal_rank_fusion(
         rank = int(hit.rank)
         if rank < 1:
             raise ValueError(f"hit rank must be >= 1, got {hit.rank}")
+        if not hit.text.strip() or hit.text.strip() == "[REDACTED]":
+            continue
         chash = hit.content_hash or canonical_content_hash(hit.text)
         silo_ranks = per_hash_ranks.setdefault(chash, {})
         if silo_id not in silo_ranks or rank < silo_ranks[silo_id]:

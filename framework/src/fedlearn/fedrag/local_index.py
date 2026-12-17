@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Union
 
@@ -63,38 +64,46 @@ class IndividualPrivacyLedger:
         if not math.isfinite(max_doc_epsilon) or max_doc_epsilon <= 0.0:
             raise ValueError("max_doc_epsilon must be positive and finite")
         self.max_doc_epsilon = float(max_doc_epsilon)
+        self._lock = threading.RLock()
         self._spent: Dict[str, float] = {}
         self._retired: Set[str] = set()
 
     def spent(self, doc_id: str) -> float:
-        return self._spent.get(doc_id, 0.0)
+        with self._lock:
+            return self._spent.get(doc_id, 0.0)
 
     def remaining(self, doc_id: str) -> float:
-        return max(0.0, self.max_doc_epsilon - self.spent(doc_id))
+        with self._lock:
+            return max(0.0, self.max_doc_epsilon - self._spent.get(doc_id, 0.0))
 
     def is_retired(self, doc_id: str) -> bool:
-        return doc_id in self._retired
+        with self._lock:
+            return doc_id in self._retired
 
     def is_eligible(self, doc_id: str, epsilon: float) -> bool:
         if not math.isfinite(epsilon) or epsilon <= 0.0:
             raise ValueError("epsilon must be positive and finite")
-        return not self.is_retired(doc_id) and (
-            self.spent(doc_id) + epsilon <= self.max_doc_epsilon + 1e-12
-        )
+        with self._lock:
+            return doc_id not in self._retired and (
+                self._spent.get(doc_id, 0.0) + epsilon <= self.max_doc_epsilon + 1e-12
+            )
 
     def record(self, doc_ids: Iterable[str], epsilon: float) -> List[str]:
         """Charge epsilon to each unique returned doc_id and retire exhausted documents."""
         if not math.isfinite(epsilon) or epsilon <= 0.0:
             raise ValueError("epsilon must be positive and finite")
         newly_retired: List[str] = []
-        for doc_id in dict.fromkeys(doc_ids):
-            if not self.is_eligible(doc_id, epsilon):
-                raise ValueError(f"document '{doc_id}' exceeds remaining privacy budget")
-            updated = self._spent.get(doc_id, 0.0) + float(epsilon)
-            self._spent[doc_id] = updated
-            if updated >= self.max_doc_epsilon - 1e-12:
-                self._retired.add(doc_id)
-                newly_retired.append(doc_id)
+        with self._lock:
+            for doc_id in dict.fromkeys(doc_ids):
+                if doc_id in self._retired or (
+                    self._spent.get(doc_id, 0.0) + epsilon > self.max_doc_epsilon + 1e-12
+                ):
+                    raise ValueError(f"document '{doc_id}' exceeds remaining privacy budget")
+                updated = self._spent.get(doc_id, 0.0) + float(epsilon)
+                self._spent[doc_id] = updated
+                if updated >= self.max_doc_epsilon - 1e-12:
+                    self._retired.add(doc_id)
+                    newly_retired.append(doc_id)
         return newly_retired
 
 
@@ -117,6 +126,7 @@ class LocalVectorSilo:
         self.silo_id = silo_id
         self.ledger = ledger if ledger is not None else IndividualPrivacyLedger(max_doc_epsilon)
         self._redactor = redactor
+        self._lock = threading.RLock()
         self._rng = rng if rng is not None else np.random.default_rng(seed)
         self._chunks: List[DocumentChunk] = []
         self._doc_ids: Set[str] = set()
@@ -126,16 +136,17 @@ class LocalVectorSilo:
             self.add_chunks(chunks)
 
     def add_chunk(self, chunk: DocumentChunk) -> None:
-        if not chunk.doc_id or chunk.doc_id in self._doc_ids:
-            raise ValueError(f"invalid or duplicate doc_id '{chunk.doc_id}' in '{self.silo_id}'")
         vec = _normalize_l2(chunk.embedding)
-        if self._dim is None:
-            self._dim = int(vec.shape[0])
-        elif vec.shape[0] != self._dim:
-            raise ValueError(f"expected embedding dim {self._dim}, got {vec.shape[0]}")
-        self._doc_ids.add(chunk.doc_id)
-        self._chunks.append(chunk)
-        self._vectors.append(vec)
+        with self._lock:
+            if not chunk.doc_id or chunk.doc_id in self._doc_ids:
+                raise ValueError(f"invalid or duplicate doc_id '{chunk.doc_id}' in '{self.silo_id}'")
+            if self._dim is None:
+                self._dim = int(vec.shape[0])
+            elif vec.shape[0] != self._dim:
+                raise ValueError(f"expected embedding dim {self._dim}, got {vec.shape[0]}")
+            self._doc_ids.add(chunk.doc_id)
+            self._chunks.append(chunk)
+            self._vectors.append(vec)
 
     def add_chunks(self, chunks: Iterable[DocumentChunk]) -> None:
         for chunk in chunks:
@@ -176,22 +187,23 @@ class LocalVectorSilo:
             raise ValueError("k must be >= 1")
         if not math.isfinite(epsilon) or epsilon <= 0.0:
             raise ValueError("epsilon must be positive and finite")
-        if not self._chunks:
-            return []
         q_norm = _normalize_l2(query_vec)
-        if self._dim is not None and q_norm.shape[0] != self._dim:
-            raise ValueError(f"expected query dim {self._dim}, got {q_norm.shape[0]}")
-        eligible = [
-            i for i, c in enumerate(self._chunks) if self.ledger.is_eligible(c.doc_id, epsilon)
-        ]
-        if not eligible:
-            return []
-        clipped = np.clip(np.vstack([self._vectors[i] for i in eligible]) @ q_norm, 0.0, 1.0)
-        beta = (2.0 * float(k)) / float(epsilon)
-        noisy = clipped + self._rng.gumbel(loc=0.0, scale=beta, size=len(eligible))
-        order = np.argsort(-noisy, kind="stable")[: min(k, len(eligible))]
-        chosen = [self._chunks[eligible[int(idx)]] for idx in order]
-        self.ledger.record([c.doc_id for c in chosen], epsilon)
+        with self._lock:
+            if not self._chunks:
+                return []
+            if self._dim is not None and q_norm.shape[0] != self._dim:
+                raise ValueError(f"expected query dim {self._dim}, got {q_norm.shape[0]}")
+            eligible = [
+                i for i, c in enumerate(self._chunks) if self.ledger.is_eligible(c.doc_id, epsilon)
+            ]
+            if not eligible:
+                return []
+            clipped = np.clip(np.vstack([self._vectors[i] for i in eligible]) @ q_norm, 0.0, 1.0)
+            beta = (2.0 * float(k)) / float(epsilon)
+            noisy = clipped + self._rng.gumbel(loc=0.0, scale=beta, size=len(eligible))
+            order = np.argsort(-noisy, kind="stable")[: min(k, len(eligible))]
+            chosen = [self._chunks[eligible[int(idx)]] for idx in order]
+            self.ledger.record([c.doc_id for c in chosen], epsilon)
         hits: List[RankedHit] = []
         for rank, chunk in enumerate(chosen, start=1):
             redacted = self._redact_text(chunk.text)

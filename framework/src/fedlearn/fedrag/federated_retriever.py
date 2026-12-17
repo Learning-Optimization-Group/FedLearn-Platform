@@ -145,6 +145,8 @@ class FederatedRAGCoordinator:
         evidence: Sequence[FusedEvidence], *, max_chars: Optional[int] = None
     ) -> str:
         """Format fused evidence snippets as grounded context blocks for fedlearn.fot."""
+        if max_chars is not None and max_chars < 0:
+            raise ValueError("max_chars must be >= 0")
         if not evidence:
             return ""
         blocks: List[str] = ["Grounded federated evidence (use for factual context):"]
@@ -156,6 +158,6 @@ class FederatedRAGCoordinator:
                 f"min_rank={ev.min_rank}; rrf={ev.rrf_score:.4f})\n{ev.text}"
             )
         rendered = "\n".join(blocks)
-        if max_chars is not None and max_chars >= 0 and len(rendered) > max_chars:
+        if max_chars is not None and len(rendered) > max_chars:
             return rendered[:max_chars].rstrip()
         return rendered
