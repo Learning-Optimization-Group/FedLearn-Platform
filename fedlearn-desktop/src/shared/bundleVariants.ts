@@ -116,11 +116,6 @@ export function nativeBinaryForPlatform(platform: BundlePlatform): string {
   return PLATFORM_NATIVE_BINARY[platform];
 }
 
-/** The bundle-build command hint for a platform. */
-export function buildCommandForPlatform(platform: BundlePlatform): string {
-  return PLATFORM_BUILD_COMMAND[platform];
-}
-
 /** All variants for a given platform. */
 export function variantsForPlatform(platform: BundlePlatform): BundleVariant[] {
   return BUNDLE_VARIANTS.filter((v) => v.platform === platform);

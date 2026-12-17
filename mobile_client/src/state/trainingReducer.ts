@@ -53,6 +53,8 @@ export interface TrainingState {
   session: SessionSummary;
   /** The dataset snapshot the running training uses, pinned against deletion; null on the built-in data or idle. */
   datasetInUse: string | null;
+  /** Reason training is currently paused for thermal throttling or low battery; null when active/idle. */
+  pausedReason: string | null;
 }
 
 export const emptySession: SessionSummary = {
@@ -75,6 +77,7 @@ export const initialTrainingState: TrainingState = {
   serverStatus: null,
   session: emptySession,
   datasetInUse: null,
+  pausedReason: null,
 };
 
 export type TrainingAction =
@@ -89,7 +92,8 @@ export type TrainingAction =
   | { type: 'STOP_COMPLETE' }
   | { type: 'LOG_APPEND'; body: string; level?: LogLevel }
   | { type: 'LOGS_CLEAR' }
-  | { type: 'SERVER_STATUS'; status: ServerStatus | null };
+  | { type: 'SERVER_STATUS'; status: ServerStatus | null }
+  | { type: 'PAUSE_STATE'; reason: string | null };
 
 /** Split a (possibly multi-line) body into log lines and append onto the capped ring. */
 export function appendLogLines(prev: LogLine[], body: string, level?: LogLevel): LogLine[] {
@@ -127,6 +131,7 @@ export function trainingReducer(state: TrainingState, action: TrainingAction): T
         latestRound: null,
         session: emptySession,
         datasetInUse: action.datasetId ?? null,
+        pausedReason: null,
       };
     case 'ROUND_RESULT':
       return {
@@ -145,7 +150,7 @@ export function trainingReducer(state: TrainingState, action: TrainingAction): T
       return { ...state, error: action.error, logs: appendLogLines(state.logs, action.error, 'WARN') };
     case 'TRAINING_END':
       // finally-block: back to the joined view — unless a stop already tore the run down.
-      return { ...state, machine: state.joined ? 'joined' : 'notJoined', datasetInUse: null };
+      return { ...state, machine: state.joined ? 'joined' : 'notJoined', datasetInUse: null, pausedReason: null };
     case 'STOP_START':
       return { ...state, stopping: true };
     case 'STOP_COMPLETE':
@@ -160,6 +165,8 @@ export function trainingReducer(state: TrainingState, action: TrainingAction): T
       return { ...state, logs: [] };
     case 'SERVER_STATUS':
       return { ...state, serverStatus: action.status };
+    case 'PAUSE_STATE':
+      return { ...state, pausedReason: action.reason };
     default:
       return state;
   }

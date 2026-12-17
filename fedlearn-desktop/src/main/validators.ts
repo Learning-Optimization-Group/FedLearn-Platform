@@ -17,9 +17,12 @@ import type { HardwareProfile } from './docker.service';
 export const ALLOWED_HARDWARE_PROFILES: ReadonlySet<string> =
   new Set(['discrete', 'jetson', 'cpu', 'mps']);
 
-export const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+export const PROJECT_ID_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9_-]{1,128}$/;
 export const PARTITION_ID_PATTERN = /^[0-9]{1,10}$/;
-export const SERVER_ADDRESS_PATTERN = /^[a-zA-Z0-9._:/-]{1,256}$/;
+export const SERVER_ADDRESS_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9._:/-]{1,256}$/;
+export const MODEL_TYPE_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9_.-]{1,128}$/;
+export const MODEL_NAME_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9_.-]{1,128}$/;
+export const STRATEGY_PATTERN = /^(?!-)(?!.*\.\.)[a-zA-Z0-9_.-]{1,64}$/;
 export const MAX_DATASET_PATH_LEN = 2048;
 
 export function sanitizeDatasetPath(raw: unknown): string | null {
@@ -37,7 +40,7 @@ export function sanitizeDatasetPath(raw: unknown): string | null {
   }
   let resolved: string;
   try {
-    resolved = path.resolve(raw);
+    resolved = fs.realpathSync(path.resolve(raw));
   } catch {
     return null;
   }
@@ -73,6 +76,18 @@ export function validatePartitionId(id: unknown): id is string {
 
 export function validateServerAddress(addr: unknown): addr is string {
   return typeof addr === 'string' && SERVER_ADDRESS_PATTERN.test(addr);
+}
+
+export function validateModelType(val: unknown): val is string {
+  return typeof val === 'string' && MODEL_TYPE_PATTERN.test(val);
+}
+
+export function validateModelName(val: unknown): val is string {
+  return typeof val === 'string' && MODEL_NAME_PATTERN.test(val);
+}
+
+export function validateStrategy(val: unknown): val is string {
+  return typeof val === 'string' && STRATEGY_PATTERN.test(val);
 }
 
 export function validateStringInput(val: unknown, maxLength: number): val is string {

@@ -27,6 +27,33 @@ export interface DeviceMetricsPollHandle {
 }
 
 export const DEFAULT_METRICS_INTERVAL_MS = 15000;
+export const LOW_BATTERY_PAUSE_THRESHOLD = 0.15;
+
+export interface DevicePauseState {
+  reason: 'thermal' | 'battery';
+  message: string;
+}
+
+/**
+ * Evaluates whether live device metrics require pausing on-device training (MO-10).
+ * Matches DeviceBanner so UI warning state and training loop throttling stay in lockstep.
+ */
+export function getDevicePauseState(metrics: DeviceMetrics | null): DevicePauseState | null {
+  if (!metrics) return null;
+  if (metrics.thermalState === 'SERIOUS' || metrics.thermalState === 'CRITICAL') {
+    return {
+      reason: 'thermal',
+      message: `Device thermal state: ${metrics.thermalState} — training paused to cool down`,
+    };
+  }
+  if (metrics.batteryLevel >= 0 && metrics.batteryLevel < LOW_BATTERY_PAUSE_THRESHOLD && !metrics.batteryCharging) {
+    return {
+      reason: 'battery',
+      message: 'Battery low — connect a charger to keep training',
+    };
+  }
+  return null;
+}
 
 /**
  * Start polling device metrics on a fixed interval. Polls immediately, then every

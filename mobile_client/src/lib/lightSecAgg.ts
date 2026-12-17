@@ -3,9 +3,8 @@
  *
  * Implements modular arithmetic modulo the Mersenne prime p = 2^31 - 1,
  * Shamir t-out-of-N secret sharing, aggregate share computation,
- * and perturbation vector masking.
+ * and perturbation vector masking. Runs in TypeScript; the native module has no LightSecAgg methods.
  */
-import nativeCore, { isNativeCoreAvailable } from './nativeCore';
 
 export const LIGHTSECAGG_PRIME = 2147483647n; // 2^31 - 1
 export const DEFAULT_SCALE = 1000000n; // 1e6
@@ -81,7 +80,6 @@ function getSecureRandomFieldElement(p: bigint): bigint {
 
 /**
  * Computes Shamir t-out-of-N secret shares for a vector of secrets.
- * Uses native C++ core if registered; falls back to pure TypeScript implementation.
  */
 export async function computeLightSecAggShares(
   secret: number[],
@@ -94,16 +92,6 @@ export async function computeLightSecAggShares(
   }
   if (secret.length === 0) {
     return Array.from({ length: numShares }, () => []);
-  }
-
-  // Try native core if available
-  if (isNativeCoreAvailable() && typeof nativeCore.computeLightSecAggShares === 'function') {
-    try {
-      const shares = await nativeCore.computeLightSecAggShares(secret, numShares, threshold, scale);
-      return shares as number[][];
-    } catch {
-      // Fall through to TypeScript reference on bridge error
-    }
   }
 
   // Pure TS Reference Implementation
@@ -152,15 +140,6 @@ export async function aggregateLightSecAggShares(
   const firstShare = shares[0];
   if (!firstShare || firstShare.length === 0) {
     return [];
-  }
-
-  if (isNativeCoreAvailable() && typeof nativeCore.aggregateLightSecAggShares === 'function') {
-    try {
-      const agg = await nativeCore.aggregateLightSecAggShares(shares);
-      return agg as number[];
-    } catch {
-      // Fall through
-    }
   }
 
   const p = LIGHTSECAGG_PRIME;

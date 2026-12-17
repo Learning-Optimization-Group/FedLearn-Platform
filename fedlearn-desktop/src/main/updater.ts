@@ -1,6 +1,8 @@
 import { autoUpdater } from 'electron-updater';
 import log from 'electron-log';
-import { BrowserWindow } from 'electron';
+import { app, BrowserWindow } from 'electron';
+import { execFileSync } from 'child_process';
+import * as path from 'path';
 
 // autoUpdater is a process-wide singleton. createWindow() can run more than once
 // per process (e.g. macOS 'activate' re-creates the window after all windows are
@@ -8,6 +10,27 @@ import { BrowserWindow } from 'electron';
 // updater event listener stacks up and each IPC message fires N times.
 let updaterInitialized = false;
 let activeWindow: BrowserWindow | null = null;
+
+function isTrustedPackagedBuild(): boolean {
+  if (!app?.isPackaged) {
+    return false;
+  }
+  if (process.env.FEDLEARN_ALLOW_UNSIGNED_UPDATES === '1') {
+    return true;
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const bundlePath = path.resolve(process.resourcesPath, '..', '..');
+      execFileSync('codesign', ['--verify', '--deep', '--strict', bundlePath], {
+        stdio: 'ignore',
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 function sendToWindow(channel: string, ...args: unknown[]) {
   if (activeWindow && !activeWindow.isDestroyed() && activeWindow.webContents && !activeWindow.webContents.isDestroyed()) {
@@ -32,8 +55,14 @@ export function initializeUpdater(mainWindow: BrowserWindow) {
   // the "downloading in background… → progress → restart to install" flow, so
   // there is no separate download prompt. autoInstallOnAppQuit then applies the
   // already-downloaded update on the next quit.
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
+  // Gate auto-download and auto-install strictly on packaged & signed builds so
+  // unpackaged dev runs or unsigned local builds never auto-apply unverified updates.
+  const trustedBuild = isTrustedPackagedBuild();
+  autoUpdater.autoDownload = trustedBuild;
+  autoUpdater.autoInstallOnAppQuit = trustedBuild;
+  if (!trustedBuild) {
+    log.info('[Updater] Unpackaged or unsigned build — autoDownload and autoInstallOnAppQuit disabled.');
+  }
 
   // Let's force dev update config if not in production to test
   // NOTE: If testing locally with "npm run dev", you need to set forceDevUpdateConfig = true.

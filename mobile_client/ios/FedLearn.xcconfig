@@ -1,0 +1,14 @@
+// Shared Xcode configuration for FedLearn iOS.
+// Local developer signing overrides (personal Apple Team ID, custom bundle id) can be placed
+// in ios/LocalSigning.xcconfig (gitignored), or passed via xcodebuild environment variables.
+PRODUCT_BUNDLE_IDENTIFIER = com.fedlearn.mobile
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY[sdk=iphoneos*] = Apple Development
+DEVELOPMENT_TEAM = $(FEDLEARN_DEVELOPMENT_TEAM)
+IPHONEOS_DEPLOYMENT_TARGET = 15.1
+MARKETING_VERSION = 2.1.0
+CURRENT_PROJECT_VERSION = 1
+SWIFT_OBJC_BRIDGING_HEADER = FedLearn/FedLearn-Bridging-Header.h
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64
+
+#include? "LocalSigning.xcconfig"

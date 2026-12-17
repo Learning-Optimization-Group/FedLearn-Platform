@@ -11,13 +11,21 @@
 #include <executorch/runtime/executor/program.h>
 #include <executorch/runtime/platform/runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef FEDLEARN_HAS_ET_THREADPOOL
+#include <cpuinfo.h>
+#include <executorch/extension/threadpool/cpuinfo_utils.h>
+#include <executorch/extension/threadpool/threadpool.h>
+#endif
 
 namespace fedlearn {
 namespace {
@@ -60,7 +68,61 @@ inline SizesType toSize(int64_t d) {
 // Scratch arena for the method's non-planned allocations (4 MB is ample for the small FL models).
 constexpr size_t kMethodArenaBytes = 4 * 1024 * 1024;
 
+uint32_t detectOptimalWorkerThreads() {
+  uint32_t perf = 0;
+#ifdef FEDLEARN_HAS_ET_THREADPOOL
+  if (cpuinfo_initialize()) {
+    perf = ::executorch::extension::cpuinfo::get_num_performant_cores();
+  }
+#endif
+  if (perf == 0) {
+    perf = std::thread::hardware_concurrency();
+  }
+  if (perf == 0) {
+    perf = 1;
+  }
+  return std::min<uint32_t>(perf, 63u);
+}
+
 }  // namespace
+
+uint32_t optimalExecutorchThreads(const std::string& thermalState) {
+  if (thermalState == "SERIOUS" || thermalState == "CRITICAL") {
+    return 1u;
+  }
+  const uint32_t optimal = detectOptimalWorkerThreads();
+  if (thermalState == "FAIR") {
+    return std::max<uint32_t>(1u, optimal / 2u);
+  }
+  return optimal;
+}
+
+uint32_t configureExecutorchThermalThreads(const std::string& thermalState) {
+  const uint32_t target = optimalExecutorchThreads(thermalState);
+#ifdef FEDLEARN_HAS_ET_THREADPOOL
+  ensureRuntimeInit();
+  static std::mutex tpMutex;
+  std::lock_guard<std::mutex> lock(tpMutex);
+  auto* tp = executorch::extension::threadpool::get_threadpool();
+  if (!tp) {
+    return 0;
+  }
+  if (tp->get_thread_count() != target) {
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    tp->_unsafe_reset_threadpool(target);
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+  }
+  return static_cast<uint32_t>(tp->get_thread_count());
+#else
+  (void)target;
+  return 0;
+#endif
+}
 
 // Members are unique_ptr-wrapped so their addresses are stable (Method holds raw pointers into
 // the Program, MemoryManager and planned buffers — none may move after the Method is created).

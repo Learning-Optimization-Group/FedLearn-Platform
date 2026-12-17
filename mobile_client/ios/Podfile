@@ -25,11 +25,11 @@ target 'FedLearn' do
     :app_path => "#{Pod::Config.instance.installation_root}/.."
   )
 
-  # ── FedLearn native FL core (C++ + CXX TurboModule) ────────────────────────────
+  # ── FedLearn native FL core (C++ + CXX TurboModule via ExecuTorch) ────────────
   # Compiled into the app target by FedLearnCore.podspec (shared/ + bridge/ + gRPC). Enabled when
-  # FEDLEARN_NATIVE_IOS is set AND the cross-compiled libtorch/gRPC xcframeworks + buf stubs exist
+  # FEDLEARN_NATIVE_IOS is set AND the ExecuTorch/gRPC xcframeworks + buf stubs exist
   # (the podspec raises with exact instructions otherwise). Without it the JS app still builds —
-  # AppDelegate falls back via `#if canImport(FedLearnCore)`. Mirrors Android needing LIBTORCH_DIR.
+  # AppDelegate falls back via `#if canImport(FedLearnCore)`.
   if ENV['FEDLEARN_NATIVE_IOS']
     pod 'FedLearnCore', :path => './FedLearnCore.podspec'
   end
@@ -41,5 +41,18 @@ target 'FedLearn' do
       config[:reactNativePath],
       :mac_catalyst_enabled => false,
     )
+
+    # Xcode 14+ physical-device signing: CocoaPods resource bundle targets have no team and must not
+    # be code-signed, and pod deployment targets below 15.1 emit warnings/errors under modern SDKs.
+    installer.pods_project.targets.each do |target|
+      target.build_configurations.each do |cfg|
+        if target.respond_to?(:product_type) && target.product_type == 'com.apple.product-type.bundle'
+          cfg.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+        end
+        if cfg.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 15.1
+          cfg.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'
+        end
+      end
+    end
   end
 end

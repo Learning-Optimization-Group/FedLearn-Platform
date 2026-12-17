@@ -1,3 +1,4 @@
-// Swift <-> C bridging header. Exposes the device-state C entry point (bridge/common/DeviceState.h)
-// so DeviceState.swift can push iOS thermal/battery into the shared C++ holder (task 17).
+// Swift <-> Objective-C/C bridging header. Exposes the React Native module macro header
+// for Swift native modules (ArtifactService) and the device-state C entry point (DeviceState.h).
+#import <React/RCTBridgeModule.h>
 #import "DeviceState.h"

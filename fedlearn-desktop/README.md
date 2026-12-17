@@ -251,12 +251,10 @@ JetPack 5 / `nvidia-container-runtime` it was written against — that is an inf
 re-test, because no JetPack 5 hardware was available. What was actually measured is that the
 ban does not hold on JetPack 6.
 
-**Recommendation:** on JetPack 6+, try `--runtime nvidia` first and keep device mounts only as
-a fallback; on older L4T, keep device mounts. Either way, **re-verify GPU access on the target
-device's actual L4T release** rather than trusting either rule. Note that
-`DockerService`'s Jetson branch still uses the device-mount list (including `/dev/nvhost-ctrl`)
-and does not pass `--runtime nvidia` — so on an R36.5 device the desktop's Jetson flow needs
-that list revisited before it will start a container.
+**Recommendation:** `DockerService` defaults to `--runtime nvidia` for the `jetson` profile on
+JetPack 6+ / L4T R36+ and retains the JetPack-5 device-mount list strictly behind
+`FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1`. **Re-verify GPU access on the target device's actual L4T
+release** when deploying on older JetPack 5 hardware.
 
 ### Building the Jetson client image
 
@@ -265,7 +263,7 @@ repo root** — run this from the repository root, not from `client-docker/`:
 
 ```bash
 docker build -f client-docker/Dockerfile \
-  --build-arg BASE_IMAGE=nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3 \
+  --build-arg BASE_IMAGE=dustynv/l4t-pytorch:r36.4.0 \
   -t fedlearn-client:latest .
 ```
 

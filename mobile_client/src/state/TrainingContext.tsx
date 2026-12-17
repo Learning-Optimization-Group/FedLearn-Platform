@@ -202,6 +202,10 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
             heartbeatRef.current = null;
             dispatch({ type: 'SERVER_STATUS', status: null });
           },
+          onPauseChange: (pause) => {
+            if (!mountedRef.current) return;
+            dispatch({ type: 'PAUSE_STATE', reason: pause?.message ?? null });
+          },
         }, {
           // A run's contract is published while its bundle stages, so wait for it rather than refusing at once.
           contract: { fetchManifest: fetchRunManifest },

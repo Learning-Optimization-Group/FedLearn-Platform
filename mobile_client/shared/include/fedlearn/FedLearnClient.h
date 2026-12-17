@@ -32,6 +32,8 @@ struct GrpcClientConfig {
   // Server trust: the FL server's certificate PEM handed out at enrollment. Preferred over caCertPath; with neither, the
   // channel verifies against gRPC's default roots (a server whose certificate chains to a public CA).
   std::string caCertPem;
+  // Optional expected SHA-256 hex digest (DER) of the CA/leaf cert; verified fail-closed when non-empty.
+  std::string caFingerprint;
   // Client identity (mTLS): presented only when both are set. Nothing provisions a phone keypair yet.
   std::string clientCertPath;
   std::string clientKeyPath;

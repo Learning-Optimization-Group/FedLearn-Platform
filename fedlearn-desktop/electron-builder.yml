@@ -42,7 +42,6 @@ files:
   - node_modules/dockerode/**/*
   - node_modules/electron-store/**/*
   - node_modules/electron-log/**/*
-  - node_modules/axios/**/*
 
 # Ship the PyInstaller-built native client alongside the Electron app.
 # On Mac/Win this ends up at process.resourcesPath/fedlearn-client/ which
@@ -102,9 +101,10 @@ dmg:
       type: link
       path: /Applications
 
-# Notarization — requires APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
-# Uncomment when signing certs are configured:
-# afterSign: scripts/notarize.js
+# Notarization — env-gated in scripts/notarize.js; safely skips unsigned/local builds unless
+# Apple credentials (APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID or API key) and a
+# Developer ID signature are present.
+afterSign: scripts/notarize.js
 
 # ======================== Windows ========================
 win:

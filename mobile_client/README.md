@@ -35,15 +35,9 @@ iOS training and Android XGBoost are not implemented.
 | Platform | Status |
 |---|---|
 | **Android** (`arm64-v8a`) | **The working path.** `app/build.gradle`'s `externalNativeBuild` points at `android/app/src/main/jni/CMakeLists.txt`, which runs React Native's own `ReactNative-application.cmake` and **grafts the FL core into `libappmodules.so`** (`add_subdirectory(shared)` + `target_link_libraries(appmodules fedlearn_core fedlearn_grpc)`; core + gRPC + training extension). RN globs `OnLoad.cpp` from that same directory, and it registers the `cxxModuleProvider` in `JNI_OnLoad` so `TurboModuleRegistry.get('NativeFedLearnCore')` resolves. Committed Gradle wrapper; `arm64-v8a` is the only shipped ABI. |
-| **iOS** | **Native core not wired yet — the build glue migration is pending.** The JS app builds and runs; the native FL core does not. |
+| **iOS** | **ExecuTorch podspec + Apple Developer signing ready (`ios/README.md`).** The JS app builds with `ArtifactService` + `DeviceStateSampler`; linking the C++ FL core requires `FEDLEARN_NATIVE_IOS=1` plus `scripts/build_executorch_ios.sh` (`FEDLEARN_EXECUTORCH_XCFRAMEWORK`) and iOS gRPC xcframeworks. |
 
-The iOS blocker is specific and worth stating plainly: `ios/FedLearnCore.podspec` still vendors a
-cross-compiled **libtorch** xcframework, while `shared/` targets the **ExecuTorch** runtime. Those
-are different, incompatible runtimes, so the iOS native wiring will not link as-is — it is a
-scaffold (the podspec says so in its own header). Swapping the vendored framework for an ExecuTorch
-iOS runtime and reconciling the bridge is tracked as **MO-14**. `FEDLEARN_NATIVE_IOS` is therefore
-strictly opt-in on a dev machine and must not be enabled in CI. `scripts/build_libtorch_arm64.sh`
-is retained *only* for that podspec; the Android and shared-core path is ExecuTorch.
+`ios/FedLearnCore.podspec` targets the **ExecuTorch** runtime (`FEDLEARN_EXECUTORCH_XCFRAMEWORK`), matching `shared/` and Android (`MO-14`). `FEDLEARN_NATIVE_IOS` stays strictly opt-in until the cross-compiled ExecuTorch and gRPC iOS xcframeworks are built locally; see [`ios/README.md`](ios/README.md) for Apple Developer signing and build instructions.
 
 When the native module is absent, nothing crashes: `bridge/specs/NativeFedLearnCore.ts` uses
 `TurboModuleRegistry.get()` (not `getEnforcing()`), exposes `isNativeCoreAvailable()`, and falls
@@ -75,8 +69,7 @@ shared. Local data is not uploaded as a training dataset.
 for fixture recipes and `scripts/export_model.py` for real models. The latter
 imports `fl-runtime/recipes.py` and needs the pinned host export toolchain. A
 failed export is not a qualified run: inspect the contract's unavailable reason
-before retrying. `mobile_client/scripts/export_model.py` is a separate legacy
-model-tier utility, not the per-run export entry point.
+before retrying.
 
 The app shell is a four-tab bottom bar (Home · Projects · Models · Settings) over a native stack
 that pushes Model Testing, Playground and Project Detail; `src/state/TrainingContext.tsx` is the
@@ -158,8 +151,6 @@ source of truth; `design/build-tokens.mjs` generates `src/theme/tokens.generated
 colours in a component.
 
 - Raw inline / SVG values that must follow the active OS scheme go through `useThemeTokens()`.
-- `src/theme/tokens.ts` is a retired shim that re-exports the generated module so old import paths
-  keep resolving.
 - `../scripts/check_design_tokens.sh` (repo root) runs unconditionally in CI (no path filter), so a hand-edit or a
   `tokens.json` change without regenerating fails the build instead of drifting silently.
 
@@ -260,9 +251,7 @@ GRPC_CPP_VERSION=v1.67.1 bash scripts/build_grpc_arm64.sh   # no default — the
 The APK build turns `FEDLEARN_BUILD_GRPC` and `FEDLEARN_BUILD_TRAINING` **on** and
 `FEDLEARN_BUILD_TESTS` off (`android/app/src/main/jni/CMakeLists.txt`), and links the ExecuTorch
 static libs into `libappmodules.so` — there is no `executorch-android` AAR, and the app never calls
-ExecuTorch's Java API. (`bridge/android/jni/CMakeLists.txt` still builds a standalone
-`libfedlearn_jni.so` target with the same flags, but Gradle no longer references it — the app build
-moved into `android/app/src/main/jni/` in `1edf350`.)
+ExecuTorch's Java API.
 
 Android Release requires an explicitly configured non-Debug keystore; missing or
 invalid signing credentials fail the build. See
@@ -319,7 +308,7 @@ There is no committed pre-commit config; these workflows are the gates.
 
 - One product name: **FedLearn**. The v1 `FedMob` / `com.mobileclientnew` names are retired.
 - One canonical proto, `buf`-generated, byte-identical mirrors. Never hand-edit a mirror.
-- No committed dataset blobs — demo data is fetched (`scripts/fetch_demo_data.sh`).
+- No committed dataset blobs — training data is staged on-device or fetched via run bundle delivery.
 - The C++ `SAFE_DTYPES` whitelist stays in lockstep with the Python serializer whitelist.
 - Style from the generated Ledger tokens; never hardcode a colour or a spacing value.
 - The 100M model tier is **never** offered on a phone (`src/lib/deviceClass.ts`) — its transient

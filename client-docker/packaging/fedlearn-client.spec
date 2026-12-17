@@ -13,7 +13,7 @@
 
 import os
 import sys
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all
 
 # SPECPATH is the directory containing this spec file, not a file path.
 SPEC_DIR = os.path.abspath(SPECPATH)
@@ -34,7 +34,6 @@ FULL_COLLECT = (
     'transformers',
     'tokenizers',
     'datasets',
-    'flwr_datasets',
     'huggingface_hub',
     'safetensors',
     'accelerate',
@@ -56,9 +55,6 @@ for pkg in FULL_COLLECT:
     except Exception as exc:
         print(f'[spec] collect_all({pkg}) failed: {exc}', file=sys.stderr)
         raise
-
-# sklearn uses string-based submodule dispatch in several places
-hiddenimports.extend(collect_submodules('sklearn'))
 
 # Import ordering safety net — sklearn before torch on ARM64 resolves
 # libgomp static-TLS allocation issues (see client.py boot sequence).
@@ -95,10 +91,8 @@ a = Analysis(
     hookspath=[],
     runtime_hooks=[],
     excludes=[
-        # Interactive-dev tools — saves ~200MB and none are reachable from the
-        # training codepath.
-        # NOTE: matplotlib cannot be excluded — flwr_datasets/__init__.py
-        # eagerly imports its visualization submodule at top level.
+        # Interactive-dev, plotting, distributed-runtime, and telemetry tools —
+        # none are reachable from the client training codepath.
         'PIL.ImageTk',
         'tkinter',
         'IPython',
@@ -107,6 +101,10 @@ a = Analysis(
         'pytest',
         'notebook',
         'jupyter',
+        'matplotlib',
+        'seaborn',
+        'ray',
+        'opentelemetry',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

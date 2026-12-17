@@ -13,7 +13,7 @@ import com.facebook.react.soloader.OpenSourceMergedSoMapping
 import com.facebook.soloader.SoLoader
 
 // VERIFY-BEFORE-USE: RN 0.80 New Architecture host. The app-defined C++ (CXX) TurboModule
-// `NativeFedLearnCore` is surfaced by the cxxModuleProvider in bridge/android/jni/OnLoad.cpp; the
+// `NativeFedLearnCore` is surfaced by the cxxModuleProvider in android/app/src/main/jni/OnLoad.cpp; the
 // New Arch TurboModule delegate must consult it (the wiring point is RN-version-specific).
 class MainApplication : Application(), ReactApplication {
 

@@ -43,7 +43,7 @@
 
 | Requirement | Version |
 |---|---|
-| JetPack | 5.1.1 (L4T R35.2.1) |
+| JetPack | 6.x (L4T R36.x; legacy JetPack 5 / R35 supported with opt-in fallback) |
 | Docker | 20.10+ |
 | NVIDIA Container Runtime | Pre-installed with JetPack |
 | Network | Client must reach server IP on gRPC port |
@@ -66,9 +66,6 @@ sudo docker build --no-cache \
   -t fedlearn-client:0.1.0 \
   .
 ```
-
-`client-docker/test_docker_build.sh` runs this exact build from the project root and
-then validates the image (framework import, PyTorch, device backends).
 
 **Expected build time**: ~10-15 minutes (first build downloads ~2GB of dependencies).
 
@@ -121,19 +118,24 @@ Python: 3.8.10
 [BOOT] ✓ All imports complete in 4.3s
 ```
 
-### 2.5 Important: Do NOT Use `--runtime nvidia`
+### 2.5 GPU Runtime on Jetson (JetPack 6+ vs Legacy JetPack 5)
 
-On Jetson devices, **do not** pass `--runtime nvidia` to `docker run`. Unlike discrete GPU workstations, the Jetson's GPU is integrated into the SoC. The `--runtime nvidia` flag triggers the NVIDIA Container Toolkit's GPU isolation logic, which can silently hang on Jetson because it expects a discrete GPU driver model.
+On **JetPack 6+ (L4T R36.x)**, pass `--runtime nvidia` so the NVIDIA Container Toolkit exposes CUDA
+libraries into the container (`--runtime nvidia` is the default in both `client-docker/run-client.sh`
+and `fedlearn-desktop/src/main/docker.service.ts`):
 
 ```bash
-# ✗ WRONG — will silently hang
-sudo docker run --runtime nvidia ...
-
-# ✓ CORRECT — GPU is accessible by default on Jetson
-sudo docker run --rm -it ...
+# JetPack 6+ (L4T R36.x)
+sudo docker run --rm -it --runtime nvidia \
+  -e PROJECT_ID="<your-project-uuid>" \
+  -e SERVER_ADDRESS="<server-ip>:<grpc-port>" \
+  -e PARTITION_ID=0 \
+  fedlearn-client
 ```
 
-> **Note**: `CUDA: False` is expected without `--runtime nvidia`. To enable CUDA inside containers on Jetson, use device mounting (see Section 5.3).
+> **Legacy JetPack 5 (L4T R35)**: If an older JetPack 5 host hangs with `--runtime nvidia`, set
+> `FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1` or use direct Tegra device mounts (see Section 5.3). On
+> JetPack 6 / L4T R36.x, `/dev/nvhost-ctrl` does not exist and device mounts fail without `--runtime nvidia`.
 
 ### 2.6 Network Considerations
 
@@ -310,13 +312,13 @@ Client operating on mps
 | **Root Cause** | The original `Dockerfile` generated `entrypoint.sh` inline using `echo '...\n...'` with **single quotes**. In bash, single-quoted strings don't interpret `\n` as newlines — they write literal `\n` characters, creating a garbled script that bash couldn't execute. |
 | **Fix** | Created a standalone `entrypoint.sh` file and `COPY` it into the Docker image instead of generating it inline. |
 
-### 4.2 `--runtime nvidia` Causes Silent Hang on Jetson
+### 4.2 Legacy JetPack 5 `--runtime nvidia` Hang (Pre-R36 Only)
 
 | | |
 |---|---|
-| **Symptom** | Container hangs before any output when using `--runtime nvidia` |
-| **Root Cause** | The NVIDIA Container Toolkit on Jetson checks for discrete GPU metadata during container creation. Jetson uses an integrated SoC GPU (Tegra) which doesn't match the expected driver model, causing the runtime to hang. |
-| **Fix** | Remove `--runtime nvidia` from the `docker run` command. The Jetson's GPU is accessible by default without it. |
+| **Symptom** | Container hangs on older JetPack 5 (`L4T R35`) hosts when using `--runtime nvidia` |
+| **Root Cause** | Older JetPack 5 `nvidia-container-runtime` builds checked for discrete GPU driver metadata incompatible with integrated Tegra GPUs. On **JetPack 6+ (`L4T R36.x`)** with `nvidia-container-toolkit`, `--runtime nvidia` is required and works properly. |
+| **Fix** | Keep `--runtime nvidia` on JetPack 6+; only on legacy JetPack 5 hosts, opt into direct device mounts with `FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1`. |
 
 ### 4.3 Python 3.8 Type Hint Incompatibility
 
@@ -435,8 +437,9 @@ Dockerfile is selected with `-f client-docker/Dockerfile`.
 
 ```dockerfile
 # 1. Base image: selected per target via a build arg
-#    - Jetson:         nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3
-#    - Newer CUDA x86: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+#    - Jetson (JetPack 6 / L4T R36.x): nvcr.io/nvidia/l4t-jetpack:r36.4.0
+#    - Jetson legacy (L4T R35):       nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3
+#    - Newer CUDA x86:                pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 ARG BASE_IMAGE=pytorch/pytorch:2.0.1-cuda11.7-cudnn8-runtime
 FROM ${BASE_IMAGE}
 
@@ -482,11 +485,12 @@ CMD []
 > §3.3 and §4.5 in mind if you ever hit a gencode/runtime mismatch on a new base
 > image; the `.proto` source now declares `package fedlearn.v2`.
 
-### 5.3 Enabling GPU on Jetson (device mounts)
+### 5.3 Enabling GPU on Jetson (JetPack 6+ `--runtime nvidia` & Legacy Device Mounts)
 
-To access the Jetson's GPU inside Docker without `--runtime nvidia`, mount the Tegra
-device nodes directly. This is the same set the desktop orchestrator applies for the
-Jetson hardware profile (`fedlearn-desktop/src/main/docker.service.ts`):
+On **JetPack 6+ (L4T R36.x)**, use `--runtime nvidia` (default in `run-client.sh` and
+`fedlearn-desktop/src/main/docker.service.ts`). For legacy **JetPack 5 (L4T R35)** hosts that cannot
+use `--runtime nvidia`, opt in with `FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1` or mount the Tegra
+device nodes directly:
 
 ```bash
 sudo docker run --rm -it \
@@ -509,7 +513,8 @@ sudo docker run --rm -it \
 
 | Symptom | Likely Cause | Fix |
 |---|---|---|
-| Container hangs, zero output | Broken entrypoint.sh (literal `\n`) or `--runtime nvidia` | Remove `--runtime nvidia`; use standalone entrypoint.sh |
+| Container fails on JetPack 6 without CUDA or missing `/dev/nvhost-ctrl` | Legacy JetPack 5 device mounts used on L4T R36.x | Use `--runtime nvidia` (and unset `FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS`) |
+| Container hangs on JetPack 5 (`L4T R35`) with `--runtime nvidia` | Legacy `nvidia-container-runtime` hang | Set `FEDLEARN_JETSON_LEGACY_DEVICE_MOUNTS=1` |
 | `TypeError: 'type' object is not subscriptable` | Python 3.8 + modern type hints | Add `from __future__ import annotations` |
 | `SyntaxError: invalid character` | UTF-8 BOM in source files | Strip with `sed -i $'s/\xef\xbb\xbf//g'` |
 | `VersionError: gencode X runtime Y` | Protobuf version mismatch | Regenerate proto at build time (see Dockerfile) |

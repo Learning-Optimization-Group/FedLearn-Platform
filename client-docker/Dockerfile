@@ -1,9 +1,11 @@
 # =============================================================================
 # FedLearn Edge Client — Docker Image
 # =============================================================================
-# Default: standard x86 PyTorch image (CUDA 11.7).
+# Default: standard x86_64 PyTorch image (CUDA 11.7).
 # Override per target:
-#   Jetson:           --build-arg BASE_IMAGE=nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3
+#   Jetson (JetPack 6 / L4T R36.x): --build-arg BASE_IMAGE=nvcr.io/nvidia/l4t-jetpack:r36.4.0
+#     (or dustynv/l4t-pytorch:r36.4.0 / nvcr.io/nvidia/l4t-pytorch:r36.x tag)
+#   Jetson legacy (JetPack 5 / L4T R35): --build-arg BASE_IMAGE=nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3
 #   Newer CUDA hosts: --build-arg BASE_IMAGE=pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 # =============================================================================
 ARG BASE_IMAGE=pytorch/pytorch:2.0.1-cuda11.7-cudnn8-runtime
@@ -12,33 +14,30 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3-venv python3-dev python3-pip build-essential git wget curl ca-certificates \
+    ca-certificates python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --upgrade pip setuptools wheel
+RUN python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel
 
-WORKDIR /app
-
-# 1. Copy the core framework (Single Source of Truth)
-COPY framework/ /app/framework/
-
-# 2. Install the framework as a standard Python library
-RUN pip3 install --no-cache-dir /app/framework/
-
-# 3. Copy client-specific execution scripts and requirements
-COPY client-docker/requirements.txt .
-RUN pip3 install --no-cache-dir -r requirements.txt
-COPY fl-runtime/ /app/fl-runtime/
-COPY client-docker/entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
-
-# Create an unprivileged user and own the working tree.
-# GPU access via --gpus / device mounts does not require root inside the container.
+# Create the unprivileged runtime user upfront so COPY --chown sets ownership
+# directly without creating a duplicate filesystem layer.
 ARG APP_UID=10001
 ARG APP_GID=10001
 RUN groupadd --system --gid ${APP_GID} fedlearn \
     && useradd --system --uid ${APP_UID} --gid ${APP_GID} --create-home --shell /bin/bash fedlearn \
-    && chown -R fedlearn:fedlearn /app /home/fedlearn
+    && mkdir -p /app && chown ${APP_UID}:${APP_GID} /app /home/fedlearn
+
+WORKDIR /app
+
+# 1. Core framework (Single Source of Truth)
+COPY --chown=${APP_UID}:${APP_GID} framework/ /app/framework/
+RUN pip3 install --no-cache-dir /app/framework/
+
+# 2. Client-specific execution scripts and requirements (layer-cached)
+COPY --chown=${APP_UID}:${APP_GID} client-docker/requirements.txt .
+RUN pip3 install --no-cache-dir -r requirements.txt
+COPY --chown=${APP_UID}:${APP_GID} fl-runtime/ /app/fl-runtime/
+COPY --chown=${APP_UID}:${APP_GID} --chmod=755 client-docker/entrypoint.sh /app/entrypoint.sh
 
 ENV PYTHONPATH=/app:${PYTHONPATH}
 WORKDIR /app/fl-runtime

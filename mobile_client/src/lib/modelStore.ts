@@ -18,9 +18,3 @@ export async function listModels(): Promise<SavedModel[]> {
   const raw = await EncryptedStorage.getItem(KEY);
   return raw ? (JSON.parse(raw) as SavedModel[]) : [];
 }
-
-export async function saveModelMeta(model: SavedModel): Promise<void> {
-  const all = await listModels();
-  const next = [model, ...all.filter((m) => m.path !== model.path)];
-  await EncryptedStorage.setItem(KEY, JSON.stringify(next));
-}

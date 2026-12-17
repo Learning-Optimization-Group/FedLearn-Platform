@@ -52,6 +52,16 @@ const JWT_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours — matches backend's max
 // Default backend URL matches the existing frontend's axiosConfig.ts pattern
 const DEFAULT_API_BASE_URL = 'http://localhost:8081/api';
 
+function normalizeOrigin(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
 export class AuthService {
   private store: Store<AuthStoreSchema>;
   private apiBaseUrl: string;
@@ -102,10 +112,14 @@ export class AuthService {
    * Update the backend API URL and persist it for future launches.
    */
   setApiUrl(url: string): void {
+    const originChanged = normalizeOrigin(url) !== normalizeOrigin(this.apiBaseUrl);
     const changed = url !== this.apiBaseUrl;
     this.apiBaseUrl = url;
     this.store.set(SERVER_URL_KEY, url);
     log.info(`[AuthService] API base URL updated to: ${url}`);
+    if (originChanged) {
+      this.clearSavedCredentials();
+    }
     if (changed) {
       // Security: a JWT (and the login credentials) are minted by ONE backend and must NEVER be sent to
       // a different host. Repointing the server URL — whether a legitimate switch or a compromised
@@ -213,9 +227,50 @@ export class AuthService {
   }
 
   /**
+   * Notifies the backend `/auth/logout` endpoint and clears the local JWT.
+   * Best-effort on network failure so local logout never hangs.
+   */
+  async logoutFromServer(): Promise<void> {
+    const authHeader = this.getAuthHeader();
+    try {
+      if (authHeader) {
+        await http.post(
+          `${this.apiBaseUrl}/auth/logout`,
+          {},
+          {
+            headers: { Authorization: authHeader },
+            withCredentials: true,
+            maxRedirects: 0,
+            validateStatus: () => true,
+          },
+        );
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      log.warn(`[AuthService] Server logout notification failed: ${message}`);
+    } finally {
+      this.logout();
+    }
+  }
+
+  /**
+   * Re-authenticate inside the Main process using stored credentials so the
+   * plaintext password never crosses IPC back to the renderer.
+   */
+  async loginWithSavedCredentials(): Promise<{ success: boolean; username?: string }> {
+    const creds = this.getSavedCredentials();
+    if (!creds) {
+      return { success: false };
+    }
+    const success = await this.login(creds.username, creds.password);
+    return { success, username: creds.username };
+  }
+
+  /**
    * Persist the login credentials for the "Save password" opt-in, encrypted with
-   * {@link safeStorage} (OS keychain). When OS encryption is unavailable we refuse to
-   * persist — the same posture as the JWT: never write a reversible secret to disk.
+   * {@link safeStorage} (OS keychain) and bound to the normalized server origin.
+   * When OS encryption is unavailable we refuse to persist — the same posture as
+   * the JWT: never write a reversible secret to disk.
    *
    * @returns true if the credentials were stored, false if encryption was unavailable.
    */
@@ -225,24 +280,35 @@ export class AuthService {
       this.store.delete(CREDENTIALS_KEY);
       return false;
     }
-    const encrypted = safeStorage.encryptString(JSON.stringify({ username, password }));
+    const origin = normalizeOrigin(this.apiBaseUrl);
+    const encrypted = safeStorage.encryptString(JSON.stringify({ username, password, origin }));
     this.store.set(CREDENTIALS_KEY, encrypted.toString('base64'));
     log.info('[AuthService] Saved credentials encrypted via safeStorage (OS keychain)');
     return true;
   }
 
   /**
-   * Load the saved credentials for pre-filling the login form, decrypting via
-   * {@link safeStorage}. Returns null if none are stored or the blob can no longer be
-   * decrypted (e.g. the OS keychain key changed) — in which case the stale blob is scrubbed.
+   * Load saved credentials inside Main, verifying the normalized server origin matches the active
+   * server URL and decrypting via {@link safeStorage}. Returns null if none are stored, the origin
+   * differs, or decryption fails (in which case the stale blob is scrubbed).
    */
   getSavedCredentials(): { username: string; password: string } | null {
     try {
       const blob = this.store.get(CREDENTIALS_KEY) as string | undefined;
       if (!blob) return null;
       const decrypted = safeStorage.decryptString(Buffer.from(blob, 'base64'));
-      const parsed = JSON.parse(decrypted) as { username?: unknown; password?: unknown };
-      if (typeof parsed.username === 'string' && typeof parsed.password === 'string') {
+      const parsed = JSON.parse(decrypted) as {
+        username?: unknown;
+        password?: unknown;
+        origin?: unknown;
+      };
+      const expectedOrigin = normalizeOrigin(this.apiBaseUrl);
+      if (
+        typeof parsed.username === 'string' &&
+        typeof parsed.password === 'string' &&
+        typeof parsed.origin === 'string' &&
+        parsed.origin === expectedOrigin
+      ) {
         return { username: parsed.username, password: parsed.password };
       }
       this.store.delete(CREDENTIALS_KEY);
