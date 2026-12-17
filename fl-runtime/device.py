@@ -17,15 +17,18 @@ def _import_configure_runtime():
     try:
         from fedlearn.hardware import configure_runtime
         return configure_runtime
-    except ModuleNotFoundError:
+    except ImportError:
         cur = os.path.dirname(os.path.abspath(__file__))
         for _ in range(6):
             candidate = os.path.join(cur, "framework", "src")
             if os.path.isdir(os.path.join(candidate, "fedlearn")):
                 if candidate not in sys.path:
                     sys.path.insert(0, candidate)
-                from fedlearn.hardware import configure_runtime
-                return configure_runtime
+                try:
+                    from fedlearn.hardware import configure_runtime
+                    return configure_runtime
+                except ImportError:
+                    return None
             parent = os.path.dirname(cur)
             if parent == cur:
                 break
@@ -53,12 +56,15 @@ def resolve_device(
 
     configure_runtime = _import_configure_runtime()
     if configure_runtime is not None:
-        plan = configure_runtime(
-            trainable_params=int(trainable_params or 0),
-            device_choice=target,
-            parallel_workers=parallel_workers,
-        )
-        return plan.device
+        try:
+            plan = configure_runtime(
+                trainable_params=int(trainable_params or 0),
+                device_choice=target,
+                parallel_workers=parallel_workers,
+            )
+            return plan.device
+        except Exception as exc:
+            print(f"[device] configure_runtime failed ({exc}); using standalone fallback")
 
     import torch
 

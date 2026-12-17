@@ -21,23 +21,33 @@ from model_output import save_final_model
 from server_binding import grpc_bind_host
 
 import torch
+import glob
+import hashlib
 import json
 import logging
+import math
 import random
 import secrets
+import signal
+import threading
 import time
 import argparse
+from pathlib import Path
+from typing import Optional
 import numpy as np
 from collections import OrderedDict
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 import fedlearn as fl  # noqa: E402
+from fedlearn.hardware import memory_guard_mod  # noqa: E402
 from fedlearn.server import DeComFL, DPFedAvg, FedLoRA, FedProx, FedOpt, RobustAggregator  # noqa: E402
-from fedlearn.server.composed_strategy import ComposedStrategy  # noqa: E402
+from fedlearn.server.composed_strategy import ComposedStrategy, validate_client_selector  # noqa: E402
 from fedlearn.server.fedbuff import FedBuff  # noqa: E402
 from fedlearn.server.fednova import FedNova  # noqa: E402
 from fedlearn.server.scaffold import SCAFFOLD  # noqa: E402
+from fedlearn.server.strategy import is_strategy_privacy_protected  # noqa: E402
+from fedlearn.server.update_recorder import transcript_recorder_from_env, update_recorder_from_env  # noqa: E402
 import strategy_client_settings  # noqa: E402
 from init_model import get_model  # noqa: E402
 from device import resolve_device  # noqa: E402
@@ -65,6 +75,8 @@ INTERNAL_API_KEY = os.environ.get('FEDLEARN_INTERNAL_API_KEY', '').strip()
 # project. Sent alongside the shared key on every /api/internal/** callback so the backend can
 # reject any call whose target project isn't ours — a leaked run token can mutate only its project.
 INTERNAL_RUN_TOKEN = os.environ.get('FEDLEARN_INTERNAL_RUN_TOKEN', '').strip()
+
+_stop_event = threading.Event()
 
 
 def _internal_headers() -> dict:
@@ -146,7 +158,89 @@ def _emit_and_register_lora_bundle(project_id, model_type, model_name, final_par
     _register_model_artifact(project_id, model_type, adapter_path, base_model_ref=model_name, eval_card=eval_card)
 
 
-def build_eval_card(args, history, strategy=None) -> str:
+def _sample_server_gpu_utilization() -> float:
+    """Sample GPU utilization percentage via Jetson sysfs or NVML, falling back to 0.0."""
+    for pattern in (
+        "/sys/devices/gpu.0/load",
+        "/sys/devices/*/load",
+        "/sys/devices/platform/*/load",
+        "/sys/devices/platform/*/*/load",
+    ):
+        for path in sorted(glob.glob(pattern)):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    raw = fh.read().strip()
+                if raw.isdigit():
+                    return round(float(raw) / 10.0, 2)
+            except OSError:
+                continue
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            rates = pynvml.nvmlDeviceGetUtilizationRates(handle)
+            val = float(rates.gpu)
+            return val if math.isfinite(val) else 0.0
+        finally:
+            try:
+                pynvml.nvmlShutdown()
+            except Exception:
+                pass
+    except Exception:
+        return 0.0
+
+
+def _digest_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _collect_provenance_digests(recovery, *, private_run: bool) -> tuple[Optional[str], Optional[str]]:
+    """Extract tail round-transcript and checkpoint SHA-256 digests when active on disk."""
+    transcript_sha256: Optional[str] = None
+    checkpoint_sha256: Optional[str] = None
+    try:
+        t_rec = transcript_recorder_from_env()
+        if t_rec is not None:
+            t_rec.rebuild_index_from_disk()
+            if t_rec.list_transcripts():
+                transcript_sha256 = t_rec.latest_transcript_sha256()
+
+        if recovery is not None:
+            store = getattr(recovery, "store", None)
+            if store is not None:
+                generations = store._generations() if callable(getattr(store, "_generations", None)) else []
+                if generations:
+                    checkpoint_sha256 = _digest_file_sha256(Path(generations[-1][1]))
+
+        if not private_run:
+            u_rec = update_recorder_from_env(secure_aggregation=False, dp_enabled=False)
+            if u_rec is not None:
+                u_rec.rebuild_index_from_disk()
+                if transcript_sha256 is None and u_rec.list_transcripts():
+                    transcript_sha256 = u_rec.latest_transcript_sha256()
+                if checkpoint_sha256 is None:
+                    ckpts = u_rec.list_checkpoints()
+                    if ckpts:
+                        checkpoint_sha256 = ckpts[-1].sha256
+    except Exception as exc:
+        logging.warning("Could not extract transcript/checkpoint provenance (non-fatal): %s", exc)
+    return transcript_sha256, checkpoint_sha256
+
+
+def build_eval_card(
+    args,
+    history,
+    strategy=None,
+    *,
+    transcript_sha256: Optional[str] = None,
+    checkpoint_sha256: Optional[str] = None,
+) -> str:
     """Build the eval-card JSON attached to the registered model artifact (DA-2/DA-3).
 
     SE-11: when the run's strategy carried differential privacy (``strategy.dp_enabled``), the
@@ -213,6 +307,10 @@ def build_eval_card(args, history, strategy=None) -> str:
             # "rdp" (upper bound) or "gdp" (exact composition at q=1): how z and accounted_epsilon relate.
             "accountant": getattr(strategy, "dp_accountant", None),
         }
+    if isinstance(transcript_sha256, str) and transcript_sha256.strip():
+        card["transcript_sha256"] = transcript_sha256.strip()
+    if isinstance(checkpoint_sha256, str) and checkpoint_sha256.strip():
+        card["checkpoint_sha256"] = checkpoint_sha256.strip()
     return json.dumps(card)
 
 
@@ -254,7 +352,6 @@ def apply_ecg_run_settings(args):
 
 def perplexity_from_loss(avg_loss):
     """exp(mean LM loss); overflow-guarded so a diverged round reports inf rather than raising."""
-    import math
     return math.exp(avg_loss) if avg_loss < 30 else float("inf")
 
 
@@ -552,6 +649,8 @@ def select_strategy(args, initial_parameters, evaluate_fn):
         try:
             if dp_enabled:
                 require_live_dp_accounting(args, clients_per_round)
+            raw_subspace_seed = getattr(args, "subspace_seed", None)
+            subspace_seed = 42 if raw_subspace_seed is None else raw_subspace_seed
             strategy = FedLoRA(
                 initial_parameters=initial_parameters,
                 evaluate_fn=evaluate_fn,
@@ -569,7 +668,7 @@ def select_strategy(args, initial_parameters, evaluate_fn):
                 dp_adjacency=dp_adjacency_arg(args),
                 dp_accountant=getattr(args, "dp_accountant", None) or "rdp",
                 subspace_dim=getattr(args, "subspace_dim", None),
-                subspace_seed=getattr(args, "subspace_seed", 42) or 42,
+                subspace_seed=subspace_seed,
             )
         except ValueError as e:
             # A bad DP config must fail loudly AT SPAWN — the backend's 3-second exit window
@@ -752,6 +851,17 @@ def select_strategy(args, initial_parameters, evaluate_fn):
             public_cohort = int(dp_num_clients or cohort) if adjacency == "replace_one" else None
             fixed_denom = float(dp_num_clients or cohort) if adjacency == "add_remove" else None
 
+            client_selector = getattr(args, "client_selector", None)
+            if client_selector is not None:
+                validate_client_selector(
+                    client_selector,
+                    sampling_rate=effective_q,
+                    is_private=True,
+                    strict_dp_ledger=strict_dp_ledger,
+                )
+            raw_subspace_seed = getattr(args, "subspace_seed", None)
+            subspace_seed = 42 if raw_subspace_seed is None else raw_subspace_seed
+
             logging.info(
                 "Using ComposedStrategy (rule=%s, clip_norm=%s, z=%.4f, adjacency=%s, accountant=%s, strict=%s)",
                 robust_method, dp_clip_norm, z_val, adjacency, dp_accountant, strict_dp_ledger,
@@ -767,11 +877,13 @@ def select_strategy(args, initial_parameters, evaluate_fn):
                 min_fit_clients=args.min_clients,
                 clients_per_round=clients_per_round,
                 subspace_dim=getattr(args, "subspace_dim", None),
-                subspace_seed=getattr(args, "subspace_seed", 42) or 42,
+                subspace_seed=subspace_seed,
                 adjacency=adjacency,
                 public_cohort=public_cohort,
                 fixed_denominator=fixed_denom,
                 strict_dp_ledger=strict_dp_ledger,
+                sample_rate=effective_q,
+                client_selector=client_selector,
             )
             strategy.dp_clip_norm = dp_clip_norm
             strategy.dp_noise_multiplier = z_val
@@ -855,12 +967,34 @@ def select_strategy(args, initial_parameters, evaluate_fn):
     elif args.strategy.lower() == "fedsvd":
         from fedlearn.server.strategy_factory import create_strategy
         dp_enabled = bool(getattr(args, "dp_enabled", False))
-        dp_kwargs = {}
+        raw_subspace_seed = getattr(args, "subspace_seed", None)
+        subspace_seed = 42 if raw_subspace_seed is None else raw_subspace_seed
+        freeze_lora_a = (
+            (getattr(args, "model_type", None) or "").upper() == "LLM_LORA"
+            and (getattr(args, "aggregation", None) or "").upper() == "FFA_LORA"
+        )
+        effective_clients_per_round = (
+            (clients_per_round if clients_per_round is not None else args.min_clients)
+            if dp_enabled
+            else clients_per_round
+        )
+        dp_kwargs: dict = {
+            "subspace_seed": subspace_seed,
+            "freeze_lora_A": freeze_lora_a,
+        }
         if dp_enabled:
             require_live_dp_accounting(args, clients_per_round)
-            dp_kwargs = {
+            dp_clip_norm = getattr(args, "dp_clip_norm", None)
+            if (
+                dp_clip_norm is None
+                or isinstance(dp_clip_norm, bool)
+                or not math.isfinite(float(dp_clip_norm))
+                or float(dp_clip_norm) <= 0.0
+            ):
+                raise ValueError("FedSVDStrategy --dp-enabled requires --dp-clip-norm > 0.")
+            dp_kwargs.update({
                 "dp_enabled": True,
-                "dp_clip_norm": getattr(args, "dp_clip_norm", None) or 1.0,
+                "dp_clip_norm": float(dp_clip_norm),
                 "dp_noise_multiplier": getattr(args, "dp_noise_multiplier", None),
                 "dp_seed": getattr(args, "dp_seed", None),
                 "dp_target_epsilon": getattr(args, "dp_target_epsilon", None),
@@ -869,15 +1003,15 @@ def select_strategy(args, initial_parameters, evaluate_fn):
                 "dp_rounds": getattr(args, "dp_rounds", None),
                 "dp_adjacency": dp_adjacency_arg(args),
                 "dp_accountant": getattr(args, "dp_accountant", None) or "rdp",
-            }
+            })
         else:
-            dp_kwargs = {"dp_enabled": False}
+            dp_kwargs["dp_enabled"] = False
         strategy = create_strategy(
             "fedsvd",
             initial_parameters=initial_parameters,
             evaluate_fn=evaluate_fn,
             min_fit_clients=args.min_clients,
-            clients_per_round=clients_per_round,
+            clients_per_round=effective_clients_per_round,
             **dp_kwargs,
         )
         logging.info("Using FedSVDStrategy (dp_enabled=%s)", dp_enabled)
@@ -895,6 +1029,8 @@ def select_strategy(args, initial_parameters, evaluate_fn):
             # uniform mean, N(0,(z*S/N)^2)). Example weighting is dropped: it would make sensitivity
             # data-dependent. Same live-accounting refusals as FedLoRA.
             require_live_dp_accounting(args, clients_per_round)
+            raw_subspace_seed = getattr(args, "subspace_seed", None)
+            subspace_seed = 42 if raw_subspace_seed is None else raw_subspace_seed
             strategy = DPFedAvg(
                 initial_parameters=initial_parameters,
                 evaluate_fn=evaluate_fn,
@@ -910,7 +1046,7 @@ def select_strategy(args, initial_parameters, evaluate_fn):
                 dp_adjacency=dp_adjacency_arg(args),
                 dp_accountant=getattr(args, "dp_accountant", None) or "rdp",
                 subspace_dim=getattr(args, "subspace_dim", None),
-                subspace_seed=getattr(args, "subspace_seed", 42) or 42,
+                subspace_seed=subspace_seed,
             )
             logging.info("Using FedAvg strategy with CENTRAL DIFFERENTIAL PRIVACY (clip_norm=%s, z=%.4f, "
                          "accounted_epsilon=%s, delta=%s, rounds=%s)", strategy.dp_clip_norm,
@@ -1078,15 +1214,35 @@ def main():
     args = build_arg_parser().parse_args()
     resolve_fedopt_settings(args)
     resolved_device = resolve_device(getattr(args, "device", "auto"))
-    from recovery import runtime_recovery
-    with runtime_recovery(args) as recovery:
-        resolve_run_seed(args)  # Restore the original seed before any model/data initialization.
-        if recovery is not None:
-            args.init_model_path = str(recovery.initial_model)
-        return run_training(args, recovery, resolved_device=resolved_device)
+    _stop_event.clear()
+    installed_sigterm = False
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _handle_sigterm(_signum, _frame):
+            _stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+    try:
+        from recovery import runtime_recovery
+        with runtime_recovery(args) as recovery:
+            resolve_run_seed(args)  # Restore the original seed before any model/data initialization.
+            if recovery is not None:
+                args.init_model_path = str(recovery.initial_model)
+            if _stop_event.is_set():
+                logging.info("SIGTERM received before training start; exiting cleanly.")
+                raise SystemExit(143)
+            return run_training(args, recovery, resolved_device=resolved_device, stop_event=_stop_event)
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        _stop_event.clear()
 
 
-def run_training(args, recovery=None, resolved_device=None):
+def run_training(args, recovery=None, resolved_device=None, stop_event=None):
+    active_stop = _stop_event if stop_event is None else stop_event
     is_mlp = args.model_type == 'MLP'
     dataset_path, num_clients = apply_ecg_run_settings(args)
 
@@ -1291,8 +1447,7 @@ def run_training(args, recovery=None, resolved_device=None):
         causal_correct = 0
         causal_total = 0
 
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        memory_guard_mod.maybe_empty_cache()
 
         if is_llm_lora:
             import recipes as _recipes
@@ -1420,8 +1575,7 @@ def run_training(args, recovery=None, resolved_device=None):
             print(f"  Perplexity: {ppl:.2f}")
             logging.info(f"CAUSAL_LM eval round={server_round} loss={avg_loss:.4f} ppl={ppl:.2f}")
             print(f"{'='*60}\n")
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            memory_guard_mod.maybe_empty_cache()
             # Rich benchmark record (generative).
             _bq = benchmarks.generative_metrics(
                 avg_loss,
@@ -1473,8 +1627,7 @@ def run_training(args, recovery=None, resolved_device=None):
         print(f"{'='*60}\n")
 
         # Clear GPU memory after evaluation
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        memory_guard_mod.maybe_empty_cache()
 
         # Rich benchmark record (classification): precision/recall/F1 (macro/micro/
         # weighted), MCC, per-class table, confusion matrix, + system metrics.
@@ -1532,6 +1685,10 @@ def run_training(args, recovery=None, resolved_device=None):
     if recovery is not None:
         recovery.validate_inputs()
 
+    if active_stop.is_set():
+        logging.info("SIGTERM received before gRPC server start; exiting cleanly.")
+        raise SystemExit(143)
+
     history, final_parameters = fl.server.start_server(
         server_address=server_address,
         config=fl.server.ServerConfig(
@@ -1543,20 +1700,18 @@ def run_training(args, recovery=None, resolved_device=None):
         strategy=strategy,
     )
 
+    if active_stop.is_set():
+        logging.info("SIGTERM received; exiting before model publication or completion callbacks.")
+        raise SystemExit(143)
+
     if not final_parameters:
         raise RuntimeError('Federated training ended without a completed model; no artifact or completion callback will be emitted.')
 
     logging.info("--- Federated Learning session complete. ---")
 
-    private_telemetry_redacted = bool(
-        getattr(args, "dp_enabled", False)
-        or getattr(args, "secure_aggregation", False)
-        or getattr(strategy, "dp_enabled", False)
-        or any(
-            isinstance(getattr(strategy, attr, None), (int, float))
-            and float(getattr(strategy, attr, 0.0) or 0.0) > 0.0
-            for attr in ("z", "dp_noise_multiplier", "central_noise_multiplier")
-        )
+    private_telemetry_redacted = is_strategy_privacy_protected(
+        strategy,
+        secure_aggregation=bool(getattr(args, "secure_aggregation", False)),
     )
 
     # Print training summary
@@ -1641,7 +1796,16 @@ def run_training(args, recovery=None, resolved_device=None):
         # ran with DP). Non-fatal; the legacy .npz write above is unchanged.
         eval_card = None
         try:
-            eval_card = build_eval_card(args, history, strategy)
+            transcript_sha256, checkpoint_sha256 = _collect_provenance_digests(
+                recovery, private_run=private_telemetry_redacted
+            )
+            eval_card = build_eval_card(
+                args,
+                history,
+                strategy,
+                transcript_sha256=transcript_sha256,
+                checkpoint_sha256=checkpoint_sha256,
+            )
         except Exception as _e:
             logging.warning("Could not build eval card: %s", _e)
         if args.model_type == "LLM_LORA":
@@ -1674,7 +1838,7 @@ def run_training(args, recovery=None, resolved_device=None):
                 "serverRound": r,
                 "loss": float(metrics.get("loss", 0.0)),
                 "accuracy": decimal_accuracy,
-                "gpuUtilization": 0.0,
+                "gpuUtilization": _sample_server_gpu_utilization(),
                 "timeDataLoadingS": timings.get("time_data_loading_s"),
                 "timeForwardBackwardS": timings.get("time_forward_backward_s"),
                 "timeOptimizerStepS": timings.get("time_optimizer_step_s"),

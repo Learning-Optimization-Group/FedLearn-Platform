@@ -8,11 +8,14 @@ FoT is a separate, local-LLM-only, torch-free text-federation mode orthogonal to
 from __future__ import annotations
 
 import argparse
+import glob
 import importlib.util
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Mapping, Optional
@@ -101,6 +104,39 @@ def _post_internal_json(
         return int(resp.status)
 
 
+def _sample_gpu_utilization() -> float:
+    """Sample GPU utilization percentage safely without importing torch."""
+    for pattern in (
+        "/sys/devices/gpu.0/load",
+        "/sys/devices/*/load",
+        "/sys/devices/platform/*/load",
+        "/sys/devices/platform/*/*/load",
+    ):
+        for path in sorted(glob.glob(pattern)):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    raw = fh.read().strip()
+                if raw.isdigit():
+                    return round(float(raw) / 10.0, 2)
+            except OSError:
+                continue
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            rates = pynvml.nvmlDeviceGetUtilizationRates(handle)
+            return float(rates.gpu)
+        finally:
+            try:
+                pynvml.nvmlShutdown()
+            except Exception:
+                pass
+    except Exception:
+        return 0.0
+
+
 def _report_round_result(
     backend_url: str,
     project_id: str,
@@ -115,7 +151,7 @@ def _report_round_result(
         "serverRound": round_index + 1,
         "loss": 0.0,
         "accuracy": None,
-        "gpuUtilization": 0.0,
+        "gpuUtilization": _sample_gpu_utilization(),
         "timeAggregationS": round(float(elapsed_s), 6),
     }
     try:
@@ -291,26 +327,46 @@ def main(argv: Optional[list[str]] = None) -> int:
                 collected_count,
             )
 
-    try:
-        start_fot_server(
-            listen_address,
-            num_rounds=args.num_rounds,
-            round_seconds=args.round_seconds,
-            backend_name=args.backend,
-            backend_url=args.backend_url,
-            model=args.model,
-            api_key=args.api_key,
-            quorum=args.quorum,
-            mode=args.mode,
-            text_dp=text_dp,
-            on_round_complete=_on_round if (project_id and callback_headers is not None) else None,
-        )
-    except ValueError as exc:
-        parser.error(str(exc))
+    stop_event = threading.Event()
+    installed_sigterm = False
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
 
-    if project_id and callback_headers is not None:
-        _report_project_finished(backend_url, project_id, callback_headers)
-    return 0
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
+    library: Optional[InsightLibrary] = None
+    try:
+        try:
+            library = start_fot_server(
+                listen_address,
+                num_rounds=args.num_rounds,
+                round_seconds=args.round_seconds,
+                backend_name=args.backend,
+                backend_url=args.backend_url,
+                model=args.model,
+                api_key=args.api_key,
+                quorum=args.quorum,
+                mode=args.mode,
+                text_dp=text_dp,
+                on_round_complete=_on_round if (project_id and callback_headers is not None) else None,
+                stop_event=stop_event,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+    if library is not None and not stop_event.is_set():
+        if project_id and callback_headers is not None:
+            _report_project_finished(backend_url, project_id, callback_headers)
+        return 0
+    return 143
 
 
 if __name__ == "__main__":

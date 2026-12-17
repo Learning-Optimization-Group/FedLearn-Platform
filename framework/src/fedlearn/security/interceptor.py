@@ -32,6 +32,7 @@ PROTECTED_METHODS = frozenset({
     "Heartbeat", "GetDeComFLConfig", "SubmitGradientScalars", "ReportClientMetrics",
     "GetTreeModel", "SubmitTreeUpdate",
     "PublishPublicKey", "SubmitSecureShares", "SubmitAggregatedShare",
+    "Watch",
 })
 
 

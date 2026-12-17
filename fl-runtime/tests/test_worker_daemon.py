@@ -222,3 +222,88 @@ def test_daemon_observability_metrics(daemon_client):
     daemon_client.reset_state()
     s5 = daemon_client.get_status()
     assert s5["restart_count"] == base_restart_count + 1
+
+
+def test_worker_daemon_metrics_endpoint_auth_prometheus_and_no_pii(monkeypatch):
+    """GET /metrics enforces auth, emits Prometheus 0.0.4 text, and omits project/run/partition labels."""
+    import urllib.error
+    import urllib.request
+
+    secret = "metrics-secret-token"
+    server = WorkerDaemonServer(host="127.0.0.1", port=0, device="cpu", auth_token=secret, require_auth=True)
+    port = server.server.server_port
+    server.start_background()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        unauth_req = urllib.request.Request(f"{base_url}/metrics", method="GET")
+        with pytest.raises(urllib.error.HTTPError) as unauth_err:
+            urllib.request.urlopen(unauth_req, timeout=5.0)
+        assert unauth_err.value.code == 401
+
+        client = WorkerDaemonClient(base_url=base_url, auth_token=secret)
+        proj_id = "sensitive-project-uuid-123"
+        run_id = "sensitive-run-uuid-456"
+        client.init_model(
+            project_id=proj_id,
+            run_id=run_id,
+            model_type="CNN",
+            training_arm="FROZEN_HEAD",
+            dataset_name="synthetic",
+            partition_id=3,
+        )
+        res = client.execute_round(
+            project_id=proj_id,
+            run_id=run_id,
+            round_number=1,
+            proximal_mu=0.25,
+            local_epochs=1,
+        )
+        assert res["status"] == "COMPLETED"
+
+        auth_req = urllib.request.Request(
+            f"{base_url}/metrics",
+            headers={"Authorization": f"Bearer {secret}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(auth_req, timeout=5.0) as resp:
+            assert resp.status == 200
+            content_type = resp.headers.get("Content-Type", "")
+            assert content_type.startswith("text/plain; version=0.0.4")
+            body = resp.read().decode("utf-8")
+
+        assert "# HELP fedlearn_worker_daemon_completed_rounds_total" in body
+        assert "# TYPE fedlearn_worker_daemon_completed_rounds_total counter" in body
+        assert "fedlearn_worker_daemon_completed_rounds_total 1" in body
+        assert "fedlearn_worker_daemon_model_loaded 1" in body
+        assert "fedlearn_worker_daemon_process_rss_bytes " in body
+        for forbidden in ("active_project_id", "active_run_id", "partition_id", proj_id, run_id):
+            assert forbidden not in body
+    finally:
+        server.shutdown()
+
+
+def test_worker_daemon_execute_round_gates_empty_cache_while_reset_is_unconditional(monkeypatch):
+    """execute_round uses maybe_empty_cache in finally; reset() calls empty_cache directly."""
+    import fedlearn.hardware.memory_guard as mg
+    import worker_daemon
+
+    state = worker_daemon.DaemonState(device="cpu")
+    state.init_model(
+        project_id="proj-cache",
+        run_id="run-cache",
+        model_type="CNN",
+        dataset_name="synthetic",
+    )
+
+    maybe_calls = []
+    direct_empty_calls = []
+    monkeypatch.setattr(mg, "maybe_empty_cache", lambda *a, **kw: maybe_calls.append((a, kw)) or False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: direct_empty_calls.append("cuda"))
+
+    state.execute_round("proj-cache", "run-cache", round_number=1, proximal_mu=0.1)
+    assert len(maybe_calls) == 1
+    assert direct_empty_calls == []
+
+    state.reset()
+    assert direct_empty_calls == ["cuda"]

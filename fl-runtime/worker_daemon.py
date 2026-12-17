@@ -74,6 +74,30 @@ def deserialize_state_dict(b64_str: str) -> Dict[str, torch.Tensor]:
     return safetensors_load(raw)
 
 
+def _maybe_empty_cache(profile: Optional[Any] = None, threshold: float = 0.80) -> bool:
+    """Release accelerator cache only under memory pressure via fedlearn.hardware when available."""
+    try:
+        from fedlearn.hardware.memory_guard import maybe_empty_cache
+        return bool(maybe_empty_cache(profile, threshold=threshold))
+    except ImportError:
+        pass
+    try:
+        if torch.cuda.is_available():
+            total = float(torch.cuda.get_device_properties(0).total_memory)
+            if total > 0 and (torch.cuda.memory_reserved(0) / total) >= threshold:
+                torch.cuda.empty_cache()
+                return True
+        elif hasattr(torch, "mps") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            rec = float(torch.mps.recommended_max_memory()) if hasattr(torch.mps, "recommended_max_memory") else 0.0
+            cur = float(torch.mps.current_allocated_memory()) if hasattr(torch.mps, "current_allocated_memory") else 0.0
+            if rec > 0 and (cur / rec) >= threshold:
+                torch.mps.empty_cache()
+                return True
+    except Exception:
+        pass
+    return False
+
+
 class DaemonState:
     """Encapsulates persistent worker memory and run isolation state."""
 
@@ -81,6 +105,8 @@ class DaemonState:
         self.lock = threading.Lock()
         self.device = torch.device(device)
         self.status = "IDLE"  # IDLE, READY, BUSY, ERROR
+        self._hardware_profile: Optional[Any] = None
+        self._hardware_profile_checked: bool = False
 
         # Project and Run fencing
         self.active_project_id: Optional[str] = None
@@ -123,6 +149,50 @@ class DaemonState:
             info["cuda_allocated_bytes"] = torch.cuda.memory_allocated(self.device)
             info["cuda_reserved_bytes"] = torch.cuda.memory_reserved(self.device)
         return info
+
+    def _get_hardware_profile(self) -> Optional[Any]:
+        if not self._hardware_profile_checked:
+            self._hardware_profile_checked = True
+            try:
+                from fedlearn.hardware.device_profiler import detect_hardware
+                self._hardware_profile = detect_hardware()
+            except Exception:
+                self._hardware_profile = None
+        return self._hardware_profile
+
+    def prometheus_metrics(self) -> str:
+        """Snapshot counters, gauges, and memory stats under self.lock in Prometheus 0.0.4 text format."""
+        with self.lock:
+            status = self.status
+            model_loaded = 1 if self.model is not None else 0
+            counters_and_gauges = (
+                ("fedlearn_worker_daemon_process_startup_total", "counter", "Total worker daemon process startups.", self.process_startup_count),
+                ("fedlearn_worker_daemon_model_loads_total", "counter", "Total model initializations.", self.model_load_count),
+                ("fedlearn_worker_daemon_worker_reuses_total", "counter", "Total cached worker model reuses.", self.worker_reuse_count),
+                ("fedlearn_worker_daemon_failures_total", "counter", "Total worker daemon request or execution failures.", self.failure_count),
+                ("fedlearn_worker_daemon_restarts_total", "counter", "Total worker state resets.", self.restart_count),
+                ("fedlearn_worker_daemon_completed_rounds_total", "counter", "Total training rounds completed.", self.completed_rounds),
+                ("fedlearn_worker_daemon_cumulative_compute_ms_total", "counter", "Cumulative round compute duration in milliseconds.", self.cumulative_compute_ms),
+                ("fedlearn_worker_daemon_model_loaded", "gauge", "Whether a model is currently cached in memory (1 or 0).", model_loaded),
+                ("fedlearn_worker_daemon_ready", "gauge", "Whether the worker daemon is READY (1 or 0).", 1 if status == "READY" else 0),
+                ("fedlearn_worker_daemon_busy", "gauge", "Whether the worker daemon is BUSY (1 or 0).", 1 if status == "BUSY" else 0),
+                ("fedlearn_worker_daemon_error", "gauge", "Whether the worker daemon is in ERROR state (1 or 0).", 1 if status == "ERROR" else 0),
+                ("fedlearn_worker_daemon_model_load_ms", "gauge", "Duration of the most recent model initialization in milliseconds.", self.model_load_ms),
+                ("fedlearn_worker_daemon_last_round_latency_ms", "gauge", "Duration of the most recent completed round in milliseconds.", self.last_round_latency_ms),
+            )
+            mem = self.get_memory_info()
+        mem_metrics = (
+            ("fedlearn_worker_daemon_process_rss_bytes", "gauge", "Process peak RSS in bytes.", mem["process_rss_bytes"]),
+            ("fedlearn_worker_daemon_system_available_bytes", "gauge", "System available memory in bytes.", mem["system_available_bytes"]),
+            ("fedlearn_worker_daemon_cuda_allocated_bytes", "gauge", "CUDA allocated memory in bytes.", mem["cuda_allocated_bytes"]),
+            ("fedlearn_worker_daemon_cuda_reserved_bytes", "gauge", "CUDA reserved memory in bytes.", mem["cuda_reserved_bytes"]),
+        )
+        lines = []
+        for name, kind, help_text, value in (*counters_and_gauges, *mem_metrics):
+            lines.append(f"# HELP {name} {help_text}")
+            lines.append(f"# TYPE {name} {kind}")
+            lines.append(f"{name} {value}")
+        return "\n".join(lines) + "\n"
 
     def reset(self):
         """Clears all cached models, datasets, and project/run fences."""
@@ -329,9 +399,17 @@ class DaemonState:
 
                         loss.backward()
                         if mu > 0.0 and global_anchor is not None:
+                            p_det = []
+                            grads = []
+                            w0s = []
                             for p, w0 in zip(self.model.parameters(), global_anchor):
                                 if p.grad is not None:
-                                    p.grad.add_(p.detach() - w0, alpha=mu)
+                                    p_det.append(p.detach())
+                                    grads.append(p.grad)
+                                    w0s.append(w0)
+                            if grads:
+                                diffs = torch._foreach_sub(p_det, w0s)
+                                torch._foreach_add_(grads, diffs, alpha=mu)
                         optimizer.step()
 
                         total_loss += loss.item() * batch_sz
@@ -379,11 +457,8 @@ class DaemonState:
                 # Clear gradients to prevent stale tensor retention across rounds
                 if self.model is not None:
                     self.model.zero_grad(set_to_none=True)
-                # Clear accelerator cache to avoid memory fragmentation over 100+ rounds
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache") and torch.backends.mps.is_available():
-                    torch.mps.empty_cache()
+                # Reclaim accelerator cache only when memory pressure warrants it
+                _maybe_empty_cache(self._get_hardware_profile())
 
 
 class DaemonRequestHandler(BaseHTTPRequestHandler):
@@ -406,16 +481,22 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
         return False
 
-    def _send_json(self, status_code: int, data: Dict[str, Any]):
+    def _send_bytes(self, status_code: int, body: bytes, content_type: str):
         try:
-            body = json.dumps(data, sort_keys=True).encode("utf-8")
             self.send_response(status_code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("Client disconnected before response could be sent.")
+
+    def _send_json(self, status_code: int, data: Dict[str, Any]):
+        body = json.dumps(data, sort_keys=True).encode("utf-8")
+        self._send_bytes(status_code, body, "application/json")
+
+    def _send_text(self, status_code: int, text: str, content_type: str):
+        self._send_bytes(status_code, text.encode("utf-8"), content_type)
 
     def _read_json(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length", 0))
@@ -428,7 +509,13 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
         if not self._is_authorized():
             return
         path = urlparse(self.path).path
-        if path in ("/health", "/readiness", "/status"):
+        if path == "/metrics":
+            self._send_text(
+                HTTPStatus.OK,
+                self.daemon_state.prometheus_metrics(),
+                "text/plain; version=0.0.4; charset=utf-8",
+            )
+        elif path in ("/health", "/readiness", "/status"):
             state = self.daemon_state
             resp = {
                 "status": state.status,

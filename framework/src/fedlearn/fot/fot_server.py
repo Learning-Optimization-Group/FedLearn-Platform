@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 import time
 from concurrent import futures
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
@@ -18,6 +20,11 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 import grpc
 
 from fedlearn.communication.generated import fot_pb2_grpc
+from fedlearn.communication.health import (
+    KEEPALIVE_SERVER_OPTIONS,
+    attach_health_servicer,
+    mark_not_serving,
+)
 from fedlearn.fot.backend import get_backend
 from fedlearn.fot.distiller import TraceDistiller
 from fedlearn.fot.fot_servicer import FotServicer
@@ -32,7 +39,7 @@ from fedlearn.security.tls import (
 
 log = logging.getLogger(__name__)
 
-FOT_PROTECTED_METHODS = frozenset({"SubmitReasoningTrace", "GetInsightLibrary"})
+FOT_PROTECTED_METHODS = frozenset({"SubmitReasoningTrace", "GetInsightLibrary", "Watch"})
 
 
 def emit(event: str, **fields: Any) -> None:
@@ -102,6 +109,7 @@ def build_server(
     options = [
         ("grpc.max_send_message_length", 100 * 1024 * 1024),
         ("grpc.max_receive_message_length", 100 * 1024 * 1024),
+        *KEEPALIVE_SERVER_OPTIONS,
     ]
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=max_workers),
@@ -109,6 +117,11 @@ def build_server(
         options=options,
     )
     fot_pb2_grpc.add_FoTServiceServicer_to_server(servicer, server)
+    health_servicer, _ = attach_health_servicer(server, ("fedlearn.fot.v1.FoTService",))
+    try:
+        server._health_servicer = health_servicer
+    except AttributeError:
+        pass
 
     tls_enabled = check_server_tls_policy(effective_env) if use_tls is None else bool(use_tls)
     if tls_enabled:
@@ -125,6 +138,29 @@ def build_server(
 RoundCallback = Callable[[int, InsightLibrary, int, float], None]
 
 
+def _wait_round_window(
+    round_seconds: float,
+    sleep: Callable[[float], None],
+    stop_event: Optional[threading.Event],
+) -> bool:
+    """Wait for round_seconds, returning True if stop_event fires early."""
+    if round_seconds <= 0:
+        return bool(stop_event is not None and stop_event.is_set())
+    if stop_event is None or sleep is not time.sleep:
+        sleep(round_seconds)
+        return bool(stop_event is not None and stop_event.is_set())
+    deadline = time.monotonic() + round_seconds
+    while not stop_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        # Slice waits to <=0.25s so main-thread Python signal handlers run promptly even if
+        # the OS delivers SIGTERM to a background gRPC thread.
+        if stop_event.wait(min(remaining, 0.25)):
+            return True
+    return True
+
+
 def run_rounds(
     servicer: FotServicer,
     *,
@@ -132,12 +168,27 @@ def run_rounds(
     round_seconds: float = 0.0,
     sleep=time.sleep,
     on_round_complete: Optional[RoundCallback] = None,
-) -> None:
+    stop_event: Optional[threading.Event] = None,
+) -> bool:
     """Run the N-round distill loop, emitting JSON events. Clients submit traces between rounds."""
     for r in range(num_rounds):
+        if stop_event is not None and stop_event.is_set():
+            emit(
+                "run_stopped",
+                round=r,
+                version=servicer.library.version,
+                num_insights=len(servicer.library),
+            )
+            return False
         emit("round_started", round=r)
-        if round_seconds > 0:
-            sleep(round_seconds)  # window for clients to SubmitReasoningTrace
+        if _wait_round_window(round_seconds, sleep, stop_event):
+            emit(
+                "run_stopped",
+                round=r,
+                version=servicer.library.version,
+                num_insights=len(servicer.library),
+            )
+            return False
         collected = servicer.pending_count()
         emit("traces_collected", round=r, count=collected)
         t0 = time.monotonic()
@@ -146,12 +197,21 @@ def run_rounds(
         emit("insights_extracted", round=r, version=lib.version, num_insights=len(lib))
         if on_round_complete is not None:
             on_round_complete(r, lib, collected, elapsed_s)
+    if stop_event is not None and stop_event.is_set():
+        emit(
+            "run_stopped",
+            round=num_rounds,
+            version=servicer.library.version,
+            num_insights=len(servicer.library),
+        )
+        return False
     emit(
         "run_complete",
         rounds=num_rounds,
         version=servicer.library.version,
         num_insights=len(servicer.library),
     )
+    return True
 
 
 def start_fot_server(
@@ -168,7 +228,8 @@ def start_fot_server(
     max_insights: int = 37,
     text_dp: Optional[TextDPMechanism] = None,
     on_round_complete: Optional[RoundCallback] = None,
-) -> InsightLibrary:
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[InsightLibrary]:
     """Build + serve the FoT server and run the round loop. Used by the spawn entrypoint."""
     backend_kwargs: Dict[str, Any] = {}
     if backend_url:
@@ -187,22 +248,47 @@ def start_fot_server(
         text_dp=text_dp,
     )
     servicer = FotServicer(distiller)
-    server = build_server(servicer, address)
-    server.start()
-    emit(
-        "server_started",
-        address=address,
-        num_rounds=num_rounds,
-        backend=backend_name,
-        mode=distiller.mode,
-    )
+    effective_stop = stop_event if stop_event is not None else threading.Event()
+    installed_sigterm = False
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            effective_stop.set()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
+    server = None
+    health_servicer = None
     try:
-        run_rounds(
+        server = build_server(servicer, address)
+        health_servicer = getattr(server, "_health_servicer", None)
+        server.start()
+        emit(
+            "server_started",
+            address=address,
+            num_rounds=num_rounds,
+            backend=backend_name,
+            mode=distiller.mode,
+        )
+        completed = run_rounds(
             servicer,
             num_rounds=num_rounds,
             round_seconds=round_seconds,
             on_round_complete=on_round_complete,
+            stop_event=effective_stop,
         )
+        if not completed or effective_stop.is_set():
+            return None
         return servicer.library
     finally:
-        server.stop(grace=2.0)
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        if server is not None:
+            mark_not_serving(health_servicer)
+            grace = 0.5 if effective_stop.is_set() else 2.0
+            stop_ev = server.stop(grace=grace)
+            if stop_ev is not None:
+                stop_ev.wait(timeout=grace + 0.5)

@@ -30,6 +30,37 @@ import shutil
 import sys
 
 
+def _is_jetson_host() -> bool:
+    """Detect Jetson/Tegra unified memory lazily without triggering a top-level torch import."""
+    try:
+        from fedlearn.hardware.device_profiler import is_jetson_host
+        return bool(is_jetson_host())
+    except ImportError:
+        cur = os.path.dirname(os.path.abspath(__file__))
+        for _ in range(6):
+            candidate = os.path.join(cur, "framework", "src")
+            if os.path.isdir(os.path.join(candidate, "fedlearn")):
+                if candidate not in sys.path:
+                    sys.path.insert(0, candidate)
+                try:
+                    from fedlearn.hardware.device_profiler import is_jetson_host
+                    return bool(is_jetson_host())
+                except ImportError:
+                    break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    if os.path.exists("/etc/nv_tegra_release"):
+        return True
+    try:
+        with open("/proc/device-tree/model", "r", encoding="utf-8", errors="ignore") as fh:
+            model = fh.read().lower()
+        return any(tok in model for tok in ("tegra", "orin", "jetson"))
+    except OSError:
+        return False
+
+
 def _resolve_num_workers(device=None, safe_for_spawn: bool = True) -> int:
     """Resolve safe DataLoader worker count for host OS, accelerator, and /dev/shm."""
     env_workers = os.environ.get("FEDLEARN_NUM_WORKERS", "").strip()
@@ -39,7 +70,7 @@ def _resolve_num_workers(device=None, safe_for_spawn: bool = True) -> int:
             return 0
         return workers
 
-    if os.path.exists("/etc/nv_tegra_release"):
+    if _is_jetson_host():
         return 0
 
     import torch
@@ -73,9 +104,10 @@ def _dataloader_kwargs(device=None, safe_for_spawn: bool = True) -> dict:
     workers = _resolve_num_workers(device=device, safe_for_spawn=safe_for_spawn)
     dev_str = str(device).lower() if device is not None else ""
     use_cuda = dev_str.startswith("cuda") if dev_str else torch.cuda.is_available()
+    is_jetson = _is_jetson_host()
     return {
         "num_workers": workers,
-        "pin_memory": bool(use_cuda),
+        "pin_memory": bool(use_cuda and not is_jetson),
     }
 
 

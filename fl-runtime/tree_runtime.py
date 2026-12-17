@@ -9,6 +9,8 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
+import threading
 import time
 
 import grpc
@@ -267,6 +269,12 @@ def server_main() -> int:
     ) != (contract.security.client_auth == c.CLIENT_AUTH_CONNECTION_TOKEN):
         raise ValueError("tree transport/auth configuration disagrees with contract")
 
+    from fedlearn.communication.health import (
+        KEEPALIVE_SERVER_OPTIONS,
+        attach_health_servicer,
+        mark_not_serving,
+    )
+
     callback_headers = _headers()
     backend = os.environ["FEDLEARN_BACKEND_URL"].rstrip("/")
     initial = Path(args.init_model_path or args.model_path).read_bytes()
@@ -278,9 +286,11 @@ def server_main() -> int:
         options=[
             ("grpc.max_receive_message_length", 8 * 1024 * 1024),
             ("grpc.max_send_message_length", 32 * 1024 * 1024),
+            *KEEPALIVE_SERVER_OPTIONS,
         ],
     )
     add_tree_services(server, coordinator, partition_extractor_from_env())
+    health_servicer, _ = attach_health_servicer(server, ("fedlearn.tree.v1.FederatedTreeService",))
     address = f"0.0.0.0:{args.port}"
     if use_tls:
         root = os.environ.get("FEDLEARN_GRPC_ROOT_CERT")
@@ -300,11 +310,33 @@ def server_main() -> int:
     if port == 0:
         raise RuntimeError("tree server could not bind its port")
 
-    server.start()
-    print(f"XGBoost tree server listening on {address}; contract={coordinator.contract_id}", flush=True)
+    stop_event = threading.Event()
+    installed_sigterm = False
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _handle_sigterm(_signum, _frame) -> None:
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
+    path = Path(args.model_path)
+    temporary = path.with_suffix(path.suffix + ".part")
     history = []
+    started = False
     try:
+        server.start()
+        started = True
+        print(f"XGBoost tree server listening on {address}; contract={coordinator.contract_id}", flush=True)
         while True:
+            if stop_event.is_set():
+                with coordinator.condition:
+                    coordinator.state = p.TreeModel.FAILED
+                    coordinator.condition.notify_all()
+                mark_not_serving(health_servicer)
+                return 143
             with coordinator.condition:
                 coordinator.check_deadline()
                 if coordinator.state == p.TreeModel.FAILED:
@@ -323,10 +355,15 @@ def server_main() -> int:
                     break
                 coordinator.condition.wait(0.25)
 
+        if stop_event.is_set():
+            with coordinator.condition:
+                coordinator.state = p.TreeModel.FAILED
+                coordinator.condition.notify_all()
+            mark_not_serving(health_servicer)
+            return 143
+
         model = load_model(coordinator.parent, max_depth=MAX_TREE_DEPTH)
         final = bytes(model.save_raw(raw_format="ubj"))
-        path = Path(args.model_path)
-        temporary = path.with_suffix(path.suffix + ".part")
         temporary.write_bytes(final)
         temporary.replace(path)
 
@@ -373,7 +410,7 @@ def server_main() -> int:
         with coordinator.condition:
             coordinator.state = p.TreeModel.COMPLETE
             coordinator.condition.notify_all()
-        time.sleep(2)
+        stop_event.wait(2.0)
         return 0
     except Exception:
         with coordinator.condition:
@@ -381,7 +418,14 @@ def server_main() -> int:
             coordinator.condition.notify_all()
         raise
     finally:
-        server.stop(1).wait()
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        mark_not_serving(health_servicer)
+        temporary.unlink(missing_ok=True)
+        if started:
+            stop_ev = server.stop(1)
+            if stop_ev is not None:
+                stop_ev.wait()
 
 
 def client_main() -> int:
