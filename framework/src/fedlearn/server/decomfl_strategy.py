@@ -14,12 +14,23 @@ are retained here per Apache-2.0 section 4.
 import logging
 import math
 import threading
-from typing import Optional, Callable, Tuple, List, Dict
 from collections import OrderedDict
-import torch
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
 import numpy as np
-from .strategy import Strategy
+import torch
+
 from fedlearn.estimators.perturbation import canonical_perturbation
+from fedlearn.estimators.zeroth_order import normalize_estimator_method
+from fedlearn.security.verifiable_decomfl import (
+    ScalarDPAccountant,
+    ScalarDPConfig,
+    VerifiableScalarSubmission,
+    aggregate_decomfl_scalars,
+    apply_scalar_central_dp,
+    verify_verifiable_submission,
+)
+from .strategy import Strategy
 
 log = logging.getLogger(__name__)
 
@@ -91,7 +102,17 @@ class DeComFL(Strategy):
             learning_rate: float = 0.001,
             smoothing_param: float = 0.001,
             seed: int = 42,
-            allow_unstable_lr: bool = False
+            allow_unstable_lr: bool = False,
+            grad_estimate_method: str = "forward",
+            aggregation_method: str = "mean",
+            trim_ratio: float = 0.1,
+            byzantine_fraction: float = 0.0,
+            scalar_clip_norm: Optional[float] = None,
+            dp_config: Optional[ScalarDPConfig] = None,
+            dp_noise_seed: Optional[int] = None,
+            zkp_bound: Optional[int] = None,
+            zkp_scale: int = 1_000_000,
+            require_zkp: bool = False,
     ):
         """
         Args:
@@ -101,12 +122,21 @@ class DeComFL(Strategy):
             clients_per_round: Number of clients per round
             num_local_steps: K - local SGD steps per round
             num_perturbations: P - number of perturbations
-            learning_rate: η - learning rate
-            smoothing_param: μ - smoothing parameter for ZO estimation
+            learning_rate: eta - learning rate
+            smoothing_param: mu - smoothing parameter for ZO estimation
             seed: Random seed
             allow_unstable_lr: Downgrade the measured-divergent learning-rate check from an error
-                to a warning. Only set this deliberately — the failure it guards is silent
-                (the run learns first, then explodes).
+                to a warning.
+            grad_estimate_method: 'forward' or 'central' finite-difference estimator.
+            aggregation_method: Scalar aggregation rule ('mean', 'median', or 'trimmed_mean').
+            trim_ratio: Per-tail trim fraction beta in [0, 0.5) for 'trimmed_mean'.
+            byzantine_fraction: Estimated malicious fraction checked against estimator breakdown.
+            scalar_clip_norm: Optional L2 clip norm applied to each client's K x P scalar vector.
+            dp_config: Optional ScalarDPConfig for dimension-free central DP on scalars.
+            dp_noise_seed: Optional RNG seed for central DP Gaussian noise (None uses CSPRNG).
+            zkp_bound: Optional integer bound B for Pedersen range proofs [-B, B].
+            zkp_scale: Fixed-point quantization scale for Pedersen range proofs.
+            require_zkp: If True, reject verifiable submissions failing ZKP verification.
         """
         self.initial_parameters = initial_parameters
         self.evaluate_fn = evaluate_fn
@@ -118,12 +148,41 @@ class DeComFL(Strategy):
         self.P = num_perturbations
         self.eta = learning_rate
         self.mu = smoothing_param
+        self.grad_estimate_method = normalize_estimator_method(grad_estimate_method)
+
+        agg_rule = str(aggregation_method).lower().replace("-", "_")
+        if agg_rule not in ("mean", "median", "trimmed_mean"):
+            raise ValueError(
+                f"aggregation_method must be 'mean', 'median', or 'trimmed_mean', got {aggregation_method!r}"
+            )
+        if not (0.0 <= float(trim_ratio) < 0.5):
+            raise ValueError(f"trim_ratio must be in [0, 0.5), got {trim_ratio}")
+        if scalar_clip_norm is not None and (scalar_clip_norm <= 0 or not math.isfinite(scalar_clip_norm)):
+            raise ValueError(f"scalar_clip_norm must be positive finite or None, got {scalar_clip_norm}")
+        if zkp_bound is not None and int(zkp_bound) < 0:
+            raise ValueError(f"zkp_bound must be >= 0 or None, got {zkp_bound}")
+        if int(zkp_scale) <= 0:
+            raise ValueError(f"zkp_scale must be > 0, got {zkp_scale}")
+
+        self.aggregation_method = agg_rule
+        self.trim_ratio = float(trim_ratio)
+        self.byzantine_fraction = float(byzantine_fraction)
+        self.scalar_clip_norm = None if scalar_clip_norm is None else float(scalar_clip_norm)
+        self.dp_config = dp_config
+        self._dp_rng = np.random.default_rng(int(dp_noise_seed)) if dp_noise_seed is not None else None
+        self.zkp_bound = None if zkp_bound is None else int(zkp_bound)
+        self.zkp_scale = int(zkp_scale)
+        self.require_zkp = bool(require_zkp)
+        self.dp_accountant: Optional[ScalarDPAccountant] = None
+        if dp_config is not None and agg_rule == "mean":
+            self.dp_accountant = ScalarDPAccountant(dp_config)
+        self.last_round_failed = False
+        self.last_round_message: Optional[str] = None
+        self.last_round_stats: Dict[str, object] = {}
 
         # Algorithm 3, Line 2: Initialize history. Keyed by ROUND NUMBER (1-based, matching
         # coordinator.current_round) so aggregate_fit / get_rebuild_history index by round
-        # unambiguously. Fixes audit #28/#29: the old list+per-client-append produced N entries
-        # per round (and off-by-one indexing), and handed each client a DIFFERENT perturbation
-        # direction — breaking DeComFL's shared-seed invariant.
+        # unambiguously.
         self.seed_history: Dict[int, List[List[int]]] = {}        # round -> seeds[k][p]
         self.gradient_history: Dict[int, List[List[float]]] = {}  # round -> avg_grad[k][p]
         self._seed_lock = threading.Lock()  # guards get_or_create_seeds against concurrent client RPCs
@@ -135,19 +194,16 @@ class DeComFL(Strategy):
         self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.global_params_flat = self._flatten_params(initial_parameters)
 
-
-        # Local RNG for seed generation. Does NOT mutate the process-global numpy/torch RNG
-        # (B-2 fix): the old global np.random.seed/torch.manual_seed corrupted reproducibility for
-        # anything else sharing the interpreter. Perturbations use canonical_perturbation's own
-        # local CPU generator, so no global torch seeding is needed either.
+        # Local RNG for seed generation. Does NOT mutate the process-global numpy/torch RNG.
         self._seed_rng = np.random.default_rng(seed)
 
         self._validate_learning_rate(allow_unstable_lr)
 
         # One-shot startup banner — INFO so it's captured in normal logs.
         log.info(
-            "DeComFL initialised: K=%d, P=%d, eta=%g, mu=%g, model_dim=%d",
-            self.K, self.P, self.eta, self.mu, len(self.global_params_flat),
+            "DeComFL initialised: K=%d, P=%d, eta=%g, mu=%g, estimator=%s, agg=%s, model_dim=%d",
+            self.K, self.P, self.eta, self.mu, self.grad_estimate_method,
+            self.aggregation_method, len(self.global_params_flat),
         )
 
     def _validate_learning_rate(self, allow_unstable: bool) -> None:
@@ -291,21 +347,20 @@ class DeComFL(Strategy):
         Aggregate gradient scalars and update global model.
         Algorithm 3, Lines 10-12
 
-        Args:
-            results: List of (client_id, gradient_scalars, num_examples)
-                    gradient_scalars[k][p] = gradient scalar for local step k, perturbation p
-
-        Returns:
-            Updated global model parameters
+        Supports standard FedAvg mean, scalar L2 clipping, Byzantine-robust
+        coordinate-wise median / trimmed-mean, and dimension-free scalar central DP.
         """
+        self.last_round_failed = False
+        self.last_round_message = None
+        self.last_round_stats = {}
+
         if not results:
             return None
 
         log.debug("Aggregating %d client updates for round %d", len(results), server_round)
 
-        # Extract gradient scalars from all clients
         client_gradients = {}
-        for client_id, grad_scalars, num_examples in results:
+        for client_id, grad_scalars, _num_examples in results:
             if not isinstance(grad_scalars, (list, tuple)) or len(grad_scalars) != self.K:
                 raise ValueError(f"Client {client_id} sent invalid grad_scalars: expected outer length {self.K}")
             for k_idx, row in enumerate(grad_scalars):
@@ -315,24 +370,123 @@ class DeComFL(Strategy):
                     if not (isinstance(s, (int, float)) and math.isfinite(s)):
                         raise ValueError(f"Client {client_id} sent non-finite grad_scalar at ({k_idx}, {p_idx}): {s}")
             client_gradients[client_id] = grad_scalars
-            # Mark the client as synced THROUGH server_round - 1, not server_round (FR-2).
-            # fit() reverts all K local steps, so after participating in round r the client's
-            # x_current still reflects x_{r-1} (the model it started the round from). It applies
-            # round r's AVERAGED update only at the START of round r+1, via get_rebuild_history,
-            # which returns range(last_round + 1, r + 1). Recording server_round made that range
-            # empty (guard: last_round >= current_round - 1) and pinned a full-participation
-            # client at x_0 forever; recording server_round - 1 makes it replay round r exactly.
             self.client_last_round[client_id] = server_round - 1
 
-        # Get current model parameters
-        # The update needs only the PER-(k,p) SUM across clients, never an individual client's
-        # scalars. That is what lets secure aggregation substitute a recovered sum here without
-        # touching the mathematics -- see aggregate_fit_secure.
-        g_sums = [
-            [sum(gs[k][p] for gs in client_gradients.values()) for p in range(self.P)]
-            for k in range(self.K)
-        ]
-        return self._apply_zo_update(server_round, g_sums, len(client_gradients))
+        n_clients = len(client_gradients)
+        if self.aggregation_method == "mean" and self.scalar_clip_norm is None and self.dp_config is None:
+            g_sums = [
+                [sum(gs[k][p] for gs in client_gradients.values()) for p in range(self.P)]
+                for k in range(self.K)
+            ]
+            self.gradient_history[server_round] = [
+                [g / max(n_clients, 1) for g in row] for row in g_sums
+            ]
+            self.last_round_stats = {"aggregation_method": "mean", "num_clients": n_clients}
+            return self._apply_zo_update(server_round, g_sums, n_clients)
+
+        client_matrices = list(client_gradients.values())
+        try:
+            if self.dp_config is not None:
+                effective_cfg = self.dp_config
+                if self.scalar_clip_norm is not None and self.scalar_clip_norm != self.dp_config.clip_norm:
+                    effective_cfg = ScalarDPConfig(
+                        clip_norm=self.scalar_clip_norm,
+                        target_epsilon=self.dp_config.target_epsilon,
+                        delta=self.dp_config.delta,
+                        rounds=self.dp_config.rounds,
+                        sample_rate=self.dp_config.sample_rate,
+                        adjacency=self.dp_config.adjacency,
+                        accountant=self.dp_config.accountant,
+                        noise_multiplier=self.dp_config.noise_multiplier,
+                    )
+                if self.dp_accountant is None:
+                    sens_scale = 1.0
+                    if self.aggregation_method == "trimmed_mean":
+                        tk = int(self.trim_ratio * n_clients)
+                        if 2 * tk >= n_clients:
+                            raise ValueError(f"trim_ratio={self.trim_ratio} trims all clients (n={n_clients})")
+                        sens_scale = math.sqrt(max(1, self.K * self.P)) * (n_clients / float(n_clients - 2 * tk))
+                    elif self.aggregation_method == "median":
+                        if n_clients < 3:
+                            raise ValueError("scalar DP with median requires at least 3 clients")
+                        sens_scale = math.sqrt(max(1, self.K * self.P)) * float(n_clients)
+                    self.dp_accountant = ScalarDPAccountant(effective_cfg, sensitivity_scale=sens_scale)
+                avg_scalars, stats = apply_scalar_central_dp(
+                    client_matrices,
+                    effective_cfg,
+                    method=self.aggregation_method,
+                    trim_ratio=self.trim_ratio,
+                    byzantine_fraction=self.byzantine_fraction,
+                    rng=self._dp_rng,
+                    accountant=self.dp_accountant,
+                )
+            else:
+                avg_scalars, stats = aggregate_decomfl_scalars(
+                    client_matrices,
+                    method=self.aggregation_method,
+                    trim_ratio=self.trim_ratio,
+                    byzantine_fraction=self.byzantine_fraction,
+                    clip_norm=self.scalar_clip_norm,
+                )
+        except ValueError as exc:
+            self.last_round_failed = True
+            self.last_round_message = f"DeComFL round {server_round} aggregation refused: {exc}"
+            log.error(self.last_round_message)
+            return None
+
+        self.last_round_stats = {"aggregation_method": self.aggregation_method, **stats}
+        self.gradient_history[server_round] = [[float(v) for v in row] for row in avg_scalars]
+        g_sums = [[float(v) * n_clients for v in row] for row in avg_scalars]
+        return self._apply_zo_update(server_round, g_sums, n_clients)
+
+    def aggregate_fit_verifiable(
+            self,
+            server_round: int,
+            submissions: Sequence[VerifiableScalarSubmission],
+    ) -> Optional[OrderedDict[str, torch.Tensor]]:
+        """Verify each submission's Pedersen range ZKP before aggregating survivors."""
+        self.last_round_failed = False
+        self.last_round_message = None
+        self.last_round_stats = {}
+
+        if not submissions:
+            return None
+
+        verified_results: List[Tuple[str, List[List[float]], int]] = []
+        rejected: List[str] = []
+        for sub in submissions:
+            if int(sub.round_index) != int(server_round):
+                rejected.append(sub.client_id)
+                continue
+            if self.zkp_bound is not None and int(sub.bound) != self.zkp_bound:
+                rejected.append(sub.client_id)
+                continue
+            if not verify_verifiable_submission(sub):
+                rejected.append(sub.client_id)
+                log.warning(
+                    "Rejected DeComFL ZKP submission from client %s in round %d",
+                    sub.client_id, server_round,
+                )
+                continue
+            verified_results.append((sub.client_id, sub.grad_scalars, sub.num_examples))
+
+        if rejected and self.require_zkp and not verified_results:
+            self.last_round_failed = True
+            self.last_round_message = (
+                f"DeComFL round {server_round}: all {len(rejected)} verifiable submissions failed ZKP check"
+            )
+            self.last_round_stats = {"rejected_zkp_clients": rejected}
+            log.error(self.last_round_message)
+            return None
+
+        if not verified_results:
+            self.last_round_stats = {"rejected_zkp_clients": rejected}
+            return None
+
+        updated = self.aggregate_fit(server_round, verified_results)
+        self.last_round_stats["rejected_zkp_clients"] = rejected
+        self.last_round_stats["verified_zkp_clients"] = len(verified_results)
+        return updated
 
     def _apply_zo_update(
             self,
