@@ -1237,7 +1237,7 @@ def main():
             return run_training(args, recovery, resolved_device=resolved_device, stop_event=_stop_event)
     finally:
         if installed_sigterm:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGTERM, previous_sigterm if previous_sigterm is not None else signal.SIG_DFL)
         _stop_event.clear()
 
 

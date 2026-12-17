@@ -371,7 +371,7 @@ def start_server(
         return [], {}
     finally:
         if installed_sigterm:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGTERM, previous_sigterm if previous_sigterm is not None else signal.SIG_DFL)
         loop_done.set()
         wake_event.set()
         stop_relay.join(timeout=0.1)

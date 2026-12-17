@@ -360,7 +360,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error(str(exc))
     finally:
         if installed_sigterm:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGTERM, previous_sigterm if previous_sigterm is not None else signal.SIG_DFL)
 
     if library is not None and not stop_event.is_set():
         if project_id and callback_headers is not None:

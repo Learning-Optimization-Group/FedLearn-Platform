@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import signal
 import threading
-import time
 
 import grpc
 import numpy as np
@@ -419,7 +418,7 @@ def server_main() -> int:
         raise
     finally:
         if installed_sigterm:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGTERM, previous_sigterm if previous_sigterm is not None else signal.SIG_DFL)
         mark_not_serving(health_servicer)
         temporary.unlink(missing_ok=True)
         if started:

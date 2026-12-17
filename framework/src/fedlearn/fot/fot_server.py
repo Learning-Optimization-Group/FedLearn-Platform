@@ -285,7 +285,7 @@ def start_fot_server(
         return servicer.library
     finally:
         if installed_sigterm:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGTERM, previous_sigterm if previous_sigterm is not None else signal.SIG_DFL)
         if server is not None:
             mark_not_serving(health_servicer)
             grace = 0.5 if effective_stop.is_set() else 2.0
